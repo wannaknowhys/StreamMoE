@@ -15,6 +15,8 @@
 // Included at the route-B anchor in ggml-vulkan.cpp (after all internal
 // definitions), so internal vk types and statics are visible here.
 
+#include "../../../src/backend/stmoe_backend_ext.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -420,4 +422,26 @@ bool stmoe_vk_dma_poll(void * token) {
 
 bool stmoe_vk_dma_available(void) {
     return true;
+}
+
+static const stmoe_backend_ext_t * stmoe_vk_backend_ext(void) {
+    static const stmoe_backend_ext_t ext = {
+        STMOE_BACKEND_EXT_VERSION,
+        stmoe_vk_buffer_host_ptr,
+        nullptr,
+        nullptr,
+        stmoe_vk_dma_read_async,
+        stmoe_vk_dma_write_async,
+        stmoe_vk_dma_wait,
+        stmoe_vk_dma_poll,
+    };
+    return &ext;
+}
+
+static void * stmoe_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    (void) reg;
+    if (name && std::strcmp(name, STMOE_BACKEND_EXT_PROC_NAME) == 0) {
+        return const_cast<stmoe_backend_ext_t *>(stmoe_vk_backend_ext());
+    }
+    return nullptr;
 }

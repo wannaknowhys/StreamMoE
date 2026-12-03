@@ -1,7 +1,22 @@
 # StreamMoE 项目检查点 (CHECKPOINT.md)
 
 > **用途**：opencode 会话上下文被压缩/重开时，先读本文件 + `docs/PROJECT_STRUCTURE.md` + `patches/README.md` 恢复状态。
-> **最近更新**：2026-12-03（**通用 $O(N)$ 跨设备 D2D + 异形连续张量搬运修复 + 20 项多卡/N-Tier Placement 测试矩阵全通**）。
+> **最近更新**：2026-12-03（**后端动态 DLL 化（`StreamMoE` / `StreamMoE_dump`）+ `main -> StreamMoE` 别名 + `stmoe_backend_ext` C ABI 解耦**）。
+> **2026-12-03 补记（官方 `GGML_BACKEND_DL` 动态后端 DLL 化完成）**：
+> - **`StreamMoE` 与 `StreamMoE_dump` 切换为多 DLL 动态架构，`main` 别名合并至 `StreamMoE`**：
+>   - `build.bat` 为 `StreamMoE` 与 `StreamMoE_dump` 开启 `BUILD_SHARED_LIBS=ON`、`GGML_BACKEND_DL=ON`、`GGML_NATIVE=OFF`、`GGML_CPU_ALL_VARIANTS=ON` 与 `MultiThreadedDLL`（产出 `llama.dll`、`llama-common.dll`、`ggml.dll`、`ggml-base.dll`、`ggml-vulkan.dll`、`ggml-cuda.dll` 与 9 份 `ggml-cpu-*.dll` 运行时微架构分发插件）；其余 tag（`upstream_dump`、`upstream_vulkan_dump`、`StreamMoE_latest`、`StreamMoE_dump_dbg`、`StreamMoE_cuda`、`asan`）保持静态链接不变；`main` 直接别名重定向到 `StreamMoE`。
+>   - 修复上游 `ggml/src/ggml-cpu/CMakeLists.txt` 在 `GGML_AVX_VNNI` 下遗漏 Clang `-mavxvnni` 导致 `ggml-cpu-alderlake` 编译失败的问题（纳入 `patches/streammoe-macros.patch`）。
+> - **`stmoe_backend_ext` 运行时扩展 ABI 与核心解耦**：
+>   - 新增 `src/backend/stmoe_backend_ext.h`（`STMOE_BACKEND_EXT_VERSION=1`，通过 `ggml_backend_reg_get_proc_address(reg, "stmoe_backend_ext")` 按需获取 `buffer_host_ptr` / `host_register` / `host_unregister` / `dma_read_async` / `dma_write_async` / `dma_wait` / `dma_poll`）。
+>   - 将 Vulkan / CUDA DMA 扩展实现分别下沉至 `patches/route-b/common/stmoe_routeb_vk_dma.frag` 与 `patches/route-b/common/stmoe_routeb_cuda_dma.frag`，移除 `src/backend/device_vulkan.cpp`、`src/backend/device_cuda.cpp`、`#ifdef STREAMMOE_HAVE_*` 及核心对 `cudart`/Vulkan 的静态依赖；`src/backend/moe_backend.cpp` 改用 `ggml_backend_reg_get_proc_address("ggml_backend_set_n_threads")` 动态绑定 CPU 线程数。
+>   - 将 `src/cmake/stmoe_routeb_sources.cmake` 锚点从 `common/CMakeLists.txt` 迁至 `third_party/llama.cpp/src/CMakeLists.txt`（编入 `llama` target），为 `src/server/route_b_inject.h/.cpp` 5 个入口补齐 `LLAMA_API` 导出并加 `ggml_backend_load_all()` 守卫，彻底消除 Windows 上 `llama.dll <-> llama-common.dll` 循环依赖。
+>   - 修复 `src/backend/minigraph_exec.cpp` 中进程级 `pinned_staging_t` 静态析构在动态加载的 `ggml-cuda.dll` / `cudart` 卸载后触发 `cudaFreeHost` -> `ggml-cuda.cu:107` 退出的 teardown 竞争。
+>   - 同步更新 `tools/freshness_check.js`（扫描全 `ggml-*.dll` / `llama*.dll`）、`tools/run_export.js`（存在同级 `ggml-cuda.dll` 时自动注入 CUDA `PATH`）与 `baseline_regression/tools/verify_places.js`（新增 `--include-cuda`）。
+> - **验证结果（全部在最终代码修改后实测通过）**：
+>   - `build.bat llamalibs dual`、`build.bat llamalibs main`、`build.bat llamalibs StreamMoE_cuda` 全过且 `freshness_check` OK；`patches/streammoe-macros.patch` + `tsc_timer.patch` + `route-b-inject.patch` 在独立 worktree 0 字节差异回放通过（38431 字节一致）。
+>   - `build.bat test StreamMoE` 与 `StreamMoE_cuda` 均 **7/7 PASS**（含 `check_tensor_data` PASS 与 P100 `test_device_cuda` 真实 DMA 41ms）。
+>   - DLL 可插拔实测：`StreamMoE` 挂 CUDA `bin` `PATH` 运行 `llama-cli`（`C1:CUDA0,C2:Vulkan0`, `CUDA0:1024,Vulkan0:1024`）生成连贯且零错误 `exit 0`；无 CUDA `PATH` 运行 `node tools\smoke_cli.js` **11.44s PASS**（`ggml-vulkan.dll` + `ggml-cpu-*.dll` 正常兜底）；`verify_places.js --flavor StreamMoE --include-cuda` 验证 `place-c1cu-c2vk-exp-cu1-vk1-0ram` **PASS** 与 `place-c1vk-c2cu-exp-vk1-cu1-0ram` **DIFF / 0 ERROR**。
+>   - `baseline_regression\run_baseline.bat moe_129_8192_vk` **RESULT: PASS**（embd `121/129=93.8%` `cos>=0.99`, `mean_KL=9.857751e-03`, `max_KL=4.027535e-01`, upstream `IDENTICAL`, 非 CUDA places **15/15 `0 ERROR`**（`9 PASS / 6 DIFF`）, repeat-consistency 4/4 PASS, `smoke_cli` 11.03s PASS）。
 > **2026-12-03 补记（通用 D2D + `{RAM, Vulkan0, CUDA0}` 全排列矩阵全通）**：
 > - **通用 $O(N)$ 跨 GPU D2D 与异形连续张量修复**（`src/backend/minigraph_exec.cpp`）：
 >   - `pinned_staging_t` 改为按 `ggml_backend_dev_t` 分池常驻，避免双 GPU 交替中转反复释放/重分锁页缓冲。

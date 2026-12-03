@@ -28,17 +28,6 @@ index 4caff55d1..9d7eccf69 100644
  ### llama.cpp version
  set(LLAMA_VERSION_MAJOR 0)
  set(LLAMA_VERSION_MINOR 2)
-diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index 36f1e0cd5..49e0bc26b 100644
---- a/common/CMakeLists.txt
-+++ b/common/CMakeLists.txt
-@@ -179,3 +179,6 @@ if (LLAMA_LLGUIDANCE)
- endif()
- 
- target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
-+
-+# StreamMoE route-B engine sources live in the parent repo (no-op when building standalone without it).
-+include(${CMAKE_CURRENT_SOURCE_DIR}/../../../src/cmake/stmoe_routeb_sources.cmake OPTIONAL)
 diff --git a/common/arg.cpp b/common/arg.cpp
 index 86f8610a5..c0b2f641b 100644
 --- a/common/arg.cpp
@@ -210,24 +199,69 @@ index 12ae31b7d..a9dd60b89 100644
  // comma separated list the provided types
  std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
  
-diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index c1d86aaac..58dcb520c 100644
---- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-+++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -18872,6 +18872,13 @@ ggml_backend_reg_t ggml_backend_vk_reg() {
-     }
+diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
+index e16ac996a..1dd1792ed 100644
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -296,6 +296,9 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+             endif()
+             if (GGML_AVX_VNNI)
+                 list(APPEND ARCH_DEFINITIONS __AVXVNNI__ GGML_AVX_VNNI)
++                if (CMAKE_C_COMPILER_ID STREQUAL "Clang")
++                    list(APPEND ARCH_FLAGS -mavxvnni)
++                endif()
+             endif()
+             if (GGML_BMI2)
+                 # MSVC does not define macro __BMI2__
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 2456f7dcc..0d06f901c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -5472,8 +5472,17 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+     GGML_UNUSED(reg);
  }
  
-+// StreamMoE route-B extensions (host map + fake-base offset exports).
++#ifdef STREAM_MOE_ROUTE_B
++#include "stmoe_routeb_cuda_dma.frag"
++#endif
++
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
++#ifdef STREAM_MOE_ROUTE_B
++    if (strcmp(name, STMOE_BACKEND_EXT_PROC_NAME) == 0) {
++        return (void *) stmoe_cuda_backend_ext();
++    }
++#endif
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_cuda_comm_init;
+     }
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index c1d86aaac..96ad3bd77 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -18844,11 +18844,22 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
+     return devices[device];
+ }
+ 
++// StreamMoE route-B extensions (host map + async DMA + backend ext table).
 +// Bodies live in the parent repo frag (patches/route-b/common).
 +#ifdef STREAM_MOE_ROUTE_B
 +#include "stmoe_routeb_vk_hostmap.frag"
 +#include "stmoe_routeb_vk_dma.frag"
 +#endif
 +
- // Extension availability
- static bool ggml_vk_instance_layer_settings_available() {
- #ifdef GGML_VULKAN_VALIDATE
+ static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {
+     /* .get_name         = */ ggml_backend_vk_reg_get_name,
+     /* .get_device_count = */ ggml_backend_vk_reg_get_device_count,
+     /* .get_device       = */ ggml_backend_vk_reg_get_device,
++#ifdef STREAM_MOE_ROUTE_B
++    /* .get_proc_address = */ stmoe_vk_reg_get_proc_address,
++#else
+     /* .get_proc_address = */ NULL,
++#endif
+ };
+ 
+ ggml_backend_reg_t ggml_backend_vk_reg() {
 diff --git a/include/llama.h b/include/llama.h
 index a04177f9f..83383e960 100644
 --- a/include/llama.h
@@ -275,6 +309,17 @@ index a04177f9f..83383e960 100644
  
      LLAMA_API int64_t llama_time_us(void);
  
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index c6df19f2e..a5f4946dc 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -67,3 +67,6 @@ if (BUILD_SHARED_LIBS)
+     target_compile_definitions(llama PRIVATE LLAMA_BUILD)
+     target_compile_definitions(llama PUBLIC  LLAMA_SHARED)
+ endif()
++
++# StreamMoE route-B engine sources live in the parent repo (no-op when building standalone without it).
++include(${CMAKE_CURRENT_SOURCE_DIR}/../../../src/cmake/stmoe_routeb_sources.cmake OPTIONAL)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 index 0402044da..f1b539f09 100644
 --- a/src/llama-context.cpp

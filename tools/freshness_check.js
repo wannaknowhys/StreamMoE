@@ -100,7 +100,18 @@ function checkBinaryFreshness(binPath, options = {}) {
     }
 
     const binStat = fs.statSync(resolvedBin);
-    const binMtime = binStat.mtimeMs;
+    let binMtime = binStat.mtimeMs;
+    const binDir = path.dirname(resolvedBin);
+    try {
+        for (const name of fs.readdirSync(binDir)) {
+            if (/^(?:llama|llama-common|ggml(?:-[a-z0-9_-]+)?)\.dll$/i.test(name)) {
+                try {
+                    const st = fs.statSync(path.join(binDir, name));
+                    if (st.mtimeMs > binMtime) binMtime = st.mtimeMs;
+                } catch (_) {}
+            }
+        }
+    } catch (_) {}
     const latestSrc = getLatestSourceMtime(options.roots || DEFAULT_SOURCE_ROOTS);
 
     // If source file is newer than binary by more than 1000ms (1s clock skew tolerance)

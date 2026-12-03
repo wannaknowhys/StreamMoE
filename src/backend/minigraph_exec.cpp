@@ -91,15 +91,10 @@ struct pinned_staging_t {
     };
     std::unordered_map<ggml_backend_dev_t, entry_t> entries_;
 
-    ~pinned_staging_t() {
-        for (auto & kv : entries_) {
-            if (kv.second.buf) {
-                ggml_backend_buffer_free(kv.second.buf);
-                kv.second.buf = nullptr;
-            }
-        }
-        entries_.clear();
-    }
+    // Process-lifetime cache: skip ~pinned_staging_t() buffer frees so Windows
+    // DllMain teardown after dynamic backend plugins (ggml-cuda.dll / cudart)
+    // detach does not hit cudaFreeHost -> cudaErrorCudartUnloading -> GGML_ABORT.
+    // Runtime growth in ensure() still frees the replaced buffer.
 
     void * ensure(ggml_backend_dev_t d, size_t needed) {
         if (!d || needed == 0) return nullptr;

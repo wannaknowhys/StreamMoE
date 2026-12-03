@@ -9,7 +9,6 @@
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
-#include "ggml-cpu.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -207,8 +206,12 @@ ggml_backend_t moe_dev_init_backend(ggml_backend_dev_t dev, const char*) {
     backend->context = new moe_backend_ctx();
     static_cast<moe_backend_ctx*>(backend->context)->cpu =
         ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    if (static_cast<moe_backend_ctx*>(backend->context)->cpu) {
-        ggml_backend_cpu_set_n_threads(static_cast<moe_backend_ctx*>(backend->context)->cpu, g_threads);
+    if (auto* cpu_bk = static_cast<moe_backend_ctx*>(backend->context)->cpu) {
+        auto* reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(cpu_bk));
+        if (auto fn = reinterpret_cast<ggml_backend_set_n_threads_t>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads"))) {
+            fn(cpu_bk, g_threads);
+        }
     }
     backend->iface.get_name = [](ggml_backend_t) { return "STREAMMOE"; };
     backend->iface.free     = [](ggml_backend_t b) {

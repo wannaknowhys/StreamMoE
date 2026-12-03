@@ -27,7 +27,7 @@ namespace stream_moe {
 // When set, route B also takes over ALL dense model tensors: `^blk\.` (C1) and
 // `^(?!blk\.)` (C2) go to their placement device's buft, so every weight is
 // exactly where the plan says (no reliance on llama's get_layer_buft_list).
-llama_model_tensor_buft_override* route_b_setup(
+LLAMA_API llama_model_tensor_buft_override* route_b_setup(
     const char* model_path,
     const std::vector<std::string>& extra_files,
     const std::vector<std::string>& pools,
@@ -39,7 +39,7 @@ llama_model_tensor_buft_override* route_b_setup(
 // tensor routed to a route-B buft. The upload is backend-agnostic (device
 // tensors are uploaded with ggml_backend_tensor_set). Expert tensors / unknown
 // names are a no-op. Returns true if the tensor was filled.
-bool route_b_fill_dense(const char* tensor_name, struct ggml_tensor* t);
+LLAMA_API bool route_b_fill_dense(const char* tensor_name, struct ggml_tensor* t);
 
 // Dense placement (docs/DENSE_PLACEMENT.md, Phase 1a). `spec` is
 // "C1:<dev>,C2:<dev>" (GLOBAL = C2 alias; RAM/CPU = host). Called from the
@@ -49,8 +49,8 @@ bool route_b_fill_dense(const char* tensor_name, struct ggml_tensor* t);
 //   device   : device name for layer `il` (C1) or the output layer
 //              (`il == n_layer_all`, C2); "CPU" when unset. The returned
 //              pointer is stable until the next call on the same thread.
-bool         route_b_dense_placement_validate(const char* spec);
-bool         route_b_dense_placement_uses_gpu(const char* spec);
-const char * route_b_dense_device(const char* spec, int il, int n_layer_all);
+LLAMA_API bool         route_b_dense_placement_validate(const char* spec);
+LLAMA_API bool         route_b_dense_placement_uses_gpu(const char* spec);
+LLAMA_API const char * route_b_dense_device(const char* spec, int il, int n_layer_all);
 
 } // namespace stream_moe

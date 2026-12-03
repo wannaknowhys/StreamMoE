@@ -1,9 +1,14 @@
-// Backend-agnostic device interface: kind dispatch + CPU ops (Phase 1 + 2).
-// The Vulkan ops live in device_vulkan.cpp (GGML_VULKAN=ON only) and the CUDA
-// ops in device_cuda.cpp (GGML_CUDA=ON only); this file must never reference
-// a stmoe_vk_* symbol or a CUDA runtime symbol, so CPU-only builds link (B33).
+// Backend-agnostic device interface: dynamic backend-extension lookup + CPU
+// ops (Phase 1 + 2, DLL-ready).
+//
+// Optional device capabilities (ReBAR host pointers, page-locked host buffer
+// registration, async DMA read/write/wait/poll) are queried at runtime from
+// each loaded backend registry via ggml_backend_reg_get_proc_address(reg,
+// STMOE_BACKEND_EXT_PROC_NAME). No backend-specific headers, libraries, or
+// #ifdef guards are compiled into the core engine.
 
 #include "backend/device_iface.h"
+#include "backend/stmoe_backend_ext.h"
 
 #include <cstdint>
 #include <cstring>
@@ -63,164 +68,86 @@ void * cpu_dma_write(void * buffer, size_t off, const void * src, size_t bytes) 
 bool cpu_dma_wait(stmoe_dev_dma_token_t /* token */) { return true; }
 bool cpu_dma_poll(stmoe_dev_dma_token_t /* token */) { return true; }
 
+const stmoe_backend_ext_t * query_ext_for_reg(ggml_backend_reg_t reg) {
+    if (!reg) return nullptr;
+    const auto * ext = static_cast<const stmoe_backend_ext_t *>(
+        ggml_backend_reg_get_proc_address(reg, STMOE_BACKEND_EXT_PROC_NAME));
+    if (!ext || ext->version != STMOE_BACKEND_EXT_VERSION) return nullptr;
+    return ext;
+}
+
+const stmoe_backend_ext_t * query_ext_for_kind(stmoe_dev_kind kind) {
+    if (kind == STMOE_DEV_CPU) return nullptr;
+    return query_ext_for_reg(ggml_backend_reg_by_name(stmoe_dev_kind_name(kind)));
+}
+
 } // namespace
 
-#ifdef STREAMMOE_HAVE_VULKAN
-// Implemented in device_vulkan.cpp (compiled only when GGML_VULKAN=ON).
-void * stmoe_dev_vulkan_buffer_host_ptr(ggml_backend_buffer_t buffer);
-void * stmoe_dev_vulkan_dma_read(void * buffer, size_t off, void * dst, size_t bytes);
-void * stmoe_dev_vulkan_dma_write(void * buffer, size_t off, const void * src, size_t bytes);
-bool   stmoe_dev_vulkan_dma_wait(stmoe_dev_dma_token_t token);
-bool   stmoe_dev_vulkan_dma_poll(stmoe_dev_dma_token_t token);
-#endif
-
-#ifdef STREAMMOE_HAVE_CUDA
-// Implemented in device_cuda.cpp (compiled only when GGML_CUDA=ON).
-void * stmoe_dev_cuda_buffer_host_ptr(ggml_backend_buffer_t buffer);
-void * stmoe_dev_cuda_dma_read(void * buffer, size_t off, void * dst, size_t bytes);
-void * stmoe_dev_cuda_dma_write(void * buffer, size_t off, const void * src, size_t bytes);
-bool   stmoe_dev_cuda_dma_wait(stmoe_dev_dma_token_t token);
-bool   stmoe_dev_cuda_dma_poll(stmoe_dev_dma_token_t token);
-bool   stmoe_dev_cuda_host_register(void * ptr, size_t bytes);
-void   stmoe_dev_cuda_host_unregister(void * ptr);
-#endif
-
 void * stmoe_dev_buffer_host_ptr(ggml_backend_buffer_t buffer) {
-    switch (stmoe_dev_kind_for_buffer(buffer)) {
-        case STMOE_DEV_VULKAN:
-#ifdef STREAMMOE_HAVE_VULKAN
-            return stmoe_dev_vulkan_buffer_host_ptr(buffer);
-#else
-            return nullptr; // No Vulkan in this build (CPU-only tag).
-#endif
-        case STMOE_DEV_CUDA:
-#ifdef STREAMMOE_HAVE_CUDA
-            return stmoe_dev_cuda_buffer_host_ptr(buffer);
-#else
-            return nullptr; // No CUDA in this build.
-#endif
-        case STMOE_DEV_CPU:
-        default:
-            return cpu_buffer_host_ptr(buffer);
+    if (!buffer) return nullptr;
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buffer);
+    if (!buft) return nullptr;
+    if (ggml_backend_buft_is_host(buft)) {
+        return cpu_buffer_host_ptr(buffer);
     }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    const stmoe_backend_ext_t * ext = query_ext_for_reg(reg);
+    return (ext && ext->buffer_host_ptr) ? ext->buffer_host_ptr(buffer) : nullptr;
 }
 
 bool stmoe_dev_host_register(void * ptr, size_t bytes) {
-#ifdef STREAMMOE_HAVE_CUDA
-    return stmoe_dev_cuda_host_register(ptr, bytes);
-#else
-    (void) ptr;
-    (void) bytes;
-    return true;
-#endif
+    if (!ptr || bytes == 0) return true;
+    bool ok = true;
+    const size_t n_regs = ggml_backend_reg_count();
+    for (size_t i = 0; i < n_regs; ++i) {
+        const stmoe_backend_ext_t * ext = query_ext_for_reg(ggml_backend_reg_get(i));
+        if (ext && ext->host_register) {
+            if (!ext->host_register(ptr, bytes)) ok = false;
+        }
+    }
+    return ok;
 }
 
 void stmoe_dev_host_unregister(void * ptr) {
-#ifdef STREAMMOE_HAVE_CUDA
-    stmoe_dev_cuda_host_unregister(ptr);
-#else
-    (void) ptr;
-#endif
+    if (!ptr) return;
+    const size_t n_regs = ggml_backend_reg_count();
+    for (size_t i = 0; i < n_regs; ++i) {
+        const stmoe_backend_ext_t * ext = query_ext_for_reg(ggml_backend_reg_get(i));
+        if (ext && ext->host_unregister) {
+            ext->host_unregister(ptr);
+        }
+    }
 }
 
 stmoe_dev_dma_read_fn_t stmoe_dev_dma_reader(stmoe_dev_kind kind) {
-    switch (kind) {
-        case STMOE_DEV_VULKAN:
-#ifdef STREAMMOE_HAVE_VULKAN
-            return stmoe_dev_vulkan_dma_read;
-#else
-            return nullptr; // No Vulkan in this build (CPU-only tag).
-#endif
-        case STMOE_DEV_CUDA:
-#ifdef STREAMMOE_HAVE_CUDA
-            return stmoe_dev_cuda_dma_read;
-#else
-            return nullptr; // No CUDA in this build.
-#endif
-        case STMOE_DEV_CPU:
-        default:
-            return cpu_dma_read;
-    }
+    if (kind == STMOE_DEV_CPU) return cpu_dma_read;
+    const stmoe_backend_ext_t * ext = query_ext_for_kind(kind);
+    return ext ? ext->dma_read_async : nullptr;
 }
 
 stmoe_dev_dma_write_fn_t stmoe_dev_dma_writer(stmoe_dev_kind kind) {
-    switch (kind) {
-        case STMOE_DEV_VULKAN:
-#ifdef STREAMMOE_HAVE_VULKAN
-            return stmoe_dev_vulkan_dma_write;
-#else
-            return nullptr; // No Vulkan in this build (CPU-only tag).
-#endif
-        case STMOE_DEV_CUDA:
-#ifdef STREAMMOE_HAVE_CUDA
-            return stmoe_dev_cuda_dma_write;
-#else
-            return nullptr; // No CUDA in this build.
-#endif
-        case STMOE_DEV_CPU:
-        default:
-            return cpu_dma_write;
-    }
+    if (kind == STMOE_DEV_CPU) return cpu_dma_write;
+    const stmoe_backend_ext_t * ext = query_ext_for_kind(kind);
+    return ext ? ext->dma_write_async : nullptr;
 }
 
 stmoe_dev_dma_wait_fn_t stmoe_dev_dma_waiter(stmoe_dev_kind kind) {
-    switch (kind) {
-        case STMOE_DEV_VULKAN:
-#ifdef STREAMMOE_HAVE_VULKAN
-            return stmoe_dev_vulkan_dma_wait;
-#else
-            return nullptr; // No Vulkan in this build (CPU-only tag).
-#endif
-        case STMOE_DEV_CUDA:
-#ifdef STREAMMOE_HAVE_CUDA
-            return stmoe_dev_cuda_dma_wait;
-#else
-            return nullptr; // No CUDA in this build.
-#endif
-        case STMOE_DEV_CPU:
-        default:
-            return cpu_dma_wait;
-    }
+    if (kind == STMOE_DEV_CPU) return cpu_dma_wait;
+    const stmoe_backend_ext_t * ext = query_ext_for_kind(kind);
+    return ext ? ext->dma_wait : nullptr;
 }
 
 stmoe_dev_dma_poll_fn_t stmoe_dev_dma_poller(stmoe_dev_kind kind) {
-    switch (kind) {
-        case STMOE_DEV_VULKAN:
-#ifdef STREAMMOE_HAVE_VULKAN
-            return stmoe_dev_vulkan_dma_poll;
-#else
-            return nullptr; // No Vulkan in this build (CPU-only tag).
-#endif
-        case STMOE_DEV_CUDA:
-#ifdef STREAMMOE_HAVE_CUDA
-            return stmoe_dev_cuda_dma_poll;
-#else
-            return nullptr; // No CUDA in this build.
-#endif
-        case STMOE_DEV_CPU:
-        default:
-            return cpu_dma_poll;
-    }
+    if (kind == STMOE_DEV_CPU) return cpu_dma_poll;
+    const stmoe_backend_ext_t * ext = query_ext_for_kind(kind);
+    return ext ? ext->dma_poll : nullptr;
 }
 
 bool stmoe_dev_dma_available(stmoe_dev_kind kind) {
-    switch (kind) {
-        case STMOE_DEV_VULKAN:
-#ifdef STREAMMOE_HAVE_VULKAN
-            return true;
-#else
-            return false;
-#endif
-        case STMOE_DEV_CUDA:
-#ifdef STREAMMOE_HAVE_CUDA
-            return true;
-#else
-            return false;
-#endif
-        case STMOE_DEV_CPU:
-        default:
-            return true;
-    }
+    if (kind == STMOE_DEV_CPU) return true;
+    const stmoe_backend_ext_t * ext = query_ext_for_kind(kind);
+    return ext && ext->dma_read_async && ext->dma_write_async && ext->dma_wait && ext->dma_poll;
 }
 
 } // namespace stream_moe

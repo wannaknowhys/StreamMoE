@@ -1,24 +1,10 @@
-// Unit test: async DMA through the device interface (Phase 2).
-// Builds for every tag; without STREAMMOE_HAVE_CUDA it prints SKIP and exits 0.
-// With CUDA (StreamMoE_cuda tag) it exercises the real path on the P100:
-//   - a ggml CUDA buffer (device memory) filled with a known pattern,
-//   - host_offset == get_base + off, host_ptr == nullptr,
-//   - writer (HtoD) + reader (DtoH) round-trip with data comparison,
-//   - asyncness: the enqueue of a large copy returns in milliseconds while
-//     the copy itself takes measurably longer, and the returned token is
-//     non-null (a null token would mean the copy ran synchronously).
-//
-// The test uses the ggml backend registry API (ggml-base) plus cudart; on a
-// CUDA tag it also links the backend libs (ggml-cuda, ggml-vulkan), because
-// ggml_backend_load_all() pulls the registry, whose constructor references
-// the compiled-in backends reg functions. On CPU-only tags the CUDA
-// branch is compiled out and the test prints SKIP.
+// Unit test: async DMA through the device interface (Phase 2, DLL-ready).
+// Built for every tag; discovers backends dynamically via ggml_backend_load_all()
+// and exercises the real CUDA0 path on the P100 whenever ggml-cuda is loaded
+// (DLL or static). If CUDA0 is unavailable in the build/env, prints SKIP and
+// exits 0.
 
 #include "backend/device_iface.h"
-
-#ifdef STREAMMOE_HAVE_CUDA
-#include <cuda_runtime.h>
-#endif
 
 #include <chrono>
 #include <cstdint>
@@ -64,12 +50,11 @@ bool check_pattern(const uint8_t* p, size_t n, uint32_t seed) {
 } // namespace
 
 int main() {
-#ifdef STREAMMOE_HAVE_CUDA
     using namespace stream_moe;
     ggml_backend_load_all();
     ggml_backend_dev_t dev = ggml_backend_dev_by_name("CUDA0");
     if (!dev) {
-        std::fprintf(stderr, "[test_device_cuda] SKIP: no CUDA0 device in this build\n");
+        std::fprintf(stderr, "[test_device_cuda] SKIP: no CUDA0 device available\n");
         return 0;
     }
     ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
@@ -118,12 +103,9 @@ int main() {
     // transfer time. A synchronous implementation would make the enqueue
     // itself take the full transfer time (~40 ms over PCIe gen3 x16).
     std::vector<uint8_t> big_dst(kBig, 0);
-    // Pin the probe buffer BEFORE the timed enqueue: registering 512 MiB
-    // costs ~18 ms, which would blow the <10 ms enqueue budget if paid
-    // inside the call. The DMA layer sees the range as already-registered
-    // and enqueues directly against it.
-    check(cudaHostRegister(big_dst.data(), kBig, cudaHostRegisterDefault) == cudaSuccess,
-          "pre-pin 512 MiB probe buffer");
+    // Pre-pin the probe buffer through the backend-agnostic host_register hook
+    // so the timed enqueue avoids per-call registration overhead.
+    check(stmoe_dev_host_register(big_dst.data(), kBig), "pre-pin 512 MiB probe buffer");
     const uint64_t t0 = now_ms();
     void* big_tok = reader(buf, 0, big_dst.data(), kBig);
     const uint64_t enqueue_ms = now_ms() - t0;
@@ -131,8 +113,6 @@ int main() {
     check(enqueue_ms < 10, "large DtoH enqueue returns fast (<10 ms)");
     std::fprintf(stderr, "[test_device_cuda] large DtoH enqueue=%llums\n",
                  (unsigned long long)enqueue_ms);
-    // Poll must not block: call it once right after enqueue (the result may
-    // be true or false; what matters is that it returns promptly).
     const uint64_t p0 = now_ms();
     const bool polled = poller(big_tok);
     const uint64_t poll_ms = now_ms() - p0;
@@ -147,13 +127,9 @@ int main() {
     check(total_ms > 20, "large DtoH total time is real transfer time (>20 ms)");
     check(check_pattern(big_dst.data(), kSmall, 0x12345678u),
           "large DtoH first 1 MiB matches the pattern written by the writer");
-    cudaHostUnregister(big_dst.data());
+    stmoe_dev_host_unregister(big_dst.data());
 
     ggml_backend_buffer_free(buf);
     std::fprintf(stderr, "[test_device_cuda] %s (%d failure(s))\n", failures ? "FAILED" : "PASSED", failures);
     return failures ? 1 : 0;
-#else
-    std::fprintf(stderr, "[test_device_cuda] SKIP: STREAMMOE_HAVE_CUDA not defined in this build\n");
-    return 0;
-#endif
 }

@@ -53,13 +53,21 @@ endfunction()
 
 function(streammoe_target tgt)
     streammoe_inc(${tgt})
+    if(EXISTS "${LLAMA_BUILD_DIR}/bin/llama.dll" OR EXISTS "${LLAMA_BUILD_DIR}/bin/libllama.so" OR EXISTS "${LLAMA_BUILD_DIR}/bin/libllama.dylib")
+        target_compile_definitions(${tgt} PRIVATE LLAMA_SHARED GGML_SHARED)
+        if(NOT EXISTS "${LLAMA_BUILD_DIR}/ggml/src/ggml-cpu.lib" AND NOT EXISTS "${LLAMA_BUILD_DIR}/ggml/src/libggml-cpu.a")
+            target_compile_definitions(${tgt} PRIVATE GGML_BACKEND_DL)
+        endif()
+    endif()
     if(WIN32)
         target_link_libraries(${tgt} PRIVATE
             "${LLAMA_BUILD_DIR}/src/llama.lib"
             "${LLAMA_BUILD_DIR}/ggml/src/ggml.lib"
             "${LLAMA_BUILD_DIR}/ggml/src/ggml-base.lib"
-            "${LLAMA_BUILD_DIR}/ggml/src/ggml-cpu.lib"
             ws2_32 advapi32 synchronization)
+        if(EXISTS "${LLAMA_BUILD_DIR}/ggml/src/ggml-cpu.lib")
+            target_link_libraries(${tgt} PRIVATE "${LLAMA_BUILD_DIR}/ggml/src/ggml-cpu.lib")
+        endif()
         if(STREAMMOE_LIBOMP)
             target_link_libraries(${tgt} PRIVATE "${STREAMMOE_LIBOMP}")
         endif()
@@ -67,8 +75,10 @@ function(streammoe_target tgt)
         target_link_libraries(${tgt} PRIVATE
             "${LLAMA_BUILD_DIR}/src/libllama.a"
             "${LLAMA_BUILD_DIR}/ggml/src/libggml.a"
-            "${LLAMA_BUILD_DIR}/ggml/src/libggml-base.a"
-            "${LLAMA_BUILD_DIR}/ggml/src/libggml-cpu.a")
+            "${LLAMA_BUILD_DIR}/ggml/src/libggml-base.a")
+        if(EXISTS "${LLAMA_BUILD_DIR}/ggml/src/libggml-cpu.a")
+            target_link_libraries(${tgt} PRIVATE "${LLAMA_BUILD_DIR}/ggml/src/libggml-cpu.a")
+        endif()
     endif()
 endfunction()
 
@@ -115,33 +125,24 @@ add_executable(test_scatter_plan src/backend/scatter_plan.cpp tests/test_scatter
 streammoe_inc(test_scatter_plan)
 add_test(NAME test_scatter_plan COMMAND test_scatter_plan WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
-# test_device_cuda: async DMA through the device interface (Phase 2). Built
-# for every tag; without STREAMMOE_TEST_CUDA (set by build.bat :test from the
-# tag) it prints SKIP and exits 0. With CUDA it exercises the real path on
-# the P100 (ggml CUDA buffer + cudart round-trip + asyncness probe).
+# test_device_cuda: async DMA through the dynamic device interface (Phase 2).
+# Built for every tag; loads available backends at runtime via
+# ggml_backend_load_all() (DLLs when GGML_BACKEND_DL=ON, or linked static
+# backend archives below when present). If CUDA0 is absent at runtime, it
+# prints SKIP and exits 0; otherwise it exercises the real P100 path.
 add_executable(test_device_cuda src/backend/device_iface.cpp tests/test_device_cuda.cpp)
 streammoe_target(test_device_cuda)
-if(STREAMMOE_TEST_CUDA)
-    target_compile_definitions(test_device_cuda PRIVATE STREAMMOE_HAVE_CUDA=1)
-    target_sources(test_device_cuda PRIVATE src/backend/device_cuda.cpp)
+if(EXISTS "${LLAMA_BUILD_DIR}/ggml/src/ggml-cuda/ggml-cuda.lib")
     find_package(CUDAToolkit REQUIRED)
-    target_link_libraries(test_device_cuda PRIVATE CUDA::cudart)
-    # ggml_backend_load_all() pulls the backend registry (ggml.lib), whose
-    # constructor references the compiled-in backends reg functions. Those
-    # live in the backend libs, so link them when the llamalibs build
-    # produced them (llama.cpp fixed build layout: ggml/src/<be>/<be>.lib).
-    foreach(_be_lib ggml-cuda/ggml-cuda ggml-vulkan/ggml-vulkan)
-        if(EXISTS "${LLAMA_BUILD_DIR}/ggml/src/${_be_lib}.lib")
-            target_link_libraries(test_device_cuda PRIVATE "${LLAMA_BUILD_DIR}/ggml/src/${_be_lib}.lib")
-        endif()
-    endforeach()
-    # ggml-cuda objects may also need cuBLAS and the CUDA driver library.
-    target_link_libraries(test_device_cuda PRIVATE CUDA::cublas CUDA::cuda_driver)
-    # ggml-vulkan needs the Vulkan loader library.
-    if(EXISTS "${LLAMA_BUILD_DIR}/ggml/src/ggml-vulkan/ggml-vulkan.lib")
-        find_package(Vulkan REQUIRED)
-        target_link_libraries(test_device_cuda PRIVATE Vulkan::Vulkan)
-    endif()
+    target_link_libraries(test_device_cuda PRIVATE
+        "${LLAMA_BUILD_DIR}/ggml/src/ggml-cuda/ggml-cuda.lib"
+        CUDA::cudart CUDA::cublas CUDA::cuda_driver)
+endif()
+if(EXISTS "${LLAMA_BUILD_DIR}/ggml/src/ggml-vulkan/ggml-vulkan.lib")
+    find_package(Vulkan REQUIRED)
+    target_link_libraries(test_device_cuda PRIVATE
+        "${LLAMA_BUILD_DIR}/ggml/src/ggml-vulkan/ggml-vulkan.lib"
+        Vulkan::Vulkan)
 endif()
 add_test(NAME test_device_cuda COMMAND test_device_cuda WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 

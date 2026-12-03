@@ -340,9 +340,10 @@ function resolveWindowsCudaBin() {
     return null;
 }
 
-function buildSpawnEnv(run) {
+function buildSpawnEnv(run, bin) {
     const env = { ...process.env };
-    const wantsCuda = Boolean(run.hasCuda) || (typeof run.flavor === 'string' && run.flavor.toLowerCase().includes('cuda'));
+    const hasCudaSibling = bin && fs.existsSync(path.join(path.dirname(bin), 'ggml-cuda.dll'));
+    const wantsCuda = Boolean(run.hasCuda) || hasCudaSibling || (typeof run.flavor === 'string' && run.flavor.toLowerCase().includes('cuda'));
     if (wantsCuda) {
         const cudaBin = resolveWindowsCudaBin();
         if (cudaBin) {
@@ -369,7 +370,7 @@ async function runOne(run, opts = {}) {
     console.log(`\n=== ${path.basename(bin)} [${run.flavor}] ${run.model}/${run.engine}/${run.input} -> ${dir} ===`);
     console.log(`  Args: ${args.join(' ')}`);
 
-    const child = spawn(bin, args, { stdio: ['ignore', 'inherit', 'inherit'], env: buildSpawnEnv(run) });
+    const child = spawn(bin, args, { stdio: ['ignore', 'inherit', 'inherit'], env: buildSpawnEnv(run, bin) });
     try {
         await waitHealth(600000);
         await feedTask(run, dir, opts.tempOverride);

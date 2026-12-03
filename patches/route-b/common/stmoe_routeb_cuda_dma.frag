@@ -1,21 +1,19 @@
-// CUDA backend ops for the device interface (Phase 2, hardened).
-// Compiled only when GGML_CUDA=ON (see src/cmake/stmoe_routeb_sources.cmake).
-// Plain .cpp linked against cudart; no .cu file is needed because this file
-// only calls the CUDA runtime API (no kernels).
+// StreamMoE route-B extension: zero-syscall async CUDA DMA pool exported
+// through ggml_backend_cuda_reg_get_proc_address(reg, "stmoe_backend_ext").
+// Included at the route-B anchor in ggml-cuda.cu.
 //
-// Zero-syscall hot path:
+// Design:
 //   1. Persistent host buffers (scheduler load_pool_ and move_bounce_) are
-//      page-locked once at init via stmoe_dev_cuda_host_register. Transfers
-//      targeting already-pinned memory enqueue cudaMemcpyAsync directly with
-//      zero cudaHostRegister / cudaHostUnregister overhead.
-//   2. Unpinned transfers <= kBounceCap/2 use a single preallocated portable
-//      pinned bounce ring (64 MiB) + preallocated pooled cudaEvent_t tokens
-//      per device (zero cudaEventCreate / new / delete on the hot path).
-//   3. Enqueue functions never call cudaStreamSynchronize / cudaDeviceSynchronize
-//      on the happy path; completion is observed via cudaEventQuery (poll) or
-//      cudaEventSynchronize (wait).
+//      page-locked once at init via host_register -> cudaMemcpyAsync runs
+//      directly without per-transfer cudaHostRegister / Unregister overhead.
+//   2. Unpinned transfers <= kBounceCap/2 stage through a preallocated 64 MiB
+//      portable pinned bounce ring + 128 pooled cudaEvent_t tokens per device
+//      (with gen/waiters ABA guard), zero heap alloc or event creation hot path.
+//   3. Enqueue never blocks on cudaStreamSynchronize / cudaDeviceSynchronize;
+//      completion is observed via cudaEventQuery (poll) or cudaEventSynchronize
+//      (wait).
 
-#include "backend/device_iface.h"
+#include "../../../src/backend/stmoe_backend_ext.h"
 
 #include <cuda_runtime.h>
 
@@ -28,20 +26,15 @@
 #include <mutex>
 #include <unordered_map>
 
-namespace stream_moe {
-
 namespace {
 
-constexpr size_t kBounceCap = 64u * 1024u * 1024u;
-constexpr size_t kBounceAlign = 128u;
-constexpr size_t kMaxTokensPerDev = 128u;
+constexpr size_t stmoe_cuda_bounce_cap = 64u * 1024u * 1024u;
+constexpr size_t stmoe_cuda_bounce_align = 128u;
+constexpr size_t stmoe_cuda_max_tokens_per_dev = 128u;
 
-// Sentinel token meaning "enqueue failed". poll() returns true so callers do
-// not hang; wait() returns false so callers fail the transfer instead of
-// marking stale slots READY.
-uint8_t g_cuda_dma_failed_sentinel = 0;
+uint8_t g_stmoe_cuda_dma_failed_sentinel = 0;
 
-struct cuda_dma_token {
+struct stmoe_cuda_dma_token {
     cudaEvent_t event = nullptr;
     int         device = -1;
     uint64_t    gen = 0;
@@ -51,37 +44,37 @@ struct cuda_dma_token {
     bool        bounce_freed = true;
     size_t      bounce_off = 0;
     size_t      bounce_alloc_bytes = 0;
-    void*       dtoh_dst = nullptr;
+    void *      dtoh_dst = nullptr;
     size_t      copy_bytes = 0;
 };
 
-struct cuda_dev_state {
+struct stmoe_cuda_dev_state {
     int device = -1;
     cudaStream_t stream = nullptr;
-    std::array<cuda_dma_token, kMaxTokensPerDev> tokens;
+    std::array<stmoe_cuda_dma_token, stmoe_cuda_max_tokens_per_dev> tokens;
 };
 
-struct cuda_dma_pool_state {
+struct stmoe_cuda_dma_pool_state {
     std::mutex mtx;
-    std::unordered_map<int, std::unique_ptr<cuda_dev_state>> devs;
+    std::unordered_map<int, std::unique_ptr<stmoe_cuda_dev_state>> devs;
 
     uint64_t next_gen = 1;
-    uint8_t* bounce_base = nullptr;
-    bool     bounce_init_tried = false;
-    size_t   ring_head = 0;
-    size_t   ring_tail = 0;
-    size_t   ring_used = 0;
-    std::deque<cuda_dma_token*> bounce_fifo;
+    uint8_t * bounce_base = nullptr;
+    bool      bounce_init_tried = false;
+    size_t    ring_head = 0;
+    size_t    ring_tail = 0;
+    size_t    ring_used = 0;
+    std::deque<stmoe_cuda_dma_token *> bounce_fifo;
 };
 
-// Intentionally process-lifetime (allocated once, reclaimed by OS on exit) to
-// avoid Windows loader-lock / cudart teardown deadlocks in static destructors.
-cuda_dma_pool_state& dma_pool() {
-    static cuda_dma_pool_state* s = new cuda_dma_pool_state();
+// Process-lifetime allocation avoids Windows loader-lock / cudart teardown
+// deadlocks in DLL/static global destructors.
+stmoe_cuda_dma_pool_state & stmoe_cuda_dma_pool() {
+    static stmoe_cuda_dma_pool_state * s = new stmoe_cuda_dma_pool_state();
     return *s;
 }
 
-int cuda_device_of_ptr(const void* ptr) {
+int stmoe_cuda_device_of_ptr(const void * ptr) {
     cudaPointerAttributes attr;
     if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
         cudaGetLastError();
@@ -90,7 +83,7 @@ int cuda_device_of_ptr(const void* ptr) {
     return attr.device;
 }
 
-bool host_ptr_is_pinned(const void* ptr) {
+bool stmoe_cuda_host_ptr_is_pinned(const void * ptr) {
     cudaPointerAttributes attr;
     const cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
     if (err != cudaSuccess) {
@@ -100,27 +93,27 @@ bool host_ptr_is_pinned(const void* ptr) {
     return attr.type == cudaMemoryTypeHost;
 }
 
-cuda_dev_state* get_or_init_dev_locked(cuda_dma_pool_state& pool, int device) {
+stmoe_cuda_dev_state * stmoe_cuda_get_or_init_dev_locked(stmoe_cuda_dma_pool_state & pool, int device) {
     auto it = pool.devs.find(device);
     if (it != pool.devs.end()) return it->second.get();
 
-    auto st = std::make_unique<cuda_dev_state>();
+    auto st = std::make_unique<stmoe_cuda_dev_state>();
     st->device = device;
     if (cudaStreamCreateWithFlags(&st->stream, cudaStreamNonBlocking) != cudaSuccess) {
         std::fprintf(stderr, "[stream_moe/cuda] cudaStreamCreateWithFlags failed for device %d: %s\n",
                      device, cudaGetErrorString(cudaGetLastError()));
         return nullptr;
     }
-    for (auto& tok : st->tokens) {
+    for (auto & tok : st->tokens) {
         tok.device = device;
     }
-    cuda_dev_state* raw = st.get();
+    stmoe_cuda_dev_state * raw = st.get();
     pool.devs.emplace(device, std::move(st));
     return raw;
 }
 
-cuda_dma_token* acquire_token_locked(cuda_dma_pool_state& pool, cuda_dev_state* dst) {
-    for (auto& tok : dst->tokens) {
+stmoe_cuda_dma_token * stmoe_cuda_acquire_token_locked(stmoe_cuda_dma_pool_state & pool, stmoe_cuda_dev_state * dst) {
+    for (auto & tok : dst->tokens) {
         if (!tok.in_use && tok.waiters == 0) {
             if (!tok.event) {
                 if (cudaEventCreateWithFlags(&tok.event, cudaEventDisableTiming) != cudaSuccess) {
@@ -143,28 +136,25 @@ cuda_dma_token* acquire_token_locked(cuda_dma_pool_state& pool, cuda_dev_state* 
     return nullptr;
 }
 
-bool ensure_bounce_locked(cuda_dma_pool_state& pool) {
+bool stmoe_cuda_ensure_bounce_locked(stmoe_cuda_dma_pool_state & pool) {
     if (pool.bounce_base) return true;
     if (pool.bounce_init_tried) return false;
     pool.bounce_init_tried = true;
-    const cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&pool.bounce_base),
-                                          kBounceCap, cudaHostAllocPortable);
+    const cudaError_t err = cudaHostAlloc(reinterpret_cast<void **>(&pool.bounce_base),
+                                          stmoe_cuda_bounce_cap, cudaHostAllocPortable);
     if (err != cudaSuccess) {
         std::fprintf(stderr, "[stream_moe/cuda] cudaHostAlloc(%zu MiB) bounce ring failed: %s\n",
-                     kBounceCap / (1024 * 1024), cudaGetErrorString(err));
+                     stmoe_cuda_bounce_cap / (1024u * 1024u), cudaGetErrorString(err));
         pool.bounce_base = nullptr;
         return false;
     }
     return true;
 }
 
-void advance_bounce_head_locked(cuda_dma_pool_state& pool) {
+void stmoe_cuda_advance_bounce_head_locked(stmoe_cuda_dma_pool_state & pool) {
     while (!pool.bounce_fifo.empty()) {
-        cuda_dma_token* front = pool.bounce_fifo.front();
+        stmoe_cuda_dma_token * front = pool.bounce_fifo.front();
         if (!front->bounce_freed) {
-            // HtoD transfers can release their bounce slice as soon as the
-            // GPU event signals; DtoH slices must wait until dma_wait copies
-            // the bytes to dtoh_dst.
             if (front->dtoh_dst == nullptr && front->event &&
                 cudaEventQuery(front->event) == cudaSuccess) {
                 front->bounce_freed = true;
@@ -172,7 +162,7 @@ void advance_bounce_head_locked(cuda_dma_pool_state& pool) {
                 break;
             }
         }
-        pool.ring_head = (pool.ring_head + front->bounce_alloc_bytes) % kBounceCap;
+        pool.ring_head = (pool.ring_head + front->bounce_alloc_bytes) % stmoe_cuda_bounce_cap;
         pool.ring_used -= front->bounce_alloc_bytes;
         pool.bounce_fifo.pop_front();
     }
@@ -182,38 +172,36 @@ void advance_bounce_head_locked(cuda_dma_pool_state& pool) {
     }
 }
 
-bool try_alloc_bounce_locked(cuda_dma_pool_state& pool, size_t aligned_len,
-                             size_t& out_off, size_t& out_alloc_bytes) {
-    advance_bounce_head_locked(pool);
+bool stmoe_cuda_try_alloc_bounce_locked(stmoe_cuda_dma_pool_state & pool, size_t aligned_len,
+                                        size_t & out_off, size_t & out_alloc_bytes) {
+    stmoe_cuda_advance_bounce_head_locked(pool);
     if (pool.ring_used == 0) {
-        if (aligned_len > kBounceCap) return false;
+        if (aligned_len > stmoe_cuda_bounce_cap) return false;
         out_off = 0;
         out_alloc_bytes = aligned_len;
         pool.ring_head = 0;
-        pool.ring_tail = aligned_len % kBounceCap;
+        pool.ring_tail = aligned_len % stmoe_cuda_bounce_cap;
         pool.ring_used = aligned_len;
         return true;
     }
     if (pool.ring_tail > pool.ring_head) {
-        const size_t tail_avail = kBounceCap - pool.ring_tail;
+        const size_t tail_avail = stmoe_cuda_bounce_cap - pool.ring_tail;
         if (aligned_len <= tail_avail) {
             out_off = pool.ring_tail;
             out_alloc_bytes = aligned_len;
-            pool.ring_tail = (pool.ring_tail + aligned_len) % kBounceCap;
+            pool.ring_tail = (pool.ring_tail + aligned_len) % stmoe_cuda_bounce_cap;
             pool.ring_used += aligned_len;
             return true;
         }
-        // Wrap to 0 if there is space before ring_head.
         if (aligned_len <= pool.ring_head) {
             out_off = 0;
             out_alloc_bytes = tail_avail + aligned_len;
-            pool.ring_tail = aligned_len % kBounceCap;
+            pool.ring_tail = aligned_len % stmoe_cuda_bounce_cap;
             pool.ring_used += out_alloc_bytes;
             return true;
         }
         return false;
     }
-    // ring_tail <= ring_head with ring_used > 0: free gap is [ring_tail, ring_head).
     const size_t gap = pool.ring_head - pool.ring_tail;
     if (aligned_len <= gap) {
         out_off = pool.ring_tail;
@@ -225,49 +213,49 @@ bool try_alloc_bounce_locked(cuda_dma_pool_state& pool, size_t aligned_len,
     return false;
 }
 
-void* cuda_dma_enqueue(void* buffer, size_t off, void* host_ptr, size_t bytes, bool dtoh) {
+void * stmoe_cuda_dma_enqueue(void * buffer, size_t off, void * host_ptr, size_t bytes, bool dtoh) {
     if (bytes == 0) return nullptr;
     if (!buffer || !host_ptr) {
         std::fprintf(stderr, "[stream_moe/cuda] DMA: null buffer/host_ptr\n");
-        return &g_cuda_dma_failed_sentinel;
+        return &g_stmoe_cuda_dma_failed_sentinel;
     }
 
-    void* base = ggml_backend_buffer_get_base(static_cast<ggml_backend_buffer_t>(buffer));
+    void * base = ggml_backend_buffer_get_base(static_cast<ggml_backend_buffer_t>(buffer));
     if (!base) {
         std::fprintf(stderr, "[stream_moe/cuda] DMA: null device base\n");
-        return &g_cuda_dma_failed_sentinel;
+        return &g_stmoe_cuda_dma_failed_sentinel;
     }
-    void* dev_ptr = static_cast<uint8_t*>(base) + off;
-    const int device = cuda_device_of_ptr(dev_ptr);
+    void * dev_ptr = static_cast<uint8_t *>(base) + off;
+    const int device = stmoe_cuda_device_of_ptr(dev_ptr);
     if (device < 0) {
         std::fprintf(stderr, "[stream_moe/cuda] DMA: cannot resolve device for %p\n", dev_ptr);
-        return &g_cuda_dma_failed_sentinel;
+        return &g_stmoe_cuda_dma_failed_sentinel;
     }
     if (cudaSetDevice(device) != cudaSuccess) {
         std::fprintf(stderr, "[stream_moe/cuda] DMA: cudaSetDevice(%d) failed: %s\n",
                      device, cudaGetErrorString(cudaGetLastError()));
-        return &g_cuda_dma_failed_sentinel;
+        return &g_stmoe_cuda_dma_failed_sentinel;
     }
 
-    auto sync_copy = [&]() -> void* {
+    auto sync_copy = [&]() -> void * {
         const cudaError_t err = dtoh ? cudaMemcpy(host_ptr, dev_ptr, bytes, cudaMemcpyDeviceToHost)
                                      : cudaMemcpy(dev_ptr, host_ptr, bytes, cudaMemcpyHostToDevice);
         if (err != cudaSuccess) {
             std::fprintf(stderr, "[stream_moe/cuda] DMA sync fallback failed: %s\n",
                          cudaGetErrorString(err));
-            return &g_cuda_dma_failed_sentinel;
+            return &g_stmoe_cuda_dma_failed_sentinel;
         }
         return nullptr;
     };
 
-    const bool is_pinned = host_ptr_is_pinned(host_ptr);
-    cuda_dma_pool_state& pool = dma_pool();
+    const bool is_pinned = stmoe_cuda_host_ptr_is_pinned(host_ptr);
+    stmoe_cuda_dma_pool_state & pool = stmoe_cuda_dma_pool();
 
     if (is_pinned) {
         std::lock_guard<std::mutex> lk(pool.mtx);
-        cuda_dev_state* dst = get_or_init_dev_locked(pool, device);
+        stmoe_cuda_dev_state * dst = stmoe_cuda_get_or_init_dev_locked(pool, device);
         if (!dst) return sync_copy();
-        cuda_dma_token* tok = acquire_token_locked(pool, dst);
+        stmoe_cuda_dma_token * tok = stmoe_cuda_acquire_token_locked(pool, dst);
         if (!tok) {
             std::fprintf(stderr, "[stream_moe/cuda] DMA token pool exhausted on device %d, using sync fallback\n", device);
             return sync_copy();
@@ -287,29 +275,27 @@ void* cuda_dma_enqueue(void* buffer, size_t off, void* host_ptr, size_t bytes, b
             tok->in_use = false;
             return nullptr;
         }
-        return static_cast<void*>(tok);
+        return static_cast<void *>(tok);
     }
 
-    // Unpinned host memory: stage through the persistent 64 MiB pinned bounce
-    // ring instead of calling cudaHostRegister/cudaHostUnregister per transfer.
-    const size_t aligned_len = (bytes + kBounceAlign - 1u) & ~(kBounceAlign - 1u);
-    if (aligned_len > kBounceCap / 2u) {
+    const size_t aligned_len = (bytes + stmoe_cuda_bounce_align - 1u) & ~(stmoe_cuda_bounce_align - 1u);
+    if (aligned_len > stmoe_cuda_bounce_cap / 2u) {
         std::fprintf(stderr, "[stream_moe/cuda] unpinned transfer %zu B exceeds bounce half-cap, using sync fallback\n", bytes);
         return sync_copy();
     }
 
     std::unique_lock<std::mutex> lk(pool.mtx);
-    if (!ensure_bounce_locked(pool)) {
+    if (!stmoe_cuda_ensure_bounce_locked(pool)) {
         lk.unlock();
         return sync_copy();
     }
-    cuda_dev_state* dst = get_or_init_dev_locked(pool, device);
+    stmoe_cuda_dev_state * dst = stmoe_cuda_get_or_init_dev_locked(pool, device);
     if (!dst) {
         lk.unlock();
         return sync_copy();
     }
 
-    cuda_dma_token* tok = acquire_token_locked(pool, dst);
+    stmoe_cuda_dma_token * tok = stmoe_cuda_acquire_token_locked(pool, dst);
     if (!tok) {
         lk.unlock();
         std::fprintf(stderr, "[stream_moe/cuda] DMA token pool exhausted on device %d, using sync fallback\n", device);
@@ -319,22 +305,20 @@ void* cuda_dma_enqueue(void* buffer, size_t off, void* host_ptr, size_t bytes, b
     size_t bounce_off = 0, bounce_alloc_bytes = 0;
     size_t prev_head = 0, prev_tail = 0, prev_used = 0;
     for (;;) {
-        advance_bounce_head_locked(pool);
+        stmoe_cuda_advance_bounce_head_locked(pool);
         prev_head = pool.ring_head;
         prev_tail = pool.ring_tail;
         prev_used = pool.ring_used;
-        if (try_alloc_bounce_locked(pool, aligned_len, bounce_off, bounce_alloc_bytes)) {
+        if (stmoe_cuda_try_alloc_bounce_locked(pool, aligned_len, bounce_off, bounce_alloc_bytes)) {
             break;
         }
-        // Reclaim oldest in-flight HtoD bounce entry if possible.
         if (pool.bounce_fifo.empty()) {
             tok->in_use = false;
             lk.unlock();
             return sync_copy();
         }
-        cuda_dma_token* front = pool.bounce_fifo.front();
+        stmoe_cuda_dma_token * front = pool.bounce_fifo.front();
         if (front->dtoh_dst != nullptr) {
-            // DtoH caller has not called wait() yet; avoid stealing its bounce data.
             tok->in_use = false;
             lk.unlock();
             return sync_copy();
@@ -351,7 +335,7 @@ void* cuda_dma_enqueue(void* buffer, size_t off, void* host_ptr, size_t bytes, b
         }
     }
 
-    uint8_t* bounce_ptr = pool.bounce_base + bounce_off;
+    uint8_t * bounce_ptr = pool.bounce_base + bounce_off;
     tok->uses_bounce = true;
     tok->bounce_freed = false;
     tok->bounce_off = bounce_off;
@@ -391,12 +375,10 @@ void* cuda_dma_enqueue(void* buffer, size_t off, void* host_ptr, size_t bytes, b
         tok->in_use = false;
         return nullptr;
     }
-    return static_cast<void*>(tok);
+    return static_cast<void *>(tok);
 }
 
-} // namespace
-
-bool stmoe_dev_cuda_host_register(void* ptr, size_t bytes) {
+bool stmoe_cuda_host_register(void * ptr, size_t bytes) {
     if (!ptr || bytes == 0) return true;
     int dev_cnt = 0;
     if (cudaGetDeviceCount(&dev_cnt) != cudaSuccess || dev_cnt <= 0) {
@@ -413,7 +395,7 @@ bool stmoe_dev_cuda_host_register(void* ptr, size_t bytes) {
     return false;
 }
 
-void stmoe_dev_cuda_host_unregister(void* ptr) {
+void stmoe_cuda_host_unregister(void * ptr) {
     if (!ptr) return;
     const cudaError_t err = cudaHostUnregister(ptr);
     if (err != cudaSuccess && err != cudaErrorHostMemoryNotRegistered && err != cudaErrorCudartUnloading) {
@@ -424,26 +406,21 @@ void stmoe_dev_cuda_host_unregister(void* ptr) {
     }
 }
 
-void* stmoe_dev_cuda_buffer_host_ptr(ggml_backend_buffer_t /* buffer */) {
-    // CUDA device memory has no host map.
-    return nullptr;
+void * stmoe_cuda_dma_read_async(void * buffer, size_t off, void * dst, size_t bytes) {
+    return stmoe_cuda_dma_enqueue(buffer, off, dst, bytes, /* dtoh = */ true);
 }
 
-void* stmoe_dev_cuda_dma_read(void* buffer, size_t off, void* dst, size_t bytes) {
-    return cuda_dma_enqueue(buffer, off, dst, bytes, /* dtoh = */ true);
+void * stmoe_cuda_dma_write_async(void * buffer, size_t off, const void * src, size_t bytes) {
+    return stmoe_cuda_dma_enqueue(buffer, off, const_cast<void *>(src), bytes, /* dtoh = */ false);
 }
 
-void* stmoe_dev_cuda_dma_write(void* buffer, size_t off, const void* src, size_t bytes) {
-    return cuda_dma_enqueue(buffer, off, const_cast<void*>(src), bytes, /* dtoh = */ false);
-}
-
-bool stmoe_dev_cuda_dma_wait(stmoe_dev_dma_token_t token) {
+bool stmoe_cuda_dma_wait(void * token) {
     if (!token) return true;
-    if (token == &g_cuda_dma_failed_sentinel) return false;
-    cuda_dma_token* tok = static_cast<cuda_dma_token*>(token);
+    if (token == &g_stmoe_cuda_dma_failed_sentinel) return false;
+    stmoe_cuda_dma_token * tok = static_cast<stmoe_cuda_dma_token *>(token);
     const cudaError_t err = cudaEventSynchronize(tok->event);
 
-    cuda_dma_pool_state& pool = dma_pool();
+    stmoe_cuda_dma_pool_state & pool = stmoe_cuda_dma_pool();
     std::lock_guard<std::mutex> lk(pool.mtx);
     if (err == cudaSuccess && tok->uses_bounce && tok->dtoh_dst != nullptr && pool.bounce_base) {
         std::memcpy(tok->dtoh_dst, pool.bounce_base + tok->bounce_off, tok->copy_bytes);
@@ -451,7 +428,7 @@ bool stmoe_dev_cuda_dma_wait(stmoe_dev_dma_token_t token) {
     tok->bounce_freed = true;
     tok->in_use = false;
     if (tok->uses_bounce) {
-        advance_bounce_head_locked(pool);
+        stmoe_cuda_advance_bounce_head_locked(pool);
     }
     if (err != cudaSuccess) {
         std::fprintf(stderr, "[stream_moe/cuda] DMA wait failed: %s\n", cudaGetErrorString(err));
@@ -460,9 +437,9 @@ bool stmoe_dev_cuda_dma_wait(stmoe_dev_dma_token_t token) {
     return true;
 }
 
-bool stmoe_dev_cuda_dma_poll(stmoe_dev_dma_token_t token) {
-    if (!token || token == &g_cuda_dma_failed_sentinel) return true;
-    cuda_dma_token* tok = static_cast<cuda_dma_token*>(token);
+bool stmoe_cuda_dma_poll(void * token) {
+    if (!token || token == &g_stmoe_cuda_dma_failed_sentinel) return true;
+    stmoe_cuda_dma_token * tok = static_cast<stmoe_cuda_dma_token *>(token);
     const cudaError_t err = cudaEventQuery(tok->event);
     if (err == cudaSuccess) return true;
     if (err == cudaErrorNotReady) return false;
@@ -470,4 +447,18 @@ bool stmoe_dev_cuda_dma_poll(stmoe_dev_dma_token_t token) {
     return true;
 }
 
-} // namespace stream_moe
+const stmoe_backend_ext_t * stmoe_cuda_backend_ext(void) {
+    static const stmoe_backend_ext_t ext = {
+        STMOE_BACKEND_EXT_VERSION,
+        nullptr,
+        stmoe_cuda_host_register,
+        stmoe_cuda_host_unregister,
+        stmoe_cuda_dma_read_async,
+        stmoe_cuda_dma_write_async,
+        stmoe_cuda_dma_wait,
+        stmoe_cuda_dma_poll,
+    };
+    return &ext;
+}
+
+} // namespace

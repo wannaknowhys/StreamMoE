@@ -37,6 +37,7 @@ function parseArgv() {
         port: 8995,
         dryRun: false,
         strict: false,
+        includeCuda: false,
     };
     for (let i = 0; i < a.length; i++) {
         if (a[i] === '--flavor' || a[i] === '--flavors') p.flavor = a[++i];
@@ -51,6 +52,7 @@ function parseArgv() {
         else if (a[i] === '--port') p.port = Number(a[++i]);
         else if (a[i] === '--dry-run') p.dryRun = true;
         else if (a[i] === '--strict') p.strict = true;
+        else if (a[i] === '--include-cuda') p.includeCuda = true;
     }
     return p;
 }
@@ -165,12 +167,12 @@ function runSingleEngine(opts, engineJsonPath) {
             return a.localeCompare(b);
         });
 
-    if (!opts.engine && !flavorSupportsCuda(opts.flavor)) {
+    if (!opts.engine && !opts.includeCuda && !flavorSupportsCuda(opts.flavor)) {
         const before = placeFiles.length;
         placeFiles = placeFiles.filter((f) => !engineRequiresCuda(path.join(opts.enginesDir, f)));
         const skipped = before - placeFiles.length;
         if (skipped > 0) {
-            console.log(`[verify_places] Skipped ${skipped} CUDA engine(s) for non-CUDA flavor "${opts.flavor}".`);
+            console.log(`[verify_places] Skipped ${skipped} CUDA engine(s) for flavor "${opts.flavor}" (pass --include-cuda to include them).`);
         }
     }
 

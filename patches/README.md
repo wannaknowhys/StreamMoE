@@ -3,14 +3,13 @@
 > 用法：vendored `third_party/llama.cpp` 永不 commit；StreamMoE 全部改动以 patch 记录，
 > 按 phase 顺序 `git apply` 叠加复现。生成 patch 一律 `cmd /c "git -C third_party/llama.cpp
 > diff HEAD -- <文件> > patches\x.patch"`（PS 重定向写 UTF-16，禁）。
-> 最近整理：2026-09-03（frag 全主仓库 + features 宏机制 + server-context 纯锚点）。
+> 最近整理：2026-12-03（DLL 化：common/CMakeLists.txt 迁至 src/CMakeLists.txt、新增 ggml-cuda.cu 与 ggml-cpu/CMakeLists.txt Clang -mavxvnni 锚点、stmoe_backend_ext C ABI）。
 
 ## 总览（2026-09-03 重构后）
 
-- **vendored HEAD = 纯上游 `f280b2698`**；工作区 = 4 patch 全 apply 态。
+- **vendored HEAD = 纯上游 `f280b2698`**；工作区 = 3 patch 全 apply 态。
 - **frag（内容片段）全部在主仓库** `patches/<phase>/...`（单一来源，普通文件随主仓库 commit）：
-  - `patches/route-b/common/`：route-b 的 common 层 frag（含 `stmoe_routeb_vk_hostmap.frag`——
-    ggml-vulkan host map 导出函数体）+ server-context spec 打印 2 frag
+  - `patches/route-b/common/`：route-b 的 common 层 frag（含 `stmoe_routeb_vk_hostmap.frag`、`stmoe_routeb_vk_dma.frag`、`stmoe_routeb_cuda_dma.frag` —— Vulkan / CUDA 宿主映射与异步 DMA 通过 `stmoe_backend_ext` C ABI 导出）+ server-context spec 打印 2 frag
   - `patches/prefill-export/common/`：prefill 的 common 层 4 frag
   - `patches/prefill-export/include/`：prefill 的 llama.h 层 3 frag
 - **features 宏机制**：`build.bat llamalibs <tag>` 传 `-DSTREAM_MOE_FEATURES`（route_b /
@@ -30,15 +29,15 @@
   - `common/common.cpp` / `common/common.h`（route-b/prefill 锚点）
   - `common/preset.cpp`（route-b 参数追踪锚点）
   - `common/speculative.cpp` / `common/speculative.h`（route-b draft 池/统计锚点）
-  - `common/CMakeLists.txt`（`include(src/cmake/stmoe_routeb_sources.cmake OPTIONAL)`——引擎源列表搬主仓库）
+  - `ggml/src/ggml-cpu/CMakeLists.txt`（Clang `GGML_AVX_VNNI` `-mavxvnni` 补丁，支撑 `GGML_CPU_ALL_VARIANTS=ON`）
+  - `ggml/src/ggml-cuda/ggml-cuda.cu`（`STREAM_MOE_ROUTE_B` 保护 include `stmoe_routeb_cuda_dma.frag` 并注册 `stmoe_backend_ext`）
   - `include/llama.h`（prefill 3 锚点：includes/params/apis——frag 在 `patches/prefill-export/include/`）
+  - `src/CMakeLists.txt`（`include(src/cmake/stmoe_routeb_sources.cmake OPTIONAL)`——引擎源列表编入 `llama`，消除 DLL 循环依赖）
   - `src/llama-context.cpp` / `src/llama-context.h`（route-b 5 锚点 + prefill 导出 10 锚点）
   - `src/llama-kv-cache.cpp` / `src/llama-kv-cache.h`（prefill `get_v_storage` 锚点）
   - `tools/server/server.cpp`（prefill prefill-only/shutdown 锚点）
   - `tools/server/server-context.cpp`（**3 锚点**：route-b spec slot/dtore + prefill nout）
-  - `ggml/src/ggml-vulkan/ggml-vulkan.cpp`（**1 锚点**：`STREAM_MOE_ROUTE_B` 保护 include
-    `stmoe_routeb_vk_hostmap.frag`——函数体在 `patches/route-b/common/`；2026-09 由原
-    直插 patch `streammoe-vk-hostmap.patch` 改造，随 macros 走 features 全局 include 路径）
+  - `ggml/src/ggml-vulkan/ggml-vulkan.cpp`（`STREAM_MOE_ROUTE_B` 保护 include `stmoe_routeb_vk_hostmap.frag` / `stmoe_routeb_vk_dma.frag` 并挂 `.get_proc_address = stmoe_vk_reg_get_proc_address`）
 - `tsc_timer.patch`：`src/tsc_timer.h`（[TMR] `sm_tmr::timer`，析构打印经 `STREAM_MOE_TMR` env 门控）
 
 ### Phase 2a（可选）route-b-inject.patch
@@ -76,11 +75,12 @@ git -C third_party/llama.cpp apply patches\streammoe-macros.patch patches\tsc_ti
 
 | tag | STREAM_MOE_FEATURES | 宏（根 CMakeLists 定义）| 用途 |
 |---|---|---|---|
-| `main` | route_b | STREAM_MOE_ROUTE_B | route-B 完整推理（生产，纯 CPU 数值）|
-| `StreamMoE` | route_b | STREAM_MOE_ROUTE_B | **旗舰**：route-B + vulkan（vram device-pool 路径），无导出代码——llama-cli 对话/服务 |
-| `upstream_dump` | prefill_export | STREAM_MOE_PREFILL_EXPORT | prefill 导出（上游基准，无 vulkan）|
+| `main` | route_b | STREAM_MOE_ROUTE_B | `StreamMoE` 别名（生产 DLL 版）|
+| `StreamMoE` | route_b | STREAM_MOE_ROUTE_B | **旗舰动态多 DLL 版**：`BUILD_SHARED_LIBS=ON` + `GGML_BACKEND_DL=ON` + `GGML_CPU_ALL_VARIANTS=ON`（含 `ggml-vulkan.dll` / `ggml-cuda.dll`），无导出代码 |
+| `upstream_dump` | prefill_export | STREAM_MOE_PREFILL_EXPORT | 静态 prefill 导出（上游基准，无 vulkan）|
 | `upstream_vulkan_dump` | prefill_export | STREAM_MOE_PREFILL_EXPORT | 同 + vulkan（Vulkan0 对比）|
-| `StreamMoE_dump` | route_b,prefill_export | 两者 | 完整 StreamMoE 导出 |
+| `StreamMoE_dump` | route_b,prefill_export | 两者 | **完整导出动态多 DLL 版**：同上多 DLL + `prefill_export` |
+| `StreamMoE_cuda` | route_b | STREAM_MOE_ROUTE_B | 静态 CUDA+Vulkan 构建（`-march=znver3`）|
 | `asan` | route_b | STREAM_MOE_ROUTE_B | ASan（MSVC cl，build.bat asan）|
 
 - 变体隔离：每 tag 独立 `build/<tag>/llama-build`，features 固化在各自 CMakeCache。
@@ -89,8 +89,8 @@ git -C third_party/llama.cpp apply patches\streammoe-macros.patch patches\tsc_ti
 
 ## 主仓库 route-b 引擎源码（不靠 patch）
 
-`src/`（backend/io/loader/pool/profile/server）随主仓库 commit，经 2a 的
-`common/CMakeLists.txt`（STREAM_MOE_SRC）编进 llama-common。这是 StreamMoE 引擎本体，
+`src/`（backend/io/loader/pool/profile/server）随主仓库 commit，经 phase1 的
+`src/CMakeLists.txt`（STREAM_MOE_SRC）编进 `llama`（静态 `llama.lib` 或共享 `llama.dll`）。这是 StreamMoE 引擎本体，
 **不属 vendored patch**——单独 git 管理。
 
 ## 补丁铁律（添加 2026-09：消灭 phase2a/2b patch 的长线目标）

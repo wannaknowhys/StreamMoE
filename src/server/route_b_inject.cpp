@@ -155,7 +155,7 @@ std::shared_ptr<async_dio_engine> g_shared_dio;   // one IOCP engine for all poo
 
 } // namespace
 
-llama_model_tensor_buft_override* route_b_setup(
+LLAMA_API llama_model_tensor_buft_override* route_b_setup(
     const char* model_path,
     const std::vector<std::string>& extra_files,
     const std::vector<std::string>& pools,
@@ -171,6 +171,9 @@ llama_model_tensor_buft_override* route_b_setup(
     auto pool = std::make_unique<model_pool_t>();
     pool->model_path = model_path;
 
+    if (ggml_backend_reg_count() == 0) {
+        ggml_backend_load_all();
+    }
     stream_moe_register_backend();
 
     pool->buft = stream_moe_create_expert_buft();
@@ -415,7 +418,7 @@ llama_model_tensor_buft_override* route_b_setup(
     }
 }
 
-bool route_b_fill_dense(const char* tensor_name, ggml_tensor* t) {
+LLAMA_API bool route_b_fill_dense(const char* tensor_name, ggml_tensor* t) {
     if (!tensor_name || !t) return false;
     const std::string name(tensor_name);
     for (auto& p : g_pools) {
@@ -507,8 +510,11 @@ bool placement_is_host(const std::string& dev) {
 
 } // namespace
 
-bool route_b_dense_placement_validate(const char* spec) {
+LLAMA_API bool route_b_dense_placement_validate(const char* spec) {
     if (!spec || !*spec) return true;
+    if (ggml_backend_reg_count() == 0) {
+        ggml_backend_load_all();
+    }
     std::string dev;
     for (const char* key : { "C1", "C2", "GLOBAL" }) {
         if (!placement_lookup(spec, key, dev)) continue;
@@ -522,7 +528,7 @@ bool route_b_dense_placement_validate(const char* spec) {
     return true;
 }
 
-bool route_b_dense_placement_uses_gpu(const char* spec) {
+LLAMA_API bool route_b_dense_placement_uses_gpu(const char* spec) {
     std::string dev;
     for (const char* key : { "C1", "C2", "GLOBAL" }) {
         if (!placement_lookup(spec, key, dev)) continue;
@@ -531,7 +537,7 @@ bool route_b_dense_placement_uses_gpu(const char* spec) {
     return false;
 }
 
-const char* route_b_dense_device(const char* spec, int il, int n_layer_all) {
+LLAMA_API const char* route_b_dense_device(const char* spec, int il, int n_layer_all) {
     static thread_local std::string out;
     out.clear();
     const bool is_output = (il == n_layer_all);

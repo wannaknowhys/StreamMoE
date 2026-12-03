@@ -27,6 +27,7 @@ set CMD=%1
 if "%CMD%"=="" set CMD=build
 set TAG=%2
 if "%TAG%"=="" set TAG=main
+if "%TAG%"=="main" set TAG=StreamMoE
 set NAME=%3
 set OUT=build\%TAG%
 set LLAMA_BUILD=%OUT%\llama-build
@@ -57,14 +58,14 @@ if "%LLAMA_BUILD_TOOLS%"=="" set LLAMA_BUILD_TOOLS=ON
 rem STREAM_MOE features by tag (build.bat llamalibs <tag>). Feature macros are
 rem defined by the vendored root CMakeLists from -DSTREAM_MOE_FEATURES (whole
 rem build), not passed via CMAKE_CXX_FLAGS.
-rem   main                  -> route_b          (route-B full inference, production)
-rem   StreamMoE             -> route_b + vulkan (flagship: route-B with the vram
-rem                            device-pool path, NO prefill export - llama-cli
-rem                            dialogue / serving; = production main + vulkan)
+rem   main                  -> alias for StreamMoE (below)
+rem   StreamMoE             -> route_b + vulkan + cuda dynamic backend DLLs
+rem                            (GGML_BACKEND_DL=ON, GGML_CPU_ALL_VARIANTS=ON,
+rem                            NO prefill export - flagship dialogue / serving)
 rem   upstream_dump         -> prefill_export   (prefill export, no vulkan baseline)
 rem   upstream_vulkan_dump  -> prefill_export   (prefill export + vulkan, for Vulkan0 comparison)
-rem   StreamMoE_dump        -> route_b,prefill_export + vulkan (full StreamMoE export,
-rem                            with the Vulkan0 device-pool path; vs upstream_dump)
+rem   StreamMoE_dump        -> route_b,prefill_export + vulkan + cuda dynamic
+rem                            backend DLLs (full StreamMoE export; vs upstream_dump)
 rem   StreamMoE_cuda        -> route_b + vulkan + cuda (dual-backend tag: the
 rem                            CUDA0 device-pool path via async DMA; the P100
 rem                            runs CUDA because TCC hides it from Vulkan)
@@ -109,29 +110,42 @@ set STREAM_MOE_BUILD_TYPE=Release
 if "%TAG%"=="StreamMoE_latest"     set STREAM_MOE_BUILD_TYPE=RelWithDebInfo
 if "%TAG%"=="StreamMoE_dump_dbg"   set STREAM_MOE_BUILD_TYPE=RelWithDebInfo
 rem ---- CPU arch + backend by tag ----
-rem   main: production route-B. TODO: switch to GGML_CPU_ALL_VARIANTS (official
-rem         ggml-cpu-<arch> runtime dispatch, see F:/Dev/computer-use/llama); pinned
-rem         to znver3 (5950X) for now.
-rem   upstream_dump: prefill export, no vulkan (clean upstream baseline).
-rem   upstream_vulkan_dump: vulkan backend for Vulkan0 comparison.
-rem   StreamMoE_dump / StreamMoE_dump_dbg / StreamMoE: vulkan backend too - the
-rem         route-B Vulkan0 device-pool path (M1+) needs the device registered;
-rem         runs still default to CPU unless -ngl is given, so numerics land on
-rem         the same CPU kernels. StreamMoE = the flagship tag: route_b only (no
-rem         prefill export code), for llama-cli dialogue / serving / speed.
+rem   main -> StreamMoE: dynamic multi-DLL build (BUILD_SHARED_LIBS=ON,
+rem         GGML_BACKEND_DL=ON, GGML_NATIVE=OFF, GGML_CPU_ALL_VARIANTS=ON):
+rem         official runtime-dispatched ggml-cpu-*.dll + ggml-vulkan.dll + ggml-cuda.dll.
+rem   upstream_dump: static prefill export, no vulkan (clean upstream baseline).
+rem   upstream_vulkan_dump: static vulkan backend for Vulkan0 comparison.
+rem   StreamMoE_dump: dynamic multi-DLL export build (route_b,prefill_export +
+rem         ggml-cpu-*.dll + ggml-vulkan.dll + ggml-cuda.dll); runs default to CPU
+rem         unless --dense-placement / --moe-expert-pools / -ngl is given.
+rem   StreamMoE_latest / StreamMoE_dump_dbg / StreamMoE_cuda: static builds (-march=znver3).
+set STREAM_MOE_DL=OFF
+if "%TAG%"=="StreamMoE"      set STREAM_MOE_DL=ON
+if "%TAG%"=="StreamMoE_dump" set STREAM_MOE_DL=ON
+set STREAM_MOE_SHARED=OFF
+set STREAM_MOE_BACKEND_DL=OFF
+set STREAM_MOE_NATIVE=ON
+set STREAM_MOE_CPU_VARIANTS=OFF
 set STREAM_MOE_CPU_FLAGS=-march=znver3
+set STREAM_MOE_MSVC_RT=MultiThreaded
+if "%STREAM_MOE_DL%"=="ON" set STREAM_MOE_SHARED=ON
+if "%STREAM_MOE_DL%"=="ON" set STREAM_MOE_BACKEND_DL=ON
+if "%STREAM_MOE_DL%"=="ON" set STREAM_MOE_NATIVE=OFF
+if "%STREAM_MOE_DL%"=="ON" set STREAM_MOE_CPU_VARIANTS=ON
+if "%STREAM_MOE_DL%"=="ON" set STREAM_MOE_CPU_FLAGS=
+if "%STREAM_MOE_DL%"=="ON" set STREAM_MOE_MSVC_RT=MultiThreadedDLL
 set GGML_VULKAN_DEFAULT=OFF
+if "%STREAM_MOE_DL%"=="ON"          set GGML_VULKAN_DEFAULT=ON
 if "%TAG%"=="upstream_vulkan_dump" set GGML_VULKAN_DEFAULT=ON
-if "%TAG%"=="StreamMoE_dump"       set GGML_VULKAN_DEFAULT=ON
 if "%TAG%"=="StreamMoE_latest"     set GGML_VULKAN_DEFAULT=ON
 if "%TAG%"=="StreamMoE_dump_dbg"   set GGML_VULKAN_DEFAULT=ON
-if "%TAG%"=="StreamMoE"            set GGML_VULKAN_DEFAULT=ON
 if "%TAG%"=="StreamMoE_cuda"       set GGML_VULKAN_DEFAULT=ON
 rem env GGML_VULKAN=OFF still overrides (e.g. to rebuild a CPU-only StreamMoE_dump
 rem for an IDENTICAL baseline regression - see baseline_regression/README.md).
 if "%GGML_VULKAN%"=="" set GGML_VULKAN=%GGML_VULKAN_DEFAULT%
 set GGML_CUDA_DEFAULT=OFF
-if "%TAG%"=="StreamMoE_cuda" set GGML_CUDA_DEFAULT=ON
+if "%STREAM_MOE_DL%"=="ON"    set GGML_CUDA_DEFAULT=ON
+if "%TAG%"=="StreamMoE_cuda"  set GGML_CUDA_DEFAULT=ON
 if "%GGML_CUDA%"==""  set GGML_CUDA=%GGML_CUDA_DEFAULT%
 if "%GGML_HIP%"==""   set GGML_HIP=OFF
 if "%GGML_METAL%"=="" set GGML_METAL=OFF
@@ -159,16 +173,25 @@ set CUDA_TOOLCHAIN_ARGS=
 if "%GGML_CUDA%"=="ON" call :resolve_cuda_env
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 if "%GGML_CUDA%"=="ON" set CUDA_TOOLCHAIN_ARGS=-DCMAKE_CUDA_COMPILER="!CUDA_TOOLKIT_ROOT_FWD!/bin/nvcc.exe" -DCMAKE_CUDA_HOST_COMPILER="!CUDA_HOST_COMPILER_FWD!" -DCMAKE_CUDA_ARCHITECTURES=!CUDA_ARCHS! -DCUDAToolkit_ROOT="!CUDA_TOOLKIT_ROOT_FWD!"
+if exist "%LLAMA_BUILD%\CMakeCache.txt" (
+    findstr /C:"BUILD_SHARED_LIBS:BOOL=!STREAM_MOE_SHARED!" "%LLAMA_BUILD%\CMakeCache.txt" >nul
+    if errorlevel 1 (
+        echo [StreamMoE] BUILD_SHARED_LIBS flipped to !STREAM_MOE_SHARED! - wiping %LLAMA_BUILD% and %OUT%\cmake ...
+        if exist "%LLAMA_BUILD%" rmdir /s /q "%LLAMA_BUILD%"
+        if exist "%OUT%\cmake" rmdir /s /q "%OUT%\cmake"
+        mkdir "%LLAMA_BUILD%"
+    )
+)
 "%CMAKE%" -S third_party/llama.cpp -B "%LLAMA_BUILD%" -G Ninja ^
     -DCMAKE_MAKE_PROGRAM=%NINJA% ^
     -DCMAKE_C_COMPILER=%CLANG% ^
     -DCMAKE_CXX_COMPILER=%CLANGXX% ^
     -DCMAKE_RC_COMPILER=%RC% ^
-    -DCMAKE_BUILD_TYPE=%STREAM_MOE_BUILD_TYPE% -DBUILD_SHARED_LIBS=OFF ^
-    -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
+    -DCMAKE_BUILD_TYPE=%STREAM_MOE_BUILD_TYPE% -DBUILD_SHARED_LIBS=%STREAM_MOE_SHARED% -DGGML_BACKEND_DL=%STREAM_MOE_BACKEND_DL% ^
+    -DCMAKE_MSVC_RUNTIME_LIBRARY=%STREAM_MOE_MSVC_RT% ^
     -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=%LLAMA_BUILD_TOOLS% ^
     -DLLAMA_ALL_WARNINGS=OFF ^
-    -DLLAMA_CURL=OFF -DGGML_OPENMP=ON -DGGML_NATIVE=ON ^
+    -DLLAMA_CURL=OFF -DGGML_OPENMP=ON -DGGML_NATIVE=%STREAM_MOE_NATIVE% -DGGML_CPU_ALL_VARIANTS=%STREAM_MOE_CPU_VARIANTS% ^
     -DGGML_VULKAN=%GGML_VULKAN% -DGGML_CUDA=%GGML_CUDA% -DGGML_HIP=%GGML_HIP% ^
     -DGGML_METAL=%GGML_METAL% -DGGML_SYCL=%GGML_SYCL% ^
     -DCMAKE_C_FLAGS="-Wno-cast-qual %STREAM_MOE_CPU_FLAGS%" -DCMAKE_CXX_FLAGS="-Wno-cast-qual /EHsc %STREAM_MOE_CPU_FLAGS% %STREAM_MOE_LATEST_FLAG% %STREAM_MOE_TEMP_FLAG%" ^
@@ -214,26 +237,26 @@ if not exist "%LLAMA_BUILD%\src\llama.lib" (
     exit /b 1
 )
 echo [StreamMoE] Configuring + building tests (tag %TAG%) ...
-rem The CUDA device test (test_device_cuda) needs to know whether this tag
-rem builds ggml-cuda: derive it from the tag the same way :llamalibs does
-rem (env GGML_CUDA still overrides).
-if "%GGML_CUDA%"=="" if "%TAG%"=="StreamMoE_cuda" set GGML_CUDA=ON
-if "%GGML_CUDA%"=="" set GGML_CUDA=OFF
+set TEST_MSVC_RT=MultiThreaded
+if exist "%LLAMA_BUILD%\bin\llama.dll" set TEST_MSVC_RT=MultiThreadedDLL
+set TEST_NEED_CUDA=OFF
+if exist "%LLAMA_BUILD%\bin\ggml-cuda.dll" set TEST_NEED_CUDA=ON
+if "%TAG%"=="StreamMoE_cuda" set TEST_NEED_CUDA=ON
+if "%GGML_CUDA%"=="ON" set TEST_NEED_CUDA=ON
 set TEST_CUDA_ARGS=
-if "%GGML_CUDA%"=="ON" call :resolve_cuda_env
+if "%TEST_NEED_CUDA%"=="ON" call :resolve_cuda_env
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
-if "%GGML_CUDA%"=="ON" set TEST_CUDA_ARGS=-DCUDAToolkit_ROOT="!CUDA_TOOLKIT_ROOT_FWD!"
-if "%GGML_CUDA%"=="ON" set "PATH=!CUDA_TOOLKIT_ROOT!\bin;!PATH!"
+if "%TEST_NEED_CUDA%"=="ON" set TEST_CUDA_ARGS=-DCUDAToolkit_ROOT="!CUDA_TOOLKIT_ROOT_FWD!"
+if "%TEST_NEED_CUDA%"=="ON" set "PATH=!CUDA_TOOLKIT_ROOT!\bin;!PATH!"
 "%CMAKE%" -S . -B "%OUT%\cmake" -G Ninja ^
     -DCMAKE_MAKE_PROGRAM=%NINJA% ^
     -DCMAKE_C_COMPILER=%CLANG% ^
     -DCMAKE_CXX_COMPILER=%CLANGXX% ^
     -DCMAKE_RC_COMPILER=%RC% ^
-    -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
+    -DCMAKE_MSVC_RUNTIME_LIBRARY=%TEST_MSVC_RT% ^
     -DCMAKE_BUILD_TYPE=Release ^
     -DLLAMA_BUILD_DIR="%CD%\%LLAMA_BUILD%" ^
-    -DSTREAMMOE_LIBOMP=%LIBOMP% ^
-    -DSTREAMMOE_TEST_CUDA=%GGML_CUDA% %TEST_CUDA_ARGS%
+    -DSTREAMMOE_LIBOMP=%LIBOMP% %TEST_CUDA_ARGS%
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 echo [StreamMoE] Building unit-test executables ...
 rem test_async_dio is DISABLED (SoA refactor - see CMakeLists.txt) - keep the
@@ -241,6 +264,7 @@ rem list in sync with the enabled test targets there.
 "%NINJA%" -C "%OUT%\cmake" test_moe_loader test_profiler test_scheduler test_slot test_mix_plan test_scatter_plan test_device_cuda
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 copy /Y "%LIBOMP_DLL%" "%OUT%\bin\libomp.dll" >nul
+if exist "%LLAMA_BUILD%\bin\*.dll" copy /Y "%LLAMA_BUILD%\bin\*.dll" "%OUT%\bin\" >nul
 echo [StreamMoE] Running ctest ...
 "%NINJA%" -C "%OUT%\cmake" test
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
@@ -292,12 +316,14 @@ if not exist "%LLAMA_BUILD%\src\llama.lib" (
     echo [-] libllama libs missing for tag %TAG%. Run first: build.bat llamalibs %TAG%
     exit /b 1
 )
+set CONV_MSVC_RT=MultiThreaded
+if exist "%LLAMA_BUILD%\bin\llama.dll" set CONV_MSVC_RT=MultiThreadedDLL
 "%CMAKE%" -S . -B "%OUT%\cmake" -G Ninja ^
     -DCMAKE_MAKE_PROGRAM=%NINJA% ^
     -DCMAKE_C_COMPILER=%CLANG% ^
     -DCMAKE_CXX_COMPILER=%CLANGXX% ^
     -DCMAKE_RC_COMPILER=%RC% ^
-    -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
+    -DCMAKE_MSVC_RUNTIME_LIBRARY=%CONV_MSVC_RT% ^
     -DCMAKE_BUILD_TYPE=Release ^
     -DLLAMA_BUILD_DIR="%CD%\%LLAMA_BUILD%" ^
     -DSTREAMMOE_LIBOMP=%LIBOMP%
@@ -305,6 +331,7 @@ if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 "%NINJA%" -C "%OUT%\cmake" stream_moe_convert
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 copy /Y "%LIBOMP_DLL%" "%OUT%\bin\libomp.dll" >nul
+if exist "%LLAMA_BUILD%\bin\*.dll" copy /Y "%LLAMA_BUILD%\bin\*.dll" "%OUT%\bin\" >nul
 echo [+] converter built: %OUT%\bin\stream_moe_convert.exe
 exit /b 0
 
