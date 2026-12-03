@@ -1,0 +1,12 @@
+{
+  "engine": "place-c1ram-c2ram-exp-cu2-0ram",
+  "extra": [
+    "--expert-backend",
+    "--fit",
+    "off",
+    "--moe-expert-pools",
+    "CUDA0:2048",
+    "--dense-placement",
+    "C1:RAM,C2:RAM"
+  ]
+}

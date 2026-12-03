@@ -1,0 +1,12 @@
+{
+  "engine": "place-c1vk-c2cu",
+  "extra": [
+    "--expert-backend",
+    "--fit",
+    "off",
+    "--moe-expert-pools",
+    "RAM:${pool}",
+    "--dense-placement",
+    "C1:Vulkan0,C2:CUDA0"
+  ]
+}

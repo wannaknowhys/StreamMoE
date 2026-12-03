@@ -84,6 +84,27 @@ function extractAssistantContent(chatJsonPath) {
     }
 }
 
+function flavorSupportsCuda(flavorName) {
+    const specPath = path.join(REPO_ROOT, 'tools', 'run_specs', 'flavors', `${flavorName}.json`);
+    if (fs.existsSync(specPath)) {
+        try {
+            const spec = JSON.parse(fs.readFileSync(specPath, 'utf8').replace(/^\uFEFF/, ''));
+            if (spec.hasCuda !== undefined) return Boolean(spec.hasCuda);
+        } catch (_) {}
+    }
+    return String(flavorName || '').toLowerCase().includes('cuda');
+}
+
+function engineRequiresCuda(enginePath) {
+    try {
+        const spec = JSON.parse(fs.readFileSync(enginePath, 'utf8').replace(/^\uFEFF/, ''));
+        const extra = Array.isArray(spec.extra) ? spec.extra : [];
+        return extra.some((item) => typeof item === 'string' && /\bCUDA\d*\b/i.test(item));
+    } catch (_) {
+        return false;
+    }
+}
+
 function runSingleEngine(opts, engineJsonPath) {
     return new Promise((resolve) => {
         const runnerScript = path.join(REPO_ROOT, 'tools', 'run_export.js');
@@ -143,6 +164,15 @@ function runSingleEngine(opts, engineJsonPath) {
             if (b === 'place-cpu.json') return 1;
             return a.localeCompare(b);
         });
+
+    if (!opts.engine && !flavorSupportsCuda(opts.flavor)) {
+        const before = placeFiles.length;
+        placeFiles = placeFiles.filter((f) => !engineRequiresCuda(path.join(opts.enginesDir, f)));
+        const skipped = before - placeFiles.length;
+        if (skipped > 0) {
+            console.log(`[verify_places] Skipped ${skipped} CUDA engine(s) for non-CUDA flavor "${opts.flavor}".`);
+        }
+    }
 
     if (opts.engine) {
         const target = opts.engine.toLowerCase();

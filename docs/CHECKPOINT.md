@@ -1,7 +1,18 @@
 # StreamMoE 项目检查点 (CHECKPOINT.md)
 
 > **用途**：opencode 会话上下文被压缩/重开时，先读本文件 + `docs/PROJECT_STRUCTURE.md` + `patches/README.md` 恢复状态。
-> **最近更新**：2026-12-02（**CUDA/Vulkan 架构加固 + 真异步 DMA + N-Tier 动态 LLC 落地并全套过门禁**）。
+> **最近更新**：2026-12-03（**通用 $O(N)$ 跨设备 D2D + 异形连续张量搬运修复 + 20 项多卡/N-Tier Placement 测试矩阵全通**）。
+> **2026-12-03 补记（通用 D2D + `{RAM, Vulkan0, CUDA0}` 全排列矩阵全通）**：
+> - **通用 $O(N)$ 跨 GPU D2D 与异形连续张量修复**（`src/backend/minigraph_exec.cpp`）：
+>   - `pinned_staging_t` 改为按 `ggml_backend_dev_t` 分池常驻，避免双 GPU 交替中转反复释放/重分锁页缓冲。
+>   - 新增 `copy_tensor_d2d` 与 `dispatch_relay_batch` 批量 `d2d_items`：同后端同布局优先走原生 `ggml_backend_buffer_copy_tensor` 快路径（如 CUDA P2P / Vulkan buffer copy）；跨厂商（`CUDA<->Vulkan`）或仅字节连续但形状/stride 不同（如 `t.acc` 2D vs `moe_out` 3D 视图）统一走常驻 pinned host staging 批量 `get_async` → `sync` → `set_async` → `sync`，兼容 2D strided 拷贝，彻底消除此前 `C1:CUDA0,C2:Vulkan0` / `C1:Vulkan0,C2:CUDA0` 触发的 `GGML_ASSERT(ggml_are_same_layout(src, dst))`。
+> - **20 个新 Placement JSON 与 `StreamMoE_cuda` 运行支持**：
+>   - `tools/run_specs/engines/` 新增 20 项 `place-*.json`（补全 `{RAM, Vulkan0, CUDA0}` 全部 9 组 `(C1, C2)` 排列，覆盖单设备 0-RAM、异构双卡双向 0-RAM GPU-LLC、3 级微量 `RAM:32`、及紧 `512M + RAM:32` 压测）。
+>   - 新增 `tools/run_specs/flavors/StreamMoE_cuda.json`；`tools/run_export.js` 自动为 CUDA flavor 注入 `PATH`；`baseline_regression/tools/verify_places.js` 为非 CUDA flavor 自动跳过需 `CUDA` 的规格。
+> - **验证结果（全部在最终代码修改后实测通过）**：
+>   - `build.bat llamalibs dual` + `StreamMoE_cuda` + `upstream_dump` 均 Fresh 通过；`build.bat test StreamMoE` 与 `StreamMoE_cuda` 均 **7/7 PASS**（含 `check_tensor_data` PASS 与 P100 `test_device_cuda`）。
+>   - `verify_places.js --flavor StreamMoE_cuda` 全量 **32/32 `0 ERROR`**（`20 PASS` + `12 跨后端浮点微差`，涵盖双向 `C1:CUDA0,C2:Vulkan0` / `C1:Vulkan0,C2:CUDA0`）。
+>   - `baseline_regression\run_baseline.bat moe_129_8192_vk` **RESULT: PASS**（embd `121/129=93.8%` `cos>=0.99`, `max_KL=4.027535e-01`, upstream `IDENTICAL`, 非 CUDA places **15/15 `0 ERROR`**（`9 PASS / 6 DIFF`）, repeat-consistency 4/4 PASS, `smoke_cli` 11.85s PASS）。
 > **2026-12-02 补记（CUDA/Vulkan 加固 + 真异步 DMA + N-Tier 动态 LLC）**：
 > - **Host-Offset 去重 & 统一基址算术**（`src/backend/device_iface.*`、`patches/route-b/common/stmoe_routeb_vk_hostmap.frag`、`minigraph_exec.cpp`、`tests/test_device_cuda.cpp`）：移除冗余 `stmoe_dev_buffer_host_offset` / `stmoe_vk_buffer_host_offset` 后端分发，统一内联 `stmoe_buffer_offset(buffer, off)`，新增 `stmoe_dev_host_register`/`unregister`。
 > - **CUDA 零系统调用异步 DMA**（`src/backend/device_cuda.cpp`）：`load_pool_` 与 `move_bounce_` 初始化期一次页锁定直走 `cudaMemcpyAsync`；未锁定小块走 64 MiB portable pinned bounce ring + 每设备 128 池化 `cudaEvent_t` + 代际 `gen`/`waiters` 回收防护，热路径无 `cudaHostRegister`、`cudaEventCreate` 或 `new`/`delete`。

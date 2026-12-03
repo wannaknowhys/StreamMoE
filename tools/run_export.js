@@ -318,6 +318,46 @@ async function feedTask(run, dir, tempOverride) {
     } else throw new Error('[run_export] unknown feed type ' + f.type);
 }
 
+function resolveWindowsCudaBin() {
+    if (process.platform !== 'win32') return null;
+    const candidates = [];
+    if (process.env.CUDA_TOOLKIT_ROOT) candidates.push(process.env.CUDA_TOOLKIT_ROOT);
+    if (process.env.CUDA_PATH) candidates.push(process.env.CUDA_PATH);
+    const cudaBase = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'NVIDIA GPU Computing Toolkit', 'CUDA');
+    if (fs.existsSync(cudaBase)) {
+        try {
+            const dirs = fs.readdirSync(cudaBase, { withFileTypes: true })
+                .filter((d) => d.isDirectory() && /^v\d+/i.test(d.name))
+                .map((d) => d.name)
+                .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+            if (dirs.length > 0) candidates.push(path.join(cudaBase, dirs[dirs.length - 1]));
+        } catch (_) {}
+    }
+    for (const root of candidates) {
+        const binDir = path.join(root.replace(/[\\/]+$/, ''), 'bin');
+        if (fs.existsSync(binDir)) return binDir;
+    }
+    return null;
+}
+
+function buildSpawnEnv(run) {
+    const env = { ...process.env };
+    const wantsCuda = Boolean(run.hasCuda) || (typeof run.flavor === 'string' && run.flavor.toLowerCase().includes('cuda'));
+    if (wantsCuda) {
+        const cudaBin = resolveWindowsCudaBin();
+        if (cudaBin) {
+            const curPath = env.PATH || env.Path || '';
+            const parts = curPath.split(path.delimiter).map((p) => p.toLowerCase());
+            if (!parts.includes(cudaBin.toLowerCase())) {
+                const updated = curPath ? `${cudaBin}${path.delimiter}${curPath}` : cudaBin;
+                env.PATH = updated;
+                if ('Path' in env) env.Path = updated;
+            }
+        }
+    }
+    return env;
+}
+
 async function runOne(run, opts = {}) {
     const outRoot = opts.outRoot || OUT_ROOT;
     const dir = path.join(outRoot, run.flavor || 'default', run.model, run.engine, run.input);
@@ -329,7 +369,7 @@ async function runOne(run, opts = {}) {
     console.log(`\n=== ${path.basename(bin)} [${run.flavor}] ${run.model}/${run.engine}/${run.input} -> ${dir} ===`);
     console.log(`  Args: ${args.join(' ')}`);
 
-    const child = spawn(bin, args, { stdio: ['ignore', 'inherit', 'inherit'] });
+    const child = spawn(bin, args, { stdio: ['ignore', 'inherit', 'inherit'], env: buildSpawnEnv(run) });
     try {
         await waitHealth(600000);
         await feedTask(run, dir, opts.tempOverride);

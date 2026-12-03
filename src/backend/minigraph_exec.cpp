@@ -9,6 +9,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -22,7 +23,6 @@
 #include <vector>
 
 #ifdef STREAM_MOE_TEMP
-#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -81,51 +81,160 @@ struct parsed_node_t {
 #define MOE_ID_AT(ids, t, k) \
     (*(const int32_t*)((const char*)(ids)->data + (size_t)(t) * (ids)->nb[1] + (size_t)(k) * (ids)->nb[0]))
 
-// Fast host-pinned staging buffer for device transfers (H2D / D2H / control-plane).
-// Bypasses the unpinned fallback in ggml-vulkan that serializes every get_async / set_async call.
+// Fast host-pinned staging buffer for device transfers (H2D / D2H / D2D / control-plane).
+// Keeps one grow-only pinned buffer per device so alternating transfers across
+// multiple GPUs never free/reallocate pinned staging memory between layers.
 struct pinned_staging_t {
-    ggml_backend_buffer_t buf = nullptr;
-    size_t                size = 0;
-    ggml_backend_dev_t    dev = nullptr;
+    struct entry_t {
+        ggml_backend_buffer_t buf  = nullptr;
+        size_t                size = 0;
+    };
+    std::unordered_map<ggml_backend_dev_t, entry_t> entries_;
 
     ~pinned_staging_t() {
-        if (buf) {
-            ggml_backend_buffer_free(buf);
-            buf = nullptr;
+        for (auto & kv : entries_) {
+            if (kv.second.buf) {
+                ggml_backend_buffer_free(kv.second.buf);
+                kv.second.buf = nullptr;
+            }
         }
+        entries_.clear();
     }
 
     void * ensure(ggml_backend_dev_t d, size_t needed) {
-        if (!d) return nullptr;
-        if (dev != d && buf) {
-            ggml_backend_buffer_free(buf);
-            buf = nullptr;
-            size = 0;
+        if (!d || needed == 0) return nullptr;
+        entry_t & e = entries_[d];
+        if (needed <= e.size && e.buf) {
+            return ggml_backend_buffer_get_base(e.buf);
         }
-        dev = d;
-        if (needed <= size && buf) {
-            return ggml_backend_buffer_get_base(buf);
-        }
-        if (buf) {
-            ggml_backend_buffer_free(buf);
-            buf = nullptr;
+        if (e.buf) {
+            ggml_backend_buffer_free(e.buf);
+            e.buf = nullptr;
+            e.size = 0;
         }
         ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(d);
         if (!host_buft) return nullptr;
-        const size_t alloc_sz = ((needed + 65535) / 65536) * 65536;
-        buf = ggml_backend_buft_alloc_buffer(host_buft, alloc_sz);
-        if (!buf) {
-            size = 0;
-            return nullptr;
-        }
-        size = alloc_sz;
-        return ggml_backend_buffer_get_base(buf);
+        const size_t alloc_sz = ((needed + 65535u) / 65536u) * 65536u;
+        e.buf = ggml_backend_buft_alloc_buffer(host_buft, alloc_sz);
+        if (!e.buf) return nullptr;
+        e.size = alloc_sz;
+        return ggml_backend_buffer_get_base(e.buf);
     }
 };
 
 static pinned_staging_t g_pinned_control;
 static pinned_staging_t g_pinned_h2d;
 static pinned_staging_t g_pinned_d2h;
+static pinned_staging_t g_pinned_d2d;
+static std::vector<uint8_t> g_d2d_fallback_buf;
+
+static inline ggml_backend_dev_t tensor_device(const ggml_tensor * t) {
+    if (!t) return nullptr;
+    ggml_backend_buffer_t buf = tensor_resolve_buffer(t);
+    if (!buf) return nullptr;
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+    return buft ? ggml_backend_buft_get_device(buft) : nullptr;
+}
+
+static inline bool tensor_is_host_mem(const ggml_tensor * t) {
+    if (!t) return true;
+    ggml_backend_buffer_t buf = tensor_resolve_buffer(t);
+    if (!buf) return true;
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+    return !buft || ggml_backend_buft_is_host(buft);
+}
+
+static inline ggml_backend_t backend_for_device(ggml_backend_dev_t dev) {
+    const char * nm = dev ? ggml_backend_dev_name(dev) : nullptr;
+    return nm ? route_b_device_backend(nm) : nullptr;
+}
+
+static void * ensure_d2d_bounce(ggml_backend_dev_t d1, ggml_backend_dev_t d2, size_t needed) {
+    auto is_cuda = [](ggml_backend_dev_t d) {
+        const char * nm = d ? ggml_backend_dev_name(d) : nullptr;
+        return nm && std::strncmp(nm, "CUDA", 4) == 0;
+    };
+    ggml_backend_dev_t first  = is_cuda(d2) && !is_cuda(d1) ? d2 : d1;
+    ggml_backend_dev_t second = (first == d1) ? d2 : d1;
+    if (void * p = g_pinned_d2d.ensure(first, needed)) return p;
+    if (second && second != first) {
+        if (void * p = g_pinned_d2d.ensure(second, needed)) return p;
+    }
+    if (g_d2d_fallback_buf.size() < needed) g_d2d_fallback_buf.resize(needed);
+    return g_d2d_fallback_buf.data();
+}
+
+// Universal O(N) tensor transfer across any backend pair and contiguous reshaped
+// views:
+//   1. Same-backend / P2P fast path via ggml_backend_buffer_copy_tensor when
+//      layouts match.
+//   2. Contiguous equal-byte bounce through persistent pinned host memory for
+//      cross-vendor (e.g. CUDA<->Vulkan) or reshaped contiguous views (e.g.
+//      [d, nt] <-> [d, 1, nt]).
+//   3. Contiguous-row 2D strided bounce when 2D row layout matches.
+static void copy_tensor_d2d(const ggml_tensor * src, ggml_tensor * dst) {
+    if (!src || !dst || src == dst) return;
+    const size_t nbytes = ggml_nbytes(src);
+    if (nbytes == 0) return;
+
+    ggml_backend_buffer_t src_buf = tensor_resolve_buffer(src);
+    ggml_backend_buffer_t dst_buf = tensor_resolve_buffer(dst);
+
+    if (src_buf && dst_buf && ggml_are_same_layout(src, dst) &&
+        ggml_backend_buffer_copy_tensor(src, dst)) {
+        return;
+    }
+
+    ggml_backend_dev_t src_dev = tensor_device(src);
+    ggml_backend_dev_t dst_dev = tensor_device(dst);
+    ggml_backend_t src_be = (!tensor_is_host_mem(src)) ? backend_for_device(src_dev) : nullptr;
+    ggml_backend_t dst_be = (!tensor_is_host_mem(dst)) ? backend_for_device(dst_dev) : nullptr;
+
+    if (ggml_is_contiguous(src) && ggml_is_contiguous(dst) && nbytes == ggml_nbytes(dst)) {
+        void * bounce = ensure_d2d_bounce(src_dev, dst_dev, nbytes);
+        if (src_be) {
+            ggml_backend_tensor_get_async(src_be, src, bounce, 0, nbytes);
+            ggml_backend_synchronize(src_be);
+        } else {
+            tensor_read_host(src, bounce, 0, nbytes);
+        }
+        if (dst_be) {
+            ggml_backend_tensor_set_async(dst_be, dst, bounce, 0, nbytes);
+            ggml_backend_synchronize(dst_be);
+        } else {
+            tensor_write_host(dst, bounce, 0, nbytes);
+        }
+        return;
+    }
+
+    const size_t row_bytes = ggml_row_size(src->type, src->ne[0]);
+    if (src->type == dst->type &&
+        src->ne[0] == dst->ne[0] && src->ne[1] == dst->ne[1] &&
+        src->ne[2] == 1 && dst->ne[2] == 1 &&
+        src->ne[3] == 1 && dst->ne[3] == 1 &&
+        src->nb[0] == ggml_type_size(src->type) &&
+        dst->nb[0] == ggml_type_size(dst->type) &&
+        src_buf && dst_buf) {
+        const size_t n_rows = static_cast<size_t>(src->ne[1]);
+        const size_t packed = row_bytes * n_rows;
+        void * bounce = ensure_d2d_bounce(src_dev, dst_dev, packed);
+        ggml_backend_tensor_get_2d(src, bounce, 0, row_bytes, n_rows, src->nb[1], row_bytes);
+        ggml_backend_tensor_set_2d(dst, bounce, 0, row_bytes, n_rows, dst->nb[1], row_bytes);
+        return;
+    }
+
+    std::fprintf(stderr,
+                 "[stream_moe] copy_tensor_d2d: incompatible layouts "
+                 "src='%s'(type=%d ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu,%zu] bytes=%zu) "
+                 "dst='%s'(type=%d ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu,%zu] bytes=%zu)\n",
+                 src->name, (int) src->type,
+                 (long long) src->ne[0], (long long) src->ne[1], (long long) src->ne[2], (long long) src->ne[3],
+                 src->nb[0], src->nb[1], src->nb[2], src->nb[3], nbytes,
+                 dst->name, (int) dst->type,
+                 (long long) dst->ne[0], (long long) dst->ne[1], (long long) dst->ne[2], (long long) dst->ne[3],
+                 dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3], ggml_nbytes(dst));
+    GGML_ABORT("copy_tensor_d2d: incompatible non-contiguous tensor layouts");
+}
 
 // Host image of a tensor for host-side inspection (iron rule): returns t->data
 // when host-resident, else a backend-agnostic copy in `buf`. Never dereference
@@ -448,8 +557,8 @@ static void dispatch_relay_batch(const std::vector<const route_b_relay_t *> & ba
         const size_t nb = ggml_nbytes(r->src);
         if (nb == 0) continue;
 
-        const bool src_is_host = !r->src->buffer || ggml_backend_buft_is_host(ggml_backend_buffer_get_type(r->src->buffer));
-        const bool dst_is_host = !r->dst->buffer || ggml_backend_buft_is_host(ggml_backend_buffer_get_type(r->dst->buffer));
+        const bool src_is_host = tensor_is_host_mem(r->src);
+        const bool dst_is_host = tensor_is_host_mem(r->dst);
 #ifdef STREAM_MOE_TEMP
         if (std::getenv("STREAM_MOE_TMP_RELAY_DBG") && nb > ggml_nbytes(r->dst)) {
             std::fprintf(stderr, "[relay OVF] layer=%d stage=%d src=%s src_nb=%zu dst=%s dst_nb=%zu dst_data=%p\n",
@@ -465,34 +574,93 @@ static void dispatch_relay_batch(const std::vector<const route_b_relay_t *> & ba
         } else if (!src_is_host && !dst_is_host) {
             d2d_items.push_back(item);
         } else if (src_is_host && !dst_is_host) {
-            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(r->dst->buffer);
-            ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+            ggml_backend_dev_t dev = tensor_device(r->dst);
             h2d_groups[dev].push_back(item);
         } else {
             // !src_is_host && dst_is_host
-            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(r->src->buffer);
-            ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+            ggml_backend_dev_t dev = tensor_device(r->src);
             d2h_groups[dev].push_back(item);
         }
     }
 
     // 1. Host-to-Host transfers
     for (const auto & item : h2h_items) {
-        if (item.src->buffer && item.dst->buffer) {
-            ggml_backend_tensor_copy(item.src, item.dst);
-        } else if (item.dst->buffer && item.src->data) {
+        if (tensor_resolve_buffer(item.src) && tensor_resolve_buffer(item.dst)) {
+            copy_tensor_d2d(item.src, item.dst);
+        } else if (tensor_resolve_buffer(item.dst) && item.src->data) {
             ggml_backend_tensor_set(item.dst, item.src->data, 0, item.nbytes);
-        } else if (item.src->buffer && item.dst->data) {
+        } else if (tensor_resolve_buffer(item.src) && item.dst->data) {
             ggml_backend_tensor_get(item.src, item.dst->data, 0, item.nbytes);
         } else if (item.src->data && item.dst->data) {
             tensor_write_host(item.dst, item.src->data, 0, item.nbytes);
         }
     }
 
-    // 2. Device-to-Device transfers
-    for (const auto & item : d2d_items) {
-        if (item.src->buffer && item.dst->buffer) {
-            ggml_backend_tensor_copy(item.src, item.dst);
+    // 2. Device-to-Device transfers: native/P2P fast path when same backend &
+    //    layout; otherwise batched pinned host D2H -> H2D bounce (O(N)).
+    if (!d2d_items.empty()) {
+        std::vector<relay_item_t> cross_items;
+        std::vector<relay_item_t> fallback_items;
+        size_t bounce_needed = 0;
+        ggml_backend_dev_t cuda_dev = nullptr;
+        ggml_backend_dev_t any_dev = nullptr;
+        for (auto & item : d2d_items) {
+            if (tensor_resolve_buffer(item.src) && tensor_resolve_buffer(item.dst) &&
+                ggml_are_same_layout(item.src, item.dst) &&
+                ggml_backend_buffer_copy_tensor(item.src, item.dst)) {
+                continue;
+            }
+            if (ggml_is_contiguous(item.src) && ggml_is_contiguous(item.dst) &&
+                item.nbytes == ggml_nbytes(item.dst)) {
+                item.offset = bounce_needed;
+                bounce_needed += ((item.nbytes + 255u) / 256u) * 256u;
+                ggml_backend_dev_t sd = tensor_device(item.src);
+                ggml_backend_dev_t dd = tensor_device(item.dst);
+                if (!any_dev) any_dev = sd ? sd : dd;
+                auto check_cuda = [&](ggml_backend_dev_t d) {
+                    const char * nm = d ? ggml_backend_dev_name(d) : nullptr;
+                    if (!cuda_dev && nm && std::strncmp(nm, "CUDA", 4) == 0) cuda_dev = d;
+                };
+                check_cuda(sd);
+                check_cuda(dd);
+                cross_items.push_back(item);
+            } else {
+                fallback_items.push_back(item);
+            }
+        }
+        if (!cross_items.empty()) {
+            void * p_bounce = ensure_d2d_bounce(cuda_dev ? cuda_dev : any_dev, any_dev, bounce_needed);
+            std::vector<ggml_backend_t> src_bes;
+            for (const auto & item : cross_items) {
+                char * dst_ptr = static_cast<char *>(p_bounce) + item.offset;
+                ggml_backend_t sbe = backend_for_device(tensor_device(item.src));
+                if (sbe) {
+                    ggml_backend_tensor_get_async(sbe, item.src, dst_ptr, 0, item.nbytes);
+                    if (std::find(src_bes.begin(), src_bes.end(), sbe) == src_bes.end()) src_bes.push_back(sbe);
+                } else {
+                    tensor_read_host(item.src, dst_ptr, 0, item.nbytes);
+                }
+            }
+            for (ggml_backend_t sbe : src_bes) {
+                ggml_backend_synchronize(sbe);
+            }
+            std::vector<ggml_backend_t> dst_bes;
+            for (const auto & item : cross_items) {
+                const char * src_ptr = static_cast<const char *>(p_bounce) + item.offset;
+                ggml_backend_t dbe = backend_for_device(tensor_device(item.dst));
+                if (dbe) {
+                    ggml_backend_tensor_set_async(dbe, item.dst, src_ptr, 0, item.nbytes);
+                    if (std::find(dst_bes.begin(), dst_bes.end(), dbe) == dst_bes.end()) dst_bes.push_back(dbe);
+                } else {
+                    tensor_write_host(item.dst, src_ptr, 0, item.nbytes);
+                }
+            }
+            for (ggml_backend_t dbe : dst_bes) {
+                ggml_backend_synchronize(dbe);
+            }
+        }
+        for (const auto & item : fallback_items) {
+            copy_tensor_d2d(item.src, item.dst);
         }
     }
 
@@ -515,8 +683,8 @@ static void dispatch_relay_batch(const std::vector<const route_b_relay_t *> & ba
         if (!p_stage || !be) {
             // Fallback: synchronous copy
             for (const auto & item : items) {
-                if (item.src->buffer) {
-                    ggml_backend_tensor_copy(item.src, item.dst);
+                if (tensor_resolve_buffer(item.src)) {
+                    copy_tensor_d2d(item.src, item.dst);
                 } else if (item.src->data) {
                     ggml_backend_tensor_set(item.dst, item.src->data, 0, item.nbytes);
                 }
@@ -644,8 +812,8 @@ static void dispatch_relay_batch(const std::vector<const route_b_relay_t *> & ba
         // avoiding pinned staging allocation, bounds checks, and the extra memcpy.
         if (items.size() == 1) {
             const auto & item = items[0];
-            if (item.src->buffer && item.dst->buffer) {
-                ggml_backend_tensor_copy(item.src, item.dst);
+            if (tensor_resolve_buffer(item.src) && tensor_resolve_buffer(item.dst)) {
+                copy_tensor_d2d(item.src, item.dst);
             } else if (item.dst->data) {
                 ggml_backend_tensor_get(item.src, item.dst->data, 0, item.nbytes);
             }
@@ -665,8 +833,8 @@ static void dispatch_relay_batch(const std::vector<const route_b_relay_t *> & ba
         if (!p_stage || !be) {
             // Fallback: synchronous copy
             for (const auto & item : items) {
-                if (item.src->buffer && item.dst->buffer) {
-                    ggml_backend_tensor_copy(item.src, item.dst);
+                if (tensor_resolve_buffer(item.src) && tensor_resolve_buffer(item.dst)) {
+                    copy_tensor_d2d(item.src, item.dst);
                 } else if (item.dst->data) {
                     ggml_backend_tensor_get(item.src, item.dst->data, 0, item.nbytes);
                 }
@@ -1648,8 +1816,8 @@ static ggml_tensor * bucket_source_leaf(chain_ctx_t & c, const ggml_tensor * src
         l->data   = stmoe_buffer_offset(c.dev->stage, off);
         if (src_host && src->data) {
             tensor_write_host(l, src->data, 0, bytes);
-        } else if (src->buffer) {
-            ggml_backend_tensor_copy(src, l);
+        } else if (tensor_resolve_buffer(src)) {
+            copy_tensor_d2d(src, l);
         } else {
             std::vector<uint8_t> tmp(bytes);
             tensor_read_host(src, tmp.data(), 0, bytes);
@@ -2907,7 +3075,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 } else if (moe_out_host) {
                     ggml_backend_tensor_get(t.result, moe_out->data, 0, acc_bytes);
                 } else {
-                    ggml_backend_tensor_copy(t.result, moe_out);
+                    copy_tensor_d2d(t.result, moe_out);
                 }
             }
         } else if (single_dev_target) {
@@ -2921,7 +3089,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 } else if (moe_out_host) {
                     ggml_backend_tensor_get(t.acc, moe_out->data, 0, acc_bytes);
                 } else {
-                    ggml_backend_tensor_copy(t.acc, moe_out);
+                    copy_tensor_d2d(t.acc, moe_out);
                 }
             }
         } else {
