@@ -27,7 +27,9 @@ namespace stream_moe {
 static size_t pack_interval(const std::vector<ggml_tensor*> & nodes,
                             const std::vector<int> & start,
                             const std::vector<int> & end,
-                            std::vector<int64_t> & out_off);
+                            std::vector<int64_t> & out_off,
+                            size_t align = 128,
+                            ggml_backend_buffer_type_t buft = nullptr);
 
 namespace {
 void * g_fullalloc_buf = nullptr;
@@ -540,24 +542,40 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         region_plan_t & plan = pkv.second;
         plan.dev = D;
 
+        ggml_backend_buffer_type_t plan_buft = nullptr;
+        if (D.empty()) {
+            plan_buft = ggml_backend_get_default_buffer_type(our_backend);
+        } else if (ggml_backend_dev_t d = ggml_backend_dev_by_name(D.c_str())) {
+            plan_buft = ggml_backend_dev_buffer_type(d);
+        }
+        const size_t align = std::max<size_t>(128u, plan_buft ? ggml_backend_buft_get_alignment(plan_buft) : 128u);
+        auto align_up = [align](size_t sz) -> size_t {
+            return (sz + align - 1u) & ~(align - 1u);
+        };
+        auto alloc_sz = [&](const ggml_tensor * t) -> size_t {
+            if (!t) return 0;
+            const size_t raw = plan_buft ? ggml_backend_buft_get_alloc_size(plan_buft, t) : ggml_nbytes(t);
+            return align_up(raw);
+        };
+
         // --- carry1: cross-1 boundary tensors produced on D, parity
         // double-buffered (O_L and O_{L+1} coexist at L+1's tail).
         {
             std::map<int, size_t> layer_bytes;
             for (ggml_tensor * nd : c1)
-                if (dev_of[nd] == D) layer_bytes[nlayer[nd]] += ggml_nbytes(nd);
+                if (dev_of[nd] == D) layer_bytes[nlayer[nd]] += alloc_sz(nd);
             size_t buf = 0;
             for (auto & kv : layer_bytes) buf = std::max(buf, kv.second);
-            buf = (buf + 63) & ~size_t(63);
+            buf = align_up(buf);
             plan.carry1_size = 2 * buf;
             std::map<int, size_t> cur;
             for (ggml_tensor * nd : c1) {
                 if (dev_of[nd] != D) continue;
                 const int L = nlayer[nd];
                 size_t & off = cur[L];
-                off = (off + 63) & ~size_t(63);
+                off = align_up(off);
                 plan.carry1_off[nd] = (L % 2 ? buf : 0) + off;
-                off += ggml_nbytes(nd);
+                off += alloc_sz(nd);
             }
         }
 
@@ -569,7 +587,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                 std::vector<int> s(cn.size()), e(cn.size());
                 for (size_t i = 0; i < cn.size(); ++i) { s[i] = (int) i; e[i] = (int) cn.size(); }
                 std::vector<int64_t> o;
-                plan.carryN_size = pack_interval(cn, s, e, o);
+                plan.carryN_size = align_up(pack_interval(cn, s, e, o, align, plan_buft));
                 for (size_t i = 0; i < cn.size(); ++i) plan.carryN_off[cn[i]] = (size_t) o[i];
             }
         }
@@ -592,19 +610,19 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             for (const ggml_tensor * nd : sync) {
                 auto dit = dev_of.find(nd);
                 if (nd->view_src || dit == dev_of.end() || dit->second != D) continue;
-                unit_bytes[unit_of[nd]] += ggml_nbytes(nd);
+                unit_bytes[unit_of[nd]] += alloc_sz(nd);
             }
             size_t m = 0;
             for (auto & kv : unit_bytes) m = std::max(m, kv.second);
-            plan.sync_size = (m + 63) & ~size_t(63);
+            plan.sync_size = align_up(m);
             std::map<int, size_t> cur;
             for (const ggml_tensor * nd : sync) {
                 auto dit = dev_of.find(nd);
                 if (nd->view_src || dit == dev_of.end() || dit->second != D) continue;
                 size_t & off = cur[unit_of[nd]];
-                off = (off + 63) & ~size_t(63);
+                off = align_up(off);
                 plan.sync_off[nd] = off;
-                off += ggml_nbytes(nd);
+                off += alloc_sz(nd);
             }
         }
 
@@ -655,12 +673,12 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             // for A/B debugging only.
             const char * cp = std::getenv("STREAM_MOE_TMP_COMPACT_PACK");
             if (!(cp && cp[0] == '0')) {
-                lb = pack_interval(cns, cstart, cend, o);
+                lb = align_up(pack_interval(cns, cstart, cend, o, align, plan_buft));
             } else {
                 size_t off = 0;
                 o.resize(cns.size());
-                for (size_t k = 0; k < cns.size(); ++k) { off = (off + 63) & ~size_t(63); o[k] = (int64_t) off; off += ggml_nbytes(cns[k]); }
-                lb = off;
+                for (size_t k = 0; k < cns.size(); ++k) { off = align_up(off); o[k] = (int64_t) off; off += alloc_sz(cns[k]); }
+                lb = align_up(off);
             }
             plan.scratch_size = std::max(plan.scratch_size, lb);
             for (size_t k = 0; k < cns.size(); ++k) plan.scratch_off[cns[k]] = (size_t) o[k];
@@ -702,13 +720,13 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             for (size_t i = 0; i < shell_keys.size(); ++i) {
                 if (shell_keys[i].dev != D) continue;
                 const int slot = (shell_keys[i].stage == ROUTE_B_XFER_TAIL) ? 0 : 1;
-                slot_layer_bytes[slot][shell_layers[i]] += ggml_nbytes(shell_dsts[i]);
+                slot_layer_bytes[slot][shell_layers[i]] += alloc_sz(shell_dsts[i]);
             }
             size_t stride[2] = { 0, 0 };
             for (int s = 0; s < 2; ++s) {
                 size_t m = 0;
                 for (auto & kv : slot_layer_bytes[s]) m = std::max(m, kv.second);
-                stride[s] = (m + 63) & ~size_t(63);
+                stride[s] = align_up(m);
             }
             plan.xfer_size = stride[0] + stride[1];
             std::map<int, size_t> cur[2];
@@ -716,9 +734,9 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                 if (shell_keys[i].dev != D) continue;
                 const int slot = (shell_keys[i].stage == ROUTE_B_XFER_TAIL) ? 0 : 1;
                 size_t & off = cur[slot][shell_layers[i]];
-                off = (off + 63) & ~size_t(63);
+                off = align_up(off);
                 plan.xfer_off[shell_dsts[i]] = (slot ? stride[0] : 0) + off;
-                off += ggml_nbytes(shell_dsts[i]);
+                off += alloc_sz(shell_dsts[i]);
             }
         }
 
@@ -730,13 +748,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         plan.need = plan.off_xfer + plan.xfer_size + 4096;
         if (plan.need > plan.cap) {
             if (plan.buf) ggml_backend_buffer_free(plan.buf);
-            ggml_backend_buffer_type_t buft = nullptr;
-            if (D.empty()) {
-                buft = ggml_backend_get_default_buffer_type(our_backend);
-            } else if (ggml_backend_dev_t d = ggml_backend_dev_by_name(D.c_str())) {
-                buft = ggml_backend_dev_buffer_type(d);
-            }
-            plan.buf = buft ? ggml_backend_buft_alloc_buffer(buft, plan.need) : nullptr;
+            plan.buf = plan_buft ? ggml_backend_buft_alloc_buffer(plan_buft, plan.need) : nullptr;
             plan.cap = plan.buf ? plan.need : 0;
         }
     }
@@ -986,7 +998,7 @@ void * moe_chain_fullalloc_buffer(size_t need_bytes) {
     if (need_bytes > g_fullalloc_cap) {
         size_t new_cap = (g_fullalloc_cap == 0) ? need_bytes : std::max(need_bytes, g_fullalloc_cap * 2);
         aligned_free_ptr(g_fullalloc_buf);
-        g_fullalloc_buf = aligned_alloc_ptr(new_cap, 64);
+        g_fullalloc_buf = aligned_alloc_ptr(new_cap, 128);
         g_fullalloc_cap = g_fullalloc_buf ? new_cap : 0;
         if (!g_fullalloc_buf) {
             fprintf(stderr, "[route_b_cap] ERROR: full-alloc alloc failed need=%zu\n", need_bytes);
@@ -1042,6 +1054,7 @@ const char * route_b_closure_device() {
 void route_b_add_device_backend(const char * dev, ggml_backend_t be) {
     if (!dev || !*dev || !be) return;
     g_dev_backends[dev] = be;
+    stream_moe_backend_attach_device_backend(be);
 }
 
 ggml_backend_t route_b_device_backend(const char * dev) {
@@ -1137,23 +1150,30 @@ void collect_layer_nodes(const ggml_cgraph * gf,
 static size_t pack_interval(const std::vector<ggml_tensor*> & nodes,
                             const std::vector<int> & start,
                             const std::vector<int> & end,
-                            std::vector<int64_t> & out_off) {
+                            std::vector<int64_t> & out_off,
+                            size_t align,
+                            ggml_backend_buffer_type_t buft) {
     const size_t C = nodes.size();
     out_off.assign(C, -1);
     if (C == 0) return 0;
+    const size_t a = std::max<size_t>(1u, align);
+    std::vector<size_t> sizes(C, 0);
+    for (size_t i = 0; i < C; ++i) {
+        if (!nodes[i]) continue;
+        const size_t raw = buft ? ggml_backend_buft_get_alloc_size(buft, nodes[i]) : ggml_nbytes(nodes[i]);
+        sizes[i] = (raw + a - 1u) & ~(a - 1u);
+    }
     struct blk_t { int64_t off; size_t size; int start, end, ni; };
     std::vector<int> order(C);
     for (size_t i = 0; i < C; ++i) order[i] = (int) i;
     std::sort(order.begin(), order.end(), [&](int x, int y) {
-        const size_t sx = nodes[x] ? ggml_nbytes(nodes[x]) : 0;
-        const size_t sy = nodes[y] ? ggml_nbytes(nodes[y]) : 0;
-        if (sx != sy) return sx > sy;
+        if (sizes[x] != sizes[y]) return sizes[x] > sizes[y];
         return x < y;
     });
     std::vector<blk_t> placed;
     int64_t arena = 0;
     for (const int ni : order) {
-        const size_t nb = nodes[ni] ? ggml_nbytes(nodes[ni]) : 0;
+        const size_t nb = sizes[ni];
         const int s = start[ni], e = end[ni];
         int64_t off = 0;
         for (;;) {

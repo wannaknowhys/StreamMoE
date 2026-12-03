@@ -56,7 +56,7 @@ ggml_backend_buffer_t expert_buft_alloc_buffer(ggml_backend_buffer_type_t buft, 
     return ggml_backend_buffer_init(buft, iface, ctx, ctx->size);
 }
 
-size_t expert_buft_get_alignment(ggml_backend_buffer_type_t) { return 64; }
+size_t expert_buft_get_alignment(ggml_backend_buffer_type_t) { return 128; }
 
 // One expert weight buft per model pool (multi-model support). Never static:
 // each call allocates a fresh buft so buft identity == model identity.
@@ -83,7 +83,7 @@ struct host_buf_ctx {
 ggml_backend_buffer_t host_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     auto* ctx = static_cast<host_buf_ctx*>(std::calloc(1, sizeof(host_buf_ctx)));
     if (size > 0) {
-        ctx->ptr = aligned_alloc_ptr(size, 64);
+        ctx->ptr = aligned_alloc_ptr(size, 128);
         if (!ctx->ptr) { std::free(ctx); return nullptr; }
     }
     ggml_backend_buffer_i iface = {};
@@ -117,7 +117,7 @@ ggml_backend_buffer_type_t make_host_buft(ggml_backend_dev_t dev) {
     if (!inited) {
         buft.iface.get_name      = [](ggml_backend_buffer_type_t) { return "STREAMMOE_HOST"; };
         buft.iface.alloc_buffer  = host_buft_alloc_buffer;
-        buft.iface.get_alignment = [](ggml_backend_buffer_type_t) -> size_t { return size_t(64); };
+        buft.iface.get_alignment = [](ggml_backend_buffer_type_t) -> size_t { return size_t(128); };
         buft.iface.is_host       = [](ggml_backend_buffer_type_t) { return true; };
         buft.device              = dev;
         inited = true;
@@ -288,7 +288,7 @@ bool moe_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t bu
     // device subgraph then receives a host operand - an invalid Vulkan
     // subbuffer. The weight stays on the device; the executor runs it there.
     for (const auto& e : g_dev_execs) {
-        if (e.be && (buft == e.arena_buft || buft == e.stage_buft)) return true;
+        if (e.dev && (buft == e.arena_buft || buft == e.stage_buft)) return true;
     }
     auto * physical = ggml_backend_buft_get_device(buft);
     auto * backend = physical ? route_b_device_backend(ggml_backend_dev_name(physical)) : nullptr;
@@ -447,23 +447,58 @@ bool ensure_buffer(ggml_backend_buffer_t& buf, size_t& cap, uint8_t*& map,
 }
 } // namespace
 
-void stream_moe_backend_bind_device_exec(uint32_t pool, ggml_backend_t be,
+void stream_moe_backend_bind_device_exec(uint32_t pool, ggml_backend_dev_t dev,
                                          ggml_backend_buffer_type_t arena_buft,
                                          ggml_backend_buffer_type_t stage_buft) {
-    if (pool == 0 || !be) return;
+    if (pool == 0 || !dev) return;
     if (pool - 1 >= g_dev_execs.size()) g_dev_execs.resize(pool);   // 1-based
     auto& e = g_dev_execs[pool - 1];
-    e.be         = be;
+    e.dev        = dev;
     e.arena_buft = arena_buft;
     e.stage_buft = stage_buft;
+    if (!e.be) {
+        if (ggml_backend_t existing = route_b_device_backend(ggml_backend_dev_name(dev))) {
+            e.be = existing;
+            e.owns_be = false;
+        }
+    }
+}
+
+void stream_moe_backend_attach_device_backend(ggml_backend_t be) {
+    if (!be) return;
+    ggml_backend_dev_t dev = ggml_backend_get_device(be);
+    if (!dev) return;
+    for (auto& e : g_dev_execs) {
+        if (e.dev != dev) continue;
+        if (e.owns_be && e.be && e.be != be) {
+            ggml_backend_free(e.be);
+        }
+        e.be = be;
+        e.owns_be = false;
+    }
 }
 
 device_exec_ctx_t* stream_moe_backend_device_exec(uint32_t pool) {
-    return exec_ctx(pool);
+    device_exec_ctx_t* e = exec_ctx(pool);
+    if (e && !e->be && e->dev) {
+        const char* dname = ggml_backend_dev_name(e->dev);
+        ggml_backend_t existing = dname ? route_b_device_backend(dname) : nullptr;
+        if (existing) {
+            e->be = existing;
+            e->owns_be = false;
+        } else {
+            e->be = ggml_backend_dev_init(e->dev, nullptr);
+            if (e->be) {
+                e->owns_be = true;
+                if (dname) route_b_add_device_backend(dname, e->be);
+            }
+        }
+    }
+    return e;
 }
 
 bool stream_moe_backend_device_ensure(uint32_t pool, size_t arena_bytes, size_t stage_bytes) {
-    auto* e = exec_ctx(pool);
+    auto* e = stream_moe_backend_device_exec(pool);
     if (!e || !e->be || !e->arena_buft || !e->stage_buft) return false;
     if (!ensure_buffer(e->arena, e->arena_cap, e->arena_map, e->arena_buft, arena_bytes)) return false;
     if (!ensure_buffer(e->stage, e->stage_cap, e->stage_map, e->stage_buft, stage_bytes)) return false;
@@ -477,19 +512,24 @@ void stream_moe_backend_replicate_leaf(const ggml_tensor* t) {
     if (std::getenv("STREAM_MOE_DBG"))
         std::fprintf(stderr, "[leaf] replicate %s (%zu B) into %zu device pool(s)\n",
                      t->name ? t->name : "?", bytes, g_dev_execs.size());
+    std::vector<uint8_t> host(bytes);
+    tensor_read_host(t, host.data(), 0, bytes);
     for (auto& e : g_dev_execs) {
-        if (!e.be || !e.stage_buft) continue;   // no device pool registered
+        if (!e.dev || !e.stage_buft) continue;   // no device pool registered
         bool found = false;
         for (const auto& r : e.resident_leaves) if (r.t == t) { found = true; break; }
         if (found) continue;
-        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(e.stage_buft, bytes);
+        const size_t alloc_bytes = ggml_backend_buft_get_alloc_size(e.stage_buft, t);
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(e.stage_buft, alloc_bytes ? alloc_bytes : bytes);
         if (!buf) continue;
-        void* dev = stmoe_dev_buffer_host_ptr(buf);
-        if (!dev) { ggml_backend_buffer_free(buf); continue; }
-        // Backend-agnostic read: the source leaf may live on a device backend
-        // (e.g. C1:Vulkan0). Never dereference t->data on the host.
-        tensor_read_host(t, dev, 0, bytes);
-        e.resident_leaves.push_back({ t, buf, dev, bytes });
+        ggml_tensor dst_shell = *t;
+        dst_shell.view_src = nullptr;
+        dst_shell.view_offs = 0;
+        dst_shell.buffer = buf;
+        dst_shell.data = ggml_backend_buffer_get_base(buf);
+        if (!dst_shell.data) { ggml_backend_buffer_free(buf); continue; }
+        ggml_backend_tensor_set(&dst_shell, host.data(), 0, bytes);
+        e.resident_leaves.push_back({ t, buf, dst_shell.data, bytes });
     }
 }
 

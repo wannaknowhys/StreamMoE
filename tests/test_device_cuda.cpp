@@ -96,9 +96,9 @@ int main() {
     void* base = ggml_backend_buffer_get_base(buf);
     check(base != nullptr, "get_base non-null");
     check(stmoe_dev_buffer_host_ptr(buf) == nullptr, "host_ptr(CUDA buffer) is nullptr");
-    check(stmoe_dev_buffer_host_offset(buf, 0) == base, "host_offset(0) == get_base");
-    check(stmoe_dev_buffer_host_offset(buf, 4096) == static_cast<uint8_t*>(base) + 4096,
-          "host_offset(4096) == get_base + 4096");
+    check(stmoe_buffer_offset(buf, 0) == base, "stmoe_buffer_offset(0) == get_base");
+    check(stmoe_buffer_offset(buf, 4096) == static_cast<uint8_t*>(base) + 4096,
+          "stmoe_buffer_offset(4096) == get_base + 4096");
 
     // ---- HtoD then DtoH round-trip (small, correctness) ------------------
     std::vector<uint8_t> host_src(kSmall), host_dst(kSmall, 0);

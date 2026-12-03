@@ -359,7 +359,14 @@ public:
     uint32_t num_slots() const { return num_slots_; }
     uint32_t n_pools()   const { return n_pools_; }
 
+    // Persistent host buffers exposed for one-time DMA page-locking at init.
+    void*  load_pool_mem()    const { return load_pool_; }
+    size_t load_pool_size()   const { return load_pool_ ? load_stride_ * max_in_flight_ : 0; }
+    void*  move_bounce_mem()  const { return move_bounce_; }
+    size_t move_bounce_size() const { return move_bounce_size_; }
+
 private:
+    uint32_t next_tier_pool(uint32_t group, uint32_t pool) const;
     int32_t alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool);
     async_load_t* start_async_load(int32_t slot, uint32_t layer, uint32_t expert);
     void clear_directory(uint32_t layer, uint32_t expert);
@@ -416,9 +423,18 @@ private:
 
     size_t   pool_bytes_ = 0;
     uint32_t num_slots_  = 0;
-    uint32_t n_pools_    = 1;   // device pools; multi-device (GPU) comes in Phase B
+    uint32_t n_pools_    = 1;   // 1 + number of device pools
     uint8_t* pool_base_  = nullptr;
     std::vector<subpool_t> subpools_;
+    // Ordered cache tiers per expert group (fastest device pools first, RAM
+    // pool 0 last when it has slots). Last entry in each vector is that
+    // group's LLC (evictions drop rather than demote).
+    std::vector<std::vector<uint32_t>> group_tiers_;
+
+    // Single-expert host bounce buffer for cross-device moves (e.g. CUDA0 ->
+    // Vulkan0) on move_worker_main; preallocated once when n_pools_ > 1.
+    uint8_t* move_bounce_ = nullptr;
+    size_t   move_bounce_size_ = 0;
 
     // Per-pool device->host DMA readers (pool 1..MAX_DEVICE_POOLS; index here =
     // pool - 1). Registered by the pool owner (route_b_inject); a null entry

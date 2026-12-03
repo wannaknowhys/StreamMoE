@@ -46,21 +46,16 @@ void * cpu_buffer_host_ptr(ggml_backend_buffer_t buffer) {
     return buffer ? ggml_backend_buffer_get_base(buffer) : nullptr;
 }
 
-void * cpu_buffer_host_offset(ggml_backend_buffer_t buffer, size_t off) {
-    void * base = cpu_buffer_host_ptr(buffer);
-    return base ? static_cast<uint8_t *>(base) + off : nullptr;
-}
-
 void * cpu_dma_read(void * buffer, size_t off, void * dst, size_t bytes) {
     if (!buffer || !dst || bytes == 0) return nullptr;
-    const void * src = cpu_buffer_host_offset(static_cast<ggml_backend_buffer_t>(buffer), off);
+    const void * src = stmoe_buffer_offset(static_cast<ggml_backend_buffer_t>(buffer), off);
     if (src) std::memcpy(dst, src, bytes);
     return nullptr;   // complete
 }
 
 void * cpu_dma_write(void * buffer, size_t off, const void * src, size_t bytes) {
     if (!buffer || !src || bytes == 0) return nullptr;
-    void * dst = cpu_buffer_host_offset(static_cast<ggml_backend_buffer_t>(buffer), off);
+    void * dst = stmoe_buffer_offset(static_cast<ggml_backend_buffer_t>(buffer), off);
     if (dst) std::memcpy(dst, src, bytes);
     return nullptr;   // complete
 }
@@ -73,7 +68,6 @@ bool cpu_dma_poll(stmoe_dev_dma_token_t /* token */) { return true; }
 #ifdef STREAMMOE_HAVE_VULKAN
 // Implemented in device_vulkan.cpp (compiled only when GGML_VULKAN=ON).
 void * stmoe_dev_vulkan_buffer_host_ptr(ggml_backend_buffer_t buffer);
-void * stmoe_dev_vulkan_buffer_host_offset(ggml_backend_buffer_t buffer, size_t off);
 void * stmoe_dev_vulkan_dma_read(void * buffer, size_t off, void * dst, size_t bytes);
 void * stmoe_dev_vulkan_dma_write(void * buffer, size_t off, const void * src, size_t bytes);
 bool   stmoe_dev_vulkan_dma_wait(stmoe_dev_dma_token_t token);
@@ -83,11 +77,12 @@ bool   stmoe_dev_vulkan_dma_poll(stmoe_dev_dma_token_t token);
 #ifdef STREAMMOE_HAVE_CUDA
 // Implemented in device_cuda.cpp (compiled only when GGML_CUDA=ON).
 void * stmoe_dev_cuda_buffer_host_ptr(ggml_backend_buffer_t buffer);
-void * stmoe_dev_cuda_buffer_host_offset(ggml_backend_buffer_t buffer, size_t off);
 void * stmoe_dev_cuda_dma_read(void * buffer, size_t off, void * dst, size_t bytes);
 void * stmoe_dev_cuda_dma_write(void * buffer, size_t off, const void * src, size_t bytes);
 bool   stmoe_dev_cuda_dma_wait(stmoe_dev_dma_token_t token);
 bool   stmoe_dev_cuda_dma_poll(stmoe_dev_dma_token_t token);
+bool   stmoe_dev_cuda_host_register(void * ptr, size_t bytes);
+void   stmoe_dev_cuda_host_unregister(void * ptr);
 #endif
 
 void * stmoe_dev_buffer_host_ptr(ggml_backend_buffer_t buffer) {
@@ -110,24 +105,22 @@ void * stmoe_dev_buffer_host_ptr(ggml_backend_buffer_t buffer) {
     }
 }
 
-void * stmoe_dev_buffer_host_offset(ggml_backend_buffer_t buffer, size_t off) {
-    switch (stmoe_dev_kind_for_buffer(buffer)) {
-        case STMOE_DEV_VULKAN:
-#ifdef STREAMMOE_HAVE_VULKAN
-            return stmoe_dev_vulkan_buffer_host_offset(buffer, off);
-#else
-            return nullptr; // No Vulkan in this build (CPU-only tag).
-#endif
-        case STMOE_DEV_CUDA:
+bool stmoe_dev_host_register(void * ptr, size_t bytes) {
 #ifdef STREAMMOE_HAVE_CUDA
-            return stmoe_dev_cuda_buffer_host_offset(buffer, off);
+    return stmoe_dev_cuda_host_register(ptr, bytes);
 #else
-            return nullptr; // No CUDA in this build.
+    (void) ptr;
+    (void) bytes;
+    return true;
 #endif
-        case STMOE_DEV_CPU:
-        default:
-            return cpu_buffer_host_offset(buffer, off);
-    }
+}
+
+void stmoe_dev_host_unregister(void * ptr) {
+#ifdef STREAMMOE_HAVE_CUDA
+    stmoe_dev_cuda_host_unregister(ptr);
+#else
+    (void) ptr;
+#endif
 }
 
 stmoe_dev_dma_read_fn_t stmoe_dev_dma_reader(stmoe_dev_kind kind) {

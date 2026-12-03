@@ -52,10 +52,19 @@ stmoe_dev_kind stmoe_dev_kind_for_buffer(ggml_backend_buffer_t buffer);
 void * stmoe_dev_buffer_host_ptr(ggml_backend_buffer_t buffer);
 
 // Address of byte `off` inside `buffer`, for binding a tensor's data pointer.
-// CPU: base + off (a real host pointer). Vulkan: fake-base vk_ptr_base + off
-// (kernels derive the offset as data - vk_ptr_base; never dereference on host).
-// CUDA: device base + off (a device address; host must never dereference it).
-void * stmoe_dev_buffer_host_offset(ggml_backend_buffer_t buffer, size_t off);
+// Uniform across CPU (host base + off), Vulkan (fake-base vk_ptr_base + off),
+// and CUDA (device base + off); host must never dereference device pointers.
+static inline void * stmoe_buffer_offset(ggml_backend_buffer_t buffer, size_t off) {
+    if (!buffer) return nullptr;
+    void * base = ggml_backend_buffer_get_base(buffer);
+    return base ? static_cast<uint8_t *>(base) + off : nullptr;
+}
+
+// Persistent host-memory pinning hooks for async device DMA (CUDA page-locks
+// the staging / bounce rings once at init instead of per transfer). No-op
+// returning true when the build has no CUDA backend.
+bool stmoe_dev_host_register(void * ptr, size_t bytes);
+void stmoe_dev_host_unregister(void * ptr);
 
 // Async DMA completion token. nullptr = the copy is already complete.
 typedef void * stmoe_dev_dma_token_t;

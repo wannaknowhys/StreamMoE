@@ -236,15 +236,21 @@ public:
         return slots_[i].load(std::memory_order_acquire);
     }
 
-    // Scan all pools for (layer, expert) READY copy. Returns slot (global) and
-    // writes the owning pool to *out_pool, or SLOT_UNASSIGNED if READY nowhere.
+    // Scan all pools for (layer, expert) READY copy, preferring device tiers
+    // (pool 1..n_pools_-1) before host RAM (pool 0) so hits stay on the
+    // fastest tier. Returns global slot and writes owning pool to *out_pool.
     uint32_t scan(uint32_t layer, uint32_t expert, uint32_t* out_pool) const {
-        for (uint32_t p = 0; p < n_pools_; ++p) {
+        for (uint32_t p = 1; p < n_pools_; ++p) {
             const uint32_t s = find(layer, expert, p);
             if (s != SLOT_UNASSIGNED) {
                 if (out_pool) *out_pool = p;
                 return s;
             }
+        }
+        const uint32_t s = find(layer, expert, 0);
+        if (s != SLOT_UNASSIGNED) {
+            if (out_pool) *out_pool = 0;
+            return s;
         }
         return SLOT_UNASSIGNED;
     }

@@ -47,6 +47,11 @@ expert_scheduler::~expert_scheduler() {
         async_dio_engine::free_aligned(load_pool_);
         load_pool_ = nullptr;
     }
+    if (move_bounce_) {
+        async_dio_engine::free_aligned(move_bounce_);
+        move_bounce_ = nullptr;
+        move_bounce_size_ = 0;
+    }
 }
 
 bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& dio,
@@ -94,18 +99,19 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
         dev_slots[reg.group] += reg.n_slots;
     }
     size_t sum_ram_floor = 0;
-    std::vector<size_t> floor_bytes(topo.groups.size());
+    std::vector<uint32_t> need_ram_slots(topo.groups.size(), 0);
     std::vector<size_t> ram_floor(topo.groups.size(), 0);
     for (size_t i = 0; i < topo.groups.size(); ++i) {
-        floor_bytes[i] = static_cast<size_t>(per_layer) * topo.groups[i].expert_size;
-        const size_t dev_bytes = static_cast<size_t>(dev_slots[i]) * topo.groups[i].expert_size;
-        ram_floor[i] = (dev_bytes >= floor_bytes[i]) ? 0 : floor_bytes[i];
+        // Total-pool 1-layer floor: sum of slots across ALL pools (device +
+        // RAM) for group i must hold at least one full expert layer.
+        need_ram_slots[i] = (dev_slots[i] >= per_layer) ? 0 : (per_layer - dev_slots[i]);
+        ram_floor[i] = static_cast<size_t>(need_ram_slots[i]) * topo.groups[i].expert_size;
         sum_ram_floor += ram_floor[i];
     }
     if (sum_ram_floor > pool_bytes) {
         LOG_ERROR("expert_scheduler: pool " << (pool_bytes / (1024 * 1024)) << " MB too small: needs at least "
-                  << (sum_ram_floor / (1024 * 1024)) << " MB in RAM to hold one full expert layer per group ("
-                  << per_layer << " experts/layer) that no device pool covers. A group's floor can be met by RAM or by any device region of the group - increase --moe-ram-pool or the device pool.");
+                  << (sum_ram_floor / (1024 * 1024)) << " MB in RAM so total (device + RAM) slots hold one full expert layer per group ("
+                  << per_layer << " experts/layer). Increase --moe-ram-pool or device pools.");
         return false;
     }
     const size_t spare = pool_bytes - sum_ram_floor;
@@ -130,15 +136,15 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
     };
     for (size_t i = 0; i < n_groups; ++i) {
         const auto& g = topo.groups[i];
-        // RAM floor (0 when a device region covers the group) + byte-fraction
+        // RAM floor (only what device pools do not cover) + byte-fraction
         // share of the spare (double to avoid 64-bit overflow)
         size_t budget = ram_floor[i] + static_cast<size_t>(
             static_cast<double>(spare) * (static_cast<double>(g.total_bytes) / static_cast<double>(total_bytes)));
         uint32_t ns = static_cast<uint32_t>(budget / g.expert_size);
         const uint32_t g_experts_total = static_cast<uint32_t>(g.layers.size()) * per_layer;
-        // never below one full layer - but only for groups whose floor is on
-        // RAM; a device-covered group may have zero RAM slots (no LLC).
-        if (ram_floor[i] > 0 && ns < per_layer) ns = per_layer;
+        // Meet the group's remaining 1-layer need; may be 0 or single-digit
+        // when device pools already cover (or nearly cover) one full layer.
+        if (ns < need_ram_slots[i]) ns = need_ram_slots[i];
         if (ns > g_experts_total) ns = g_experts_total; // never more than the group's real experts
         subpool_t sp;
         sp.pool = 0;
@@ -250,6 +256,42 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
     load_in_use_.assign(max_in_flight_, 0);
     stats_.init("", topo.n_layer, topo.n_expert, 8192);
 
+    // Preallocate single-expert host bounce buffer for cross-device moves
+    // (e.g. CUDA0 -> Vulkan0) when more than one pool exists.
+    if (n_pools_ > 1) {
+        size_t max_es = 0;
+        for (const auto& g : topo.groups) {
+            if (g.expert_size > max_es) max_es = g.expert_size;
+        }
+        if (max_es > 0) {
+            move_bounce_size_ = align_ceil(max_es, DIO_SECTOR_SIZE);
+            move_bounce_ = static_cast<uint8_t*>(async_dio_engine::alloc_aligned(move_bounce_size_));
+            if (!move_bounce_) {
+                LOG_ERROR("expert_scheduler: cross-device bounce buffer alloc failed");
+                return false;
+            }
+        }
+    }
+
+    // Build ordered N-tier cache hierarchy per group: device pools in
+    // user-declared order (1..n_pools_-1), followed by RAM (pool 0) when it
+    // has slots. Last tier in each group is that group's LLC.
+    group_tiers_.assign(n_groups, {});
+    for (size_t gi = 0; gi < n_groups; ++gi) {
+        for (uint32_t p = 1; p < n_pools_; ++p) {
+            for (const auto& sp : subpools_) {
+                if (sp.pool == p && sp.group == gi && sp.n_slots > 0) {
+                    group_tiers_[gi].push_back(p);
+                    break;
+                }
+            }
+        }
+        const subpool_t* rsp = ram_subpool(static_cast<uint32_t>(gi));
+        if (rsp && rsp->n_slots > 0) {
+            group_tiers_[gi].push_back(0);
+        }
+    }
+
     LOG_INFO("Expert pool: " << num_slots_ << " slots across " << n_groups
              << " expert groups (RAM " << (pool_bytes_ / (1024 * 1024))
              << " MB committed; " << (subpools_.size() - n_groups) << " device region(s))");
@@ -258,7 +300,25 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
                  << " slots [" << sp.slot_begin << ", " << (sp.slot_begin + sp.n_slots)
                  << ") x " << (sp.expert_size / 1024) << "KB @ " << (void*) sp.base);
     }
+    for (size_t gi = 0; gi < n_groups; ++gi) {
+        std::string tdesc;
+        for (size_t ti = 0; ti < group_tiers_[gi].size(); ++ti) {
+            if (ti) tdesc += " -> ";
+            tdesc += "pool " + std::to_string(group_tiers_[gi][ti]);
+        }
+        LOG_INFO("  group " << gi << " tiers: [" << tdesc << "] (LLC="
+                 << (group_tiers_[gi].empty() ? "none" : ("pool " + std::to_string(group_tiers_[gi].back()))) << ")");
+    }
     return true;
+}
+
+uint32_t expert_scheduler::next_tier_pool(uint32_t group, uint32_t pool) const {
+    if (group >= group_tiers_.size()) return UINT32_MAX;
+    const auto& tiers = group_tiers_[group];
+    for (size_t i = 0; i + 1 < tiers.size(); ++i) {
+        if (tiers[i] == pool) return tiers[i + 1];
+    }
+    return UINT32_MAX;
 }
 
 uint32_t expert_scheduler::group_of(uint32_t layer) const {
@@ -365,38 +425,88 @@ void expert_scheduler::move_worker_main() {
         // below, in submission order.
         std::vector<std::pair<pool_dma_wait_fn, pool_dma_token_t>> pending;
         bool move_failed = false;
-        for (const auto& cp : t.cols) {
-            if (cp.dev_buf && dma_read) {
-                const uint64_t d0 = tsc_now();
-                pool_dma_token_t tok = dma_read(cp.dev_buf, cp.dev_off, cp.dst, cp.bytes);
-                dma_ns += tsc_now() - d0;
-                if (tok) pending.emplace_back(dma_wait_src, tok);
-            } else if (cp.dst_dev_buf && dma_write) {
-                const uint64_t d0 = tsc_now();
-                pool_dma_token_t tok = dma_write(cp.dst_dev_buf, cp.dst_dev_off, cp.src, cp.bytes);
-                dma_ns += tsc_now() - d0;
-                if (tok) pending.emplace_back(dma_wait_dst, tok);
-            } else if (cp.dev_buf || cp.dst_dev_buf) {
-                // A device address with no DMA path: there is no host map to
-                // fall back to, and memcpying a device address on the host
-                // would crash. Log loudly and skip the column (setup bug:
-                // the pool's callbacks were not registered).
-                LOG_ERROR("expert_scheduler: move L" << t.layer << " E" << t.expert
-                          << " has a device column with no DMA callback (pool "
-                          << t.src_pool << "->" << t.dst_pool << ") - column skipped");
+        if (t.src_pool != 0 && t.dst_pool != 0 && dma_read && dma_write) {
+            // Cross-device two-hop move: src device -> move_bounce_ -> dst device.
+            size_t total_col_bytes = 0;
+            for (const auto& cp : t.cols) total_col_bytes += cp.bytes;
+            if (!move_bounce_ || total_col_bytes > move_bounce_size_) {
+                LOG_ERROR("expert_scheduler: cross-device move L" << t.layer << " E" << t.expert
+                          << " exceeds bounce buffer (" << total_col_bytes << " vs " << move_bounce_size_ << ")");
                 move_failed = true;
             } else {
-                const uint64_t d0 = tsc_now();
-                std::memcpy(cp.dst, cp.src, cp.bytes);
-                mc_ns += tsc_now() - d0;
+                std::vector<size_t> col_boff(t.cols.size(), 0);
+                size_t boff = 0;
+                for (size_t ci = 0; ci < t.cols.size(); ++ci) {
+                    col_boff[ci] = boff;
+                    boff += t.cols[ci].bytes;
+                }
+                // Phase A: device src -> host bounce
+                for (size_t ci = 0; ci < t.cols.size(); ++ci) {
+                    const auto& cp = t.cols[ci];
+                    if (!cp.dev_buf) { move_failed = true; break; }
+                    const uint64_t d0 = tsc_now();
+                    pool_dma_token_t tok = dma_read(cp.dev_buf, cp.dev_off, move_bounce_ + col_boff[ci], cp.bytes);
+                    dma_ns += tsc_now() - d0;
+                    if (tok) pending.emplace_back(dma_wait_src, tok);
+                }
+                for (const auto& p : pending) {
+                    const uint64_t d0 = tsc_now();
+                    if (p.first && !p.first(p.second)) move_failed = true;
+                    dma_ns += tsc_now() - d0;
+                }
+                pending.clear();
+                // Phase B: host bounce -> device dst
+                if (!move_failed) {
+                    for (size_t ci = 0; ci < t.cols.size(); ++ci) {
+                        const auto& cp = t.cols[ci];
+                        if (!cp.dst_dev_buf) { move_failed = true; break; }
+                        const uint64_t d0 = tsc_now();
+                        pool_dma_token_t tok = dma_write(cp.dst_dev_buf, cp.dst_dev_off, move_bounce_ + col_boff[ci], cp.bytes);
+                        dma_ns += tsc_now() - d0;
+                        if (tok) pending.emplace_back(dma_wait_dst, tok);
+                    }
+                    for (const auto& p : pending) {
+                        const uint64_t d0 = tsc_now();
+                        if (p.first && !p.first(p.second)) move_failed = true;
+                        dma_ns += tsc_now() - d0;
+                    }
+                    pending.clear();
+                }
             }
-        }
-        // One wait for the whole move: the DMA work was enqueued for all
-        // columns first, so the copies overlap instead of serializing.
-        for (const auto& p : pending) {
-            const uint64_t d0 = tsc_now();
-            if (p.first && !p.first(p.second)) move_failed = true;
-            dma_ns += tsc_now() - d0;
+        } else {
+            for (const auto& cp : t.cols) {
+                if (cp.dev_buf && dma_read) {
+                    const uint64_t d0 = tsc_now();
+                    pool_dma_token_t tok = dma_read(cp.dev_buf, cp.dev_off, cp.dst, cp.bytes);
+                    dma_ns += tsc_now() - d0;
+                    if (tok) pending.emplace_back(dma_wait_src, tok);
+                } else if (cp.dst_dev_buf && dma_write) {
+                    const uint64_t d0 = tsc_now();
+                    pool_dma_token_t tok = dma_write(cp.dst_dev_buf, cp.dst_dev_off, cp.src, cp.bytes);
+                    dma_ns += tsc_now() - d0;
+                    if (tok) pending.emplace_back(dma_wait_dst, tok);
+                } else if (cp.dev_buf || cp.dst_dev_buf) {
+                    // A device address with no DMA path: there is no host map to
+                    // fall back to, and memcpying a device address on the host
+                    // would crash. Log loudly and skip the column (setup bug:
+                    // the pool's callbacks were not registered).
+                    LOG_ERROR("expert_scheduler: move L" << t.layer << " E" << t.expert
+                              << " has a device column with no DMA callback (pool "
+                              << t.src_pool << "->" << t.dst_pool << ") - column skipped");
+                    move_failed = true;
+                } else {
+                    const uint64_t d0 = tsc_now();
+                    std::memcpy(cp.dst, cp.src, cp.bytes);
+                    mc_ns += tsc_now() - d0;
+                }
+            }
+            // One wait for the whole move: the DMA work was enqueued for all
+            // columns first, so the copies overlap instead of serializing.
+            for (const auto& p : pending) {
+                const uint64_t d0 = tsc_now();
+                if (p.first && !p.first(p.second)) move_failed = true;
+                dma_ns += tsc_now() - d0;
+            }
         }
         if (move_failed) {
             LOG_ERROR("expert_scheduler: move L" << t.layer << " E" << t.expert
@@ -505,26 +615,35 @@ void expert_scheduler::clear_directory(uint32_t layer, uint32_t expert) {
 int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool) {
     uint32_t gidx = group_of(layer);
     if (gidx == static_cast<uint32_t>(-1)) return -1;
-    const subpool_t* sp = nullptr;
+    std::vector<const subpool_t*> pool_sps;
     for (const auto& s : subpools_) {
-        if (s.pool == pool && s.group == gidx) { sp = &s; break; }
+        if (s.pool == pool && s.group == gidx && s.n_slots > 0) pool_sps.push_back(&s);
     }
-    if (!sp) return -1;
-    const uint32_t lo = sp->slot_begin, hi = sp->slot_begin + sp->n_slots;
+    if (pool_sps.empty()) return -1;
 
-    // 1. free slot (within this group's sub-pool)
-    for (uint32_t i = lo; i < hi; ++i) {
-        if (slot_word_state(slots_[i].load()) == SLOT_EMPTY) {
-            // Ordering invariant (§3.4): publish LOADING (intent + slot) BEFORE
-            // the physical slot goes IO_INFLIGHT, so a compute scan can never see
-            // "slot busy but dir ABSENT" (which would double-submit the expert).
-            dir_->transition(layer, expert, pool, EXPERT_LOADING, static_cast<uint32_t>(i));
-            slots_[i].begin_reload();
-            return static_cast<int32_t>(i);
+    auto in_pool_sps = [&](uint32_t slot) -> bool {
+        for (const auto* s : pool_sps) {
+            if (slot >= s->slot_begin && slot < s->slot_begin + s->n_slots) return true;
+        }
+        return false;
+    };
+
+    // 1. free slot (across all chunks of this group's sub-pool)
+    for (const auto* s : pool_sps) {
+        const uint32_t lo = s->slot_begin, hi = s->slot_begin + s->n_slots;
+        for (uint32_t i = lo; i < hi; ++i) {
+            if (slot_word_state(slots_[i].load()) == SLOT_EMPTY) {
+                // Ordering invariant (§3.4): publish LOADING (intent + slot) BEFORE
+                // the physical slot goes IO_INFLIGHT, so a compute scan can never see
+                // "slot busy but dir ABSENT" (which would double-submit the expert).
+                dir_->transition(layer, expert, pool, EXPERT_LOADING, static_cast<uint32_t>(i));
+                slots_[i].begin_reload();
+                return static_cast<int32_t>(i);
+            }
         }
     }
     SCHED_DIAG("sched: alloc L" << layer << " E" << expert << " pool " << pool
-              << " no free slot in [" << lo << "," << hi << ") - must evict");
+              << " no free slot - must evict");
 
     // 2. Evict victim, keyed on (L,E) with ring layer preference (M3 design §6,
     //    2026-09 fix). We need a free slot for (layer, expert) in this pool.
@@ -569,7 +688,7 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
             uint32_t cand_e = 0;
             for (uint32_t e = 0; e < topo_->n_expert; ++e) {
                 const uint32_t s = dir_->find(L_u, e, pool);   // READY in this pool only
-                if (s == SLOT_UNASSIGNED || s < lo || s >= hi) continue;   // stay in this group's region
+                if (s == SLOT_UNASSIGNED || !in_pool_sps(s)) continue;   // stay in this group's region
                 uint64_t w = slots_[s].load();
                 if (slot_word_state(w) != SLOT_READY || slot_word_refcount(w) != 0) continue;
                 const uint64_t last = dir_->last_used(L_u, e);
@@ -601,41 +720,50 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
 
     // 3. evict: READY -> EVICTING, block new pins, drain refcount.
     if (!slots_[victim].begin_evict()) return -1;
-    dir_->clear(v_layer, v_expert, sp->pool);
+    dir_->clear(v_layer, v_expert, pool);
     while (slot_word_refcount(slots_[victim].load()) != 0) {
         std::this_thread::yield();
     }
 
-    // 4. Demote device-region victims asynchronously (M4): the victim's content
-    //    is moved to the group's RAM region by the move worker; CPU-RAM victims
-    //    are dropped (disk is the next level). The src (victim) slot cannot be
-    //    reused for the new expert until the copy completes - so we submit the
-    //    move and return -1 (the caller requeues); drain_moves releases the src
-    //    slot to EMPTY once the copy is done, and the requeued expert picks it
-    //    up on the next alloc pass.
-    if (sp->pool != 0) {
-        const subpool_t* rsp = ram_subpool(sp->group);
-        if (rsp && rsp->expert_size == sp->expert_size && rsp->cols.size() == sp->cols.size()) {
-            // reserve a RAM destination slot (this may itself evict a RAM expert)
-            const int32_t dst = alloc_or_evict(v_layer, v_expert, 0);
+    // 4. Demote victims asynchronously along the group's N-tier hierarchy
+    //    (e.g. CUDA0 -> Vulkan0 -> RAM). The last tier (LLC) drops directly to
+    //    disk. Under tight 1-layer total capacity, skip demote when doing so
+    //    would leave fewer slack slots than active_n_left_ needs.
+    const uint32_t lower_pool = next_tier_pool(gidx, pool);
+    if (lower_pool != UINT32_MAX) {
+        bool allow_demote = true;
+        if (active_present_ && group_of(active_layer_) == gidx && active_n_left_ > 0) {
+            uint32_t slack = 0;
+            for (const auto& s : subpools_) {
+                if (s.group != gidx || s.n_slots == 0) continue;
+                for (uint32_t idx = s.slot_begin; idx < s.slot_begin + s.n_slots; ++idx) {
+                    if (static_cast<int32_t>(idx) == victim) continue;
+                    const uint64_t w = slots_[idx].load();
+                    const uint32_t st = slot_word_state(w);
+                    if (st == SLOT_EMPTY || (st == SLOT_READY && slot_word_refcount(w) == 0)) {
+                        ++slack;
+                    }
+                }
+            }
+            if (slack <= active_n_left_) {
+                allow_demote = false;
+            }
+        }
+        if (allow_demote) {
+            const int32_t dst = alloc_or_evict(v_layer, v_expert, lower_pool);
             if (dst >= 0) {
-                if (submit_move(v_layer, v_expert, sp->pool, static_cast<uint32_t>(victim), 0, static_cast<uint32_t>(dst))) {
-                    // dst slot is IO_INFLIGHT; dir entry for v in RAM is LOADING
-                    // (from alloc_or_evict) - flip to MOVING_IN for the async copy.
-                    dir_->transition(v_layer, v_expert, 0, EXPERT_MOVING_IN, static_cast<uint32_t>(dst));
+                if (submit_move(v_layer, v_expert, pool, static_cast<uint32_t>(victim),
+                                lower_pool, static_cast<uint32_t>(dst))) {
+                    dir_->transition(v_layer, v_expert, lower_pool, EXPERT_MOVING_IN,
+                                     static_cast<uint32_t>(dst));
                     SCHED_DIAG("expert_scheduler: async demote L" << v_layer << " E" << v_expert
-                              << " device slot " << victim << " -> RAM slot " << dst);
+                              << " pool " << pool << " slot " << victim
+                              << " -> pool " << lower_pool << " slot " << dst);
                     return -1;   // src slot stays EVICTING until drain_moves frees it
                 }
-                // submit failed (should not happen): drop the device copy and
-                // release the reserved RAM dst slot.
-                dir_->transition(v_layer, v_expert, 0, EXPERT_ABSENT, SLOT_UNASSIGNED);
+                dir_->transition(v_layer, v_expert, lower_pool, EXPERT_ABSENT, SLOT_UNASSIGNED);
                 slots_[dst].release_to_empty();
             }
-            // RAM full/pinned - or the group has no RAM slots at all (no
-            // LLC): fall through to dropping the device copy (the content
-            // stays readable from disk). The eviction itself still succeeds,
-            // so a device pool without RAM behind it can always make room.
         }
     }
 
@@ -643,7 +771,7 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
     // Ordering invariant (§3.4): the victim slot is now being (re)loaded for the
     // NEW (layer, expert). Publish LOADING before/with begin_reload (begin_reload
     // above already ran for the free-slot path; here publish intent now).
-    dir_->transition(layer, expert, sp->pool, EXPERT_LOADING, static_cast<uint32_t>(victim));
+    dir_->transition(layer, expert, pool, EXPERT_LOADING, static_cast<uint32_t>(victim));
     return victim;
 }
 
@@ -1035,9 +1163,12 @@ bool expert_scheduler::accept_requests() {
             }
             if (in_flight) continue;   // drain settles + pins it
             int32_t slot = -1;
-            const subpool_t* dsp = vram_subpool(gidx);
-            if (dsp) slot = alloc_or_evict(active_layer_, e, dsp->pool);
-            if (slot < 0) slot = alloc_or_evict(active_layer_, e, 0);
+            if (gidx < group_tiers_.size()) {
+                for (uint32_t p : group_tiers_[gidx]) {
+                    slot = alloc_or_evict(active_layer_, e, p);
+                    if (slot >= 0) break;
+                }
+            }
             if (slot < 0) { no_slot = true; continue; }
             async_load_t* t = start_async_load(slot, active_layer_, e);
             if (!t) {
@@ -1099,9 +1230,12 @@ bool expert_scheduler::accept_requests() {
         }
         if (in_flight) continue;
         int32_t slot = -1;
-        const subpool_t* dsp = vram_subpool(gidx);
-        if (dsp) slot = alloc_or_evict(active_layer_, e, dsp->pool);
-        if (slot < 0) slot = alloc_or_evict(active_layer_, e, 0);
+        if (gidx < group_tiers_.size()) {
+            for (uint32_t p : group_tiers_[gidx]) {
+                slot = alloc_or_evict(active_layer_, e, p);
+                if (slot >= 0) break;
+            }
+        }
         if (slot < 0) continue;
         async_load_t* t = start_async_load(slot, active_layer_, e);
         if (!t) {

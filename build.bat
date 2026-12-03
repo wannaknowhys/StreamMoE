@@ -155,8 +155,10 @@ rem makes cudafe++ crash (see F:/Dev/cuda-toolkit-install/NVCC_RECIPE.md).
 rem Single-line ifs (no parenthesised block): the (x86) in the VS2019 path
 rem would terminate a (...) block early, like the PATH comment above.
 rem Use full paths: the MCP shell env does not see CUDA_PATH.
-if "%GGML_CUDA%"=="ON" set CUDA_TOOLCHAIN_ARGS=-DCMAKE_CUDA_COMPILER="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.6/bin/nvcc.exe" -DCMAKE_CUDA_HOST_COMPILER="C:/Program Files (x86)/Microsoft Visual Studio/2019/BuildTools/VC/Tools/MSVC/14.29.30133/bin/Hostx64/x64/cl.exe" -DCMAKE_CUDA_ARCHITECTURES=60 -DCUDAToolkit_ROOT="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.6"
-if not "%GGML_CUDA%"=="ON" set CUDA_TOOLCHAIN_ARGS=
+set CUDA_TOOLCHAIN_ARGS=
+if "%GGML_CUDA%"=="ON" call :resolve_cuda_env
+if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
+if "%GGML_CUDA%"=="ON" set CUDA_TOOLCHAIN_ARGS=-DCMAKE_CUDA_COMPILER="!CUDA_TOOLKIT_ROOT_FWD!/bin/nvcc.exe" -DCMAKE_CUDA_HOST_COMPILER="!CUDA_HOST_COMPILER_FWD!" -DCMAKE_CUDA_ARCHITECTURES=!CUDA_ARCHS! -DCUDAToolkit_ROOT="!CUDA_TOOLKIT_ROOT_FWD!"
 "%CMAKE%" -S third_party/llama.cpp -B "%LLAMA_BUILD%" -G Ninja ^
     -DCMAKE_MAKE_PROGRAM=%NINJA% ^
     -DCMAKE_C_COMPILER=%CLANG% ^
@@ -217,6 +219,11 @@ rem builds ggml-cuda: derive it from the tag the same way :llamalibs does
 rem (env GGML_CUDA still overrides).
 if "%GGML_CUDA%"=="" if "%TAG%"=="StreamMoE_cuda" set GGML_CUDA=ON
 if "%GGML_CUDA%"=="" set GGML_CUDA=OFF
+set TEST_CUDA_ARGS=
+if "%GGML_CUDA%"=="ON" call :resolve_cuda_env
+if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
+if "%GGML_CUDA%"=="ON" set TEST_CUDA_ARGS=-DCUDAToolkit_ROOT="!CUDA_TOOLKIT_ROOT_FWD!"
+if "%GGML_CUDA%"=="ON" set "PATH=!CUDA_TOOLKIT_ROOT!\bin;!PATH!"
 "%CMAKE%" -S . -B "%OUT%\cmake" -G Ninja ^
     -DCMAKE_MAKE_PROGRAM=%NINJA% ^
     -DCMAKE_C_COMPILER=%CLANG% ^
@@ -226,8 +233,7 @@ if "%GGML_CUDA%"=="" set GGML_CUDA=OFF
     -DCMAKE_BUILD_TYPE=Release ^
     -DLLAMA_BUILD_DIR="%CD%\%LLAMA_BUILD%" ^
     -DSTREAMMOE_LIBOMP=%LIBOMP% ^
-    -DSTREAMMOE_TEST_CUDA=%GGML_CUDA% ^
-    -DCUDAToolkit_ROOT="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.6"
+    -DSTREAMMOE_TEST_CUDA=%GGML_CUDA% %TEST_CUDA_ARGS%
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 echo [StreamMoE] Building unit-test executables ...
 rem test_async_dio is DISABLED (SoA refactor - see CMakeLists.txt) - keep the
@@ -341,6 +347,34 @@ exit /b %ERRORLEVEL%
 rem Remove a leftover history worktree: build.bat history-clean <commit>
 node tools\build_history.js --clean %2
 exit /b %ERRORLEVEL%
+
+:resolve_cuda_env
+if "%CUDA_TOOLKIT_ROOT%"=="" if not "%CUDA_PATH%"=="" set "CUDA_TOOLKIT_ROOT=%CUDA_PATH%"
+if "%CUDA_TOOLKIT_ROOT%"=="" for /f "delims=" %%D in ('dir /b /ad /on "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*" 2^>nul') do set "CUDA_TOOLKIT_ROOT=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\%%D"
+if "%CUDA_TOOLKIT_ROOT%"=="" (
+    echo [-] CUDA Toolkit not found. Set CUDA_TOOLKIT_ROOT or CUDA_PATH.
+    exit /b 1
+)
+if "!CUDA_TOOLKIT_ROOT:~-1!"=="\" set "CUDA_TOOLKIT_ROOT=!CUDA_TOOLKIT_ROOT:~0,-1!"
+if "!CUDA_TOOLKIT_ROOT:~-1!"=="/" set "CUDA_TOOLKIT_ROOT=!CUDA_TOOLKIT_ROOT:~0,-1!"
+set "CUDA_TOOLKIT_ROOT_FWD=!CUDA_TOOLKIT_ROOT:\=/!"
+if not exist "!CUDA_TOOLKIT_ROOT!\bin\nvcc.exe" (
+    echo [-] nvcc.exe not found under "!CUDA_TOOLKIT_ROOT!\bin".
+    exit /b 1
+)
+set "VS2019_MSVC_ROOT=%ProgramFiles(x86)%\Microsoft Visual Studio\2019\BuildTools\VC\Tools\MSVC"
+if "%CUDA_HOST_COMPILER%"=="" for /f "delims=" %%D in ('dir /b /ad /on "!VS2019_MSVC_ROOT!" 2^>nul') do if exist "!VS2019_MSVC_ROOT!\%%D\bin\Hostx64\x64\cl.exe" set "CUDA_HOST_COMPILER=!VS2019_MSVC_ROOT!\%%D\bin\Hostx64\x64\cl.exe"
+if "%CUDA_HOST_COMPILER%"=="" (
+    echo [-] VS2019 cl.exe not found. Set CUDA_HOST_COMPILER to MSVC 14.29 host cl.exe.
+    exit /b 1
+)
+set "CUDA_HOST_COMPILER_FWD=!CUDA_HOST_COMPILER:\=/!"
+if not exist "!CUDA_HOST_COMPILER!" (
+    echo [-] CUDA_HOST_COMPILER not found: "!CUDA_HOST_COMPILER!"
+    exit /b 1
+)
+if "%CUDA_ARCHS%"=="" set "CUDA_ARCHS=60"
+exit /b 0
 
 :clean
 echo [StreamMoE] Removing build\ (all tags)...

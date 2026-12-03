@@ -45,16 +45,28 @@ struct model_pool_t {
     // buffer's {dev, group, slot span} so a future executor can address the
     // device pools directly.
     struct vram_seg_t {
-        ggml_backend_t         be = nullptr;
+        ggml_backend_dev_t     vdev = nullptr;
         std::string            dev;
         uint32_t               group = 0;
         ggml_backend_buffer_t  buf = nullptr;
         size_t                 slot_size = 0;
         size_t                 n_slots = 0;
     };
-    std::vector<ggml_backend_t>        vram_backends;  // keep device backends alive
+    std::vector<ggml_backend_dev_t>    vram_devs;      // ordered device pools (pool 1, 2, ...)
     std::vector<ggml_backend_buffer_t> vram_buffers;   // every allocated buffer
     std::vector<vram_seg_t>            vram_segs;
+    std::vector<void*>                 pinned_host_ptrs;
+
+    ~model_pool_t() {
+        if (sched) {
+            sched->stop();
+        }
+        for (void* ptr : pinned_host_ptrs) {
+            stmoe_dev_host_unregister(ptr);
+        }
+        pinned_host_ptrs.clear();
+        sched.reset();
+    }
 };
 
 // vram device spec parsed from --moe-expert-pools.
@@ -103,18 +115,29 @@ void plan_device_slots(const moe_model_topology_t& topo, size_t budget_bytes,
 // failed request, halve (always to a whole-slot multiple) and retry; a
 // successful block never shrinks the next attempt, so the loop keeps probing
 // the device heap until it is full or a single slot fails.
-size_t vram_alloc_group(model_pool_t* pool, const std::string& dev, ggml_backend_t be,
+size_t vram_alloc_group(model_pool_t* pool, const std::string& dev, ggml_backend_dev_t vdev,
                         ggml_backend_buffer_type_t buft, uint32_t group,
                         size_t want_bytes, size_t slot_size) {
     size_t got = 0;
     size_t chunk = want_bytes;
     while (got < want_bytes) {
         const size_t ask = chunk < want_bytes - got ? chunk : want_bytes - got;
-        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, ask);
+        // Reserve a 4 KiB zeroed guard tail past the last slot so quantized
+        // device kernels (e.g. CUDA MMQ row padding) never read out of bounds.
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, ask + 4096u);
         if (buf) {
+            if (void* tail_ptr = stmoe_buffer_offset(buf, ask)) {
+                ggml_tensor tail{};
+                tail.type = GGML_TYPE_I8;
+                tail.ne[0] = 4096; tail.ne[1] = 1; tail.ne[2] = 1; tail.ne[3] = 1;
+                tail.nb[0] = 1; tail.nb[1] = 4096; tail.nb[2] = 4096; tail.nb[3] = 4096;
+                tail.buffer = buf;
+                tail.data = tail_ptr;
+                ggml_backend_tensor_memset(&tail, 0, 0, 4096u);
+            }
             pool->vram_buffers.push_back(buf);
             model_pool_t::vram_seg_t seg;
-            seg.be = be; seg.dev = dev; seg.group = group;
+            seg.vdev = vdev; seg.dev = dev; seg.group = group;
             seg.buf = buf; seg.slot_size = slot_size; seg.n_slots = ask / slot_size;
             pool->vram_segs.push_back(seg);
             got += ask;
@@ -197,6 +220,7 @@ llama_model_tensor_buft_override* route_b_setup(
             remaining[i] = static_cast<size_t>(pool->topo->groups[i].layers.size()) * per_layer;
         }
         size_t pool_bytes = 0;
+        bool ram_specified = false;
         std::vector<vram_spec_t> vspecs;
         for (const auto& spec : pools) {
             const size_t colon = spec.find(':');
@@ -204,42 +228,44 @@ llama_model_tensor_buft_override* route_b_setup(
             const std::string dev = spec.substr(0, colon);
             const size_t mb = (size_t) std::strtoull(spec.c_str() + colon + 1, nullptr, 10);
             if (dev == "RAM" || dev == "CPU") {
+                ram_specified = true;
                 pool_bytes = mb * 1024ull * 1024ull;
                 continue;
             }
             vspecs.push_back({dev, mb});
         }
-        if (pool_bytes == 0) {
+        // Only auto-size RAM when no device pools were requested (or when
+        // RAM:0 was passed with no device pools). When device pools exist and
+        // RAM is omitted or RAM:0, keep pool_bytes = 0 so the slowest device
+        // pool acts as the LLC with zero RAM expert slots committed.
+        if (vspecs.empty() && pool_bytes == 0) {
             if (pool_full_when_zero) {
                 pool_bytes = pool->topo->expert_total_bytes;
             } else {
                 pool_bytes = get_available_ram_bytes() * 3 / 4;
             }
         }
+        (void) ram_specified;
 
-        // Real device allocations: one group plan per spec. Failures are logged
-        // and the model still runs (RAM backs whatever a device cannot hold).
+        // Real device allocations: one group plan per spec, in user-declared
+        // cache tier priority order. We do NOT call ggml_backend_dev_init here
+        // so llama_context owns the single ggml_backend_t per device (avoiding
+        // duplicate CUDA streams/workspaces); moe_backend lazily initializes one
+        // only if a pool device is not in llama_context's model.devices.
         for (const auto& vs : vspecs) {
             ggml_backend_dev_t vdev = ggml_backend_dev_by_name(vs.dev.c_str());
             if (!vdev) {
-                std::fprintf(stderr, "route B: unknown pool device '%s' - ignoring (RAM backs this model)\n", vs.dev.c_str());
+                std::fprintf(stderr, "route B: unknown pool device '%s' - ignoring\n", vs.dev.c_str());
                 continue;
             }
-            ggml_backend_t vbe = ggml_backend_dev_init(vdev, nullptr);
-            if (!vbe) {
-                std::fprintf(stderr, "route B: cannot init backend '%s'\n", vs.dev.c_str());
+            ggml_backend_buffer_type_t vbuft = ggml_backend_dev_buffer_type(vdev);
+            if (!vbuft) {
+                std::fprintf(stderr, "route B: device '%s' has no default buffer type - ignoring\n", vs.dev.c_str());
                 continue;
             }
-            pool->vram_backends.push_back(vbe);
-            // Device name -> backend registry (docs/PER_DEVICE_ARENA.md SS8.5):
-            // the executor runs a layer's dense head/tail on the placement device.
-            route_b_add_device_backend(vs.dev.c_str(), vbe);
-            ggml_backend_buffer_type_t vbuft = ggml_backend_get_default_buffer_type(vbe);
-            // M2 device-exec resources: arena + staging both use the default
-            // (DEVICE_LOCAL|HOST_VISIBLE) buft - the dedicated Vulkan_Host buft
-            // does not expose a host map on this driver.
+            pool->vram_devs.push_back(vdev);
             stream_moe_backend_bind_device_exec(
-                static_cast<uint32_t>(pool->vram_backends.size()), vbe, vbuft, vbuft);
+                static_cast<uint32_t>(pool->vram_devs.size()), vdev, vbuft, vbuft);
             const size_t budget = vs.mb * 1024ull * 1024ull;
             std::vector<size_t> plan;
             plan_device_slots(*pool->topo, budget, remaining, plan);
@@ -249,12 +275,12 @@ llama_model_tensor_buft_override* route_b_setup(
                 if (!plan[gi]) continue;
                 const size_t es = pool->topo->groups[gi].expert_size;
                 plan_bytes += plan[gi] * es;
-                const size_t got = vram_alloc_group(pool.get(), vs.dev, vbe, vbuft,
+                const size_t got = vram_alloc_group(pool.get(), vs.dev, vdev, vbuft,
                                                     static_cast<uint32_t>(gi), plan[gi] * es, es);
                 got_bytes += got;
                 const size_t ns = got / es;
-                remaining[gi] = ns >= plan[gi] ? 0 : remaining[gi] - ns;
-                ginfo += (gi ? "," : "") + std::to_string(gi) + ":" + std::to_string(ns) + "/" + std::to_string(plan[gi]);
+                remaining[gi] = ns >= remaining[gi] ? 0 : remaining[gi] - ns;
+                ginfo += (ginfo.empty() ? "" : ",") + std::to_string(gi) + ":" + std::to_string(ns) + "/" + std::to_string(plan[gi]);
             }
             std::fprintf(stderr, "route B: device pool '%s' got %zu/%zu MB (planned %zu MB)%s\n",
                          vs.dev.c_str(), got_bytes / (1024 * 1024), vs.mb,
@@ -263,22 +289,14 @@ llama_model_tensor_buft_override* route_b_setup(
         }
 
         // Hand the device regions to the scheduler so its slot space covers
-        // the VRAM blocks too (device pool 1, 2, ... in the order the backends
-        // were initialised above). A host-mapped backend (Vulkan) hands over
-        // its host pointer; a backend without a host map hands over the
-        // device address instead (host_offset) and marks the region
-        // host_mapped = false, so the scheduler only moves bytes through the
-        // pool's DMA reader/writer and never dereferences the base on host.
-        // That covers CUDA (cudaMemcpyAsync) and Vulkan without a host map
-        // (stmoe_vk_dma_write: transfer-queue staging, see the DMA frag) -
-        // a region is only skipped when its backend has no DMA writer at
-        // all, which cannot serve the region either way.
+        // the VRAM blocks too (device pool 1, 2, ... in the order the devices
+        // were registered above).
         std::vector<vram_region_t> vregions;
         for (size_t si = 0; si < pool->vram_segs.size(); ++si) {
             const auto& seg = pool->vram_segs[si];
             int dev_idx = -1;
-            for (size_t bi = 0; bi < pool->vram_backends.size(); ++bi) {
-                if (pool->vram_backends[bi] == seg.be) { dev_idx = static_cast<int>(bi); break; }
+            for (size_t bi = 0; bi < pool->vram_devs.size(); ++bi) {
+                if (pool->vram_devs[bi] == seg.vdev) { dev_idx = static_cast<int>(bi); break; }
             }
             if (dev_idx < 0) continue;
             vram_region_t r;
@@ -289,20 +307,9 @@ llama_model_tensor_buft_override* route_b_setup(
                 r.base = static_cast<uint8_t*>(host_map);
                 r.host_mapped = true;
             } else if (stmoe_dev_dma_writer(stmoe_dev_kind_from_name(seg.dev.c_str())) != nullptr) {
-                // No host map: DMA-only region. The DMA writer moves bytes
-                // into the device address (CUDA: cudaMemcpyAsync; Vulkan:
-                // stmoe_vk_dma_write via the transfer queue), so the region
-                // is usable without a host map. The base is the device
-                // address (CUDA) or the fake base (Vulkan host_offset) -
-                // never dereferenced on host, only used for offset
-                // arithmetic in the scheduler's DMA paths.
-                r.base = static_cast<uint8_t*>(stmoe_dev_buffer_host_offset(seg.buf, 0));
+                r.base = static_cast<uint8_t*>(stmoe_buffer_offset(seg.buf, 0));
                 r.host_mapped = false;
             } else {
-                // No host map and no DMA writer for this backend: the region
-                // cannot be served - skip it (the pool runs on CPU RAM
-                // alone) rather than registering slots that can never be
-                // filled.
                 std::fprintf(stderr, "route B: device pool '%s' has no host map and no DMA writer - region skipped, pool runs on RAM\n", seg.dev.c_str());
                 continue;
             }
@@ -316,18 +323,33 @@ llama_model_tensor_buft_override* route_b_setup(
             std::fprintf(stderr, "route B: scheduler init failed\n");
             return nullptr;
         }
-        // Register each device pool's DMA callbacks with the scheduler. The
-        // callbacks are chosen by device kind through the device interface
-        // (CPU: memcpy, Vulkan: transfer queue, CUDA: async cudaMemcpy).
-        // Multiple device pools coexist as separate per-pool table entries.
-        // A pool without a reader on a host-mapped backend falls back to a
-        // host-map memcpy; a pool without a reader on a non-host-mapped
-        // backend (CUDA) has no host map to fall back to, so that is an
-        // error (the move worker skips device columns instead of crashing).
+        // Page-lock persistent DMA staging / bounce rings once at init when
+        // any CUDA pool is active so hot-path cudaMemcpyAsync makes zero
+        // cudaHostRegister syscalls.
+        bool has_cuda_pool = false;
+        for (const auto& seg : pool->vram_segs) {
+            if (stmoe_dev_kind_from_name(seg.dev.c_str()) == STMOE_DEV_CUDA) {
+                has_cuda_pool = true;
+                break;
+            }
+        }
+        if (has_cuda_pool) {
+            if (void* lp = pool->sched->load_pool_mem()) {
+                if (stmoe_dev_host_register(lp, pool->sched->load_pool_size())) {
+                    pool->pinned_host_ptrs.push_back(lp);
+                }
+            }
+            if (void* mb = pool->sched->move_bounce_mem()) {
+                if (stmoe_dev_host_register(mb, pool->sched->move_bounce_size())) {
+                    pool->pinned_host_ptrs.push_back(mb);
+                }
+            }
+        }
+        // Register each device pool's DMA callbacks with the scheduler.
         for (const auto& seg : pool->vram_segs) {
             int dev_idx = -1;
-            for (size_t bi = 0; bi < pool->vram_backends.size(); ++bi) {
-                if (pool->vram_backends[bi] == seg.be) { dev_idx = static_cast<int>(bi); break; }
+            for (size_t bi = 0; bi < pool->vram_devs.size(); ++bi) {
+                if (pool->vram_devs[bi] == seg.vdev) { dev_idx = static_cast<int>(bi); break; }
             }
             if (dev_idx < 0) continue;
             const uint32_t pid = static_cast<uint32_t>(dev_idx) + 1;

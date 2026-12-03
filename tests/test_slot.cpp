@@ -109,7 +109,9 @@ static bool test_expert_directory() {
     TEST_ASSERT(dir.version(2, 17) == v0 + 1, "version bumped on remap (pool 0)");
     dir.set(2, 17, 1, 55);                    // second pool mapping
     TEST_ASSERT(dir.version(2, 17) == v0 + 2, "version bumped on cross-pool remap");
-    TEST_ASSERT(dir.scan(2, 17, &scan_pool) == 43 && scan_pool == 0, "scan picks lowest pool first");
+    TEST_ASSERT(dir.scan(2, 17, &scan_pool) == 55 && scan_pool == 1, "scan prefers device pool over RAM");
+    dir.set(2, 17, 1, SLOT_UNASSIGNED);
+    TEST_ASSERT(dir.scan(2, 17, &scan_pool) == 43 && scan_pool == 0, "scan falls back to RAM when device unassigned");
 
     dir.touch_last_used(2, 17, 1000);
     TEST_ASSERT(dir.last_used(2, 17) == 1000, "last_used stored");

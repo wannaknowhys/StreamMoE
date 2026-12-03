@@ -56,7 +56,9 @@ void stream_moe_backend_set_threads(int threads);
 // allocated; the executor lazily ensures the arena (chain intermediates +
 // per-expert contribution) and staging (cur/ids upload) buffers before a build.
 struct device_exec_ctx_t {
+    ggml_backend_dev_t         dev        = nullptr;
     ggml_backend_t             be         = nullptr;
+    bool                       owns_be    = false;
     ggml_backend_buffer_type_t arena_buft = nullptr;  // device compute buft
     ggml_backend_buffer_type_t stage_buft = nullptr;  // host-visible staging buft
     ggml_backend_buffer_t      arena      = nullptr;
@@ -78,10 +80,14 @@ struct device_exec_ctx_t {
     };
     std::vector<resident_leaf_t> resident_leaves;
 };
-// Register pool `pool`'s device exec backend. Idempotent per pool.
-void stream_moe_backend_bind_device_exec(uint32_t pool, ggml_backend_t be,
+// Register pool `pool`'s device exec target (device + buffer types; backend is
+// attached later from llama_context or lazily initialized on demand).
+void stream_moe_backend_bind_device_exec(uint32_t pool, ggml_backend_dev_t dev,
                                          ggml_backend_buffer_type_t arena_buft,
                                          ggml_backend_buffer_type_t stage_buft);
+// Attach a llama_context-owned backend to any matching device_exec_ctx_t so
+// dense head/tail and MoE closure share one backend instance/stream per GPU.
+void stream_moe_backend_attach_device_backend(ggml_backend_t be);
 // Exec context of device pool `pool`, or nullptr when unregistered.
 device_exec_ctx_t* stream_moe_backend_device_exec(uint32_t pool);
 // Lazily (re)allocate the arena / staging buffers to cover the requested bytes.

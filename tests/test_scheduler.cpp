@@ -170,10 +170,188 @@ static bool test_scheduler_content() {
     return true;
 }
 
+static bool test_scheduler_ntier_pure_device_zero_ram() {
+    if (!write_test_file()) return false;
+    auto dio = async_dio_engine::create(64);
+    TEST_ASSERT(dio != nullptr, "DIO engine created");
+    dio_file_t* f = dio->open_file(TMP_FILE);
+    TEST_ASSERT(f != nullptr, "open test file");
+
+    moe_model_topology_t topo = build_topo();
+    std::vector<uint8_t> buf1(2 * EXPERT_BYTES, 0);
+    std::vector<uint8_t> buf2(2 * EXPERT_BYTES, 0);
+    vram_region_t r1{ 1, 0, buf1.data(), true, 2, nullptr };
+    vram_region_t r2{ 2, 0, buf2.data(), true, 2, nullptr };
+
+    expert_scheduler sched;
+    TEST_ASSERT(sched.init(topo, *dio, {f}, 0, {r1, r2}), "init with 0 RAM + 2 device tiers (2+2 slots)");
+    TEST_ASSERT(sched.pool_bytes() == 0, "pool_bytes == 0");
+    TEST_ASSERT(sched.num_slots() == 4, "total slots == 4 (1 layer)");
+    sched.start();
+
+    for (uint32_t l = 0; l < N_LAYERS; ++l) {
+        uint64_t need[BITMAP_WORDS] = { 0 };
+        batch_await_t aw;
+        for (uint32_t e = 0; e < N_EXPERTS; ++e) expert_scheduler::bit_set(need, e);
+        std::vector<expert_handle_t> pins(N_EXPERTS);
+        const int32_t np = sched.pin_layer(l, need, aw, pins.data(), N_EXPERTS);
+        TEST_ASSERT(np == static_cast<int32_t>(N_EXPERTS), "all 4 experts pinned cleanly with 0 RAM");
+        for (const auto& h : pins) {
+            TEST_ASSERT(h.pinned && h.slot >= 0, "pinned handle valid");
+            const uint8_t* ptr = sched.slot_col_mem(h.slot, 0);
+            TEST_ASSERT(ptr != nullptr, "slot_col_mem valid");
+            std::vector<uint8_t> expected(EXPERT_BYTES, static_cast<uint8_t>(0x40 + h.expert));
+            TEST_ASSERT(std::memcmp(ptr, expected.data(), EXPERT_BYTES) == 0, "resident bytes match file payload");
+        }
+        for (const auto& h : pins) sched.unpin(h);
+    }
+
+    sched.stop();
+    dio->close_file(f);
+    std::printf("[+] test_scheduler_ntier_pure_device_zero_ram PASSED\n"); std::fflush(stdout);
+    return true;
+}
+
+static bool test_scheduler_tiny_single_digit_ram() {
+    if (!write_test_file()) return false;
+    auto dio = async_dio_engine::create(64);
+    TEST_ASSERT(dio != nullptr, "DIO engine created");
+    dio_file_t* f = dio->open_file(TMP_FILE);
+    TEST_ASSERT(f != nullptr, "open test file");
+
+    moe_model_topology_t topo = build_topo();
+    std::vector<uint8_t> buf1(3 * EXPERT_BYTES, 0);
+    vram_region_t r1{ 1, 0, buf1.data(), true, 3, nullptr };
+
+    expert_scheduler sched;
+    TEST_ASSERT(sched.init(topo, *dio, {f}, 1 * EXPERT_BYTES, {r1}), "init with 1 RAM slot + 3 device slots");
+    TEST_ASSERT(sched.pool_bytes() == EXPERT_BYTES, "pool_bytes == 1 slot");
+    TEST_ASSERT(sched.num_slots() == 4, "total slots == 4 (1 layer)");
+    sched.start();
+
+    for (uint32_t l = 0; l < N_LAYERS; ++l) {
+        uint64_t need[BITMAP_WORDS] = { 0 };
+        batch_await_t aw;
+        for (uint32_t e = 0; e < N_EXPERTS; ++e) expert_scheduler::bit_set(need, e);
+        std::vector<expert_handle_t> pins(N_EXPERTS);
+        const int32_t np = sched.pin_layer(l, need, aw, pins.data(), N_EXPERTS);
+        TEST_ASSERT(np == static_cast<int32_t>(N_EXPERTS), "all 4 experts pinned cleanly with 1 RAM slot");
+        for (const auto& h : pins) {
+            TEST_ASSERT(h.pinned && h.slot >= 0, "pinned handle valid");
+            const uint8_t* ptr = sched.slot_col_mem(h.slot, 0);
+            TEST_ASSERT(ptr != nullptr, "slot_col_mem valid");
+            std::vector<uint8_t> expected(EXPERT_BYTES, static_cast<uint8_t>(0x40 + h.expert));
+            TEST_ASSERT(std::memcmp(ptr, expected.data(), EXPERT_BYTES) == 0, "resident bytes match file payload");
+        }
+        for (const auto& h : pins) sched.unpin(h);
+    }
+
+    sched.stop();
+    dio->close_file(f);
+    std::printf("[+] test_scheduler_tiny_single_digit_ram PASSED\n"); std::fflush(stdout);
+    return true;
+}
+
+namespace {
+struct mock_dev_buf {
+    std::vector<uint8_t>* mem = nullptr;
+    uint64_t reads = 0;
+    uint64_t writes = 0;
+};
+
+expert_scheduler::pool_dma_token_t mock_dma_read(void* dev_buf, size_t off, void* dst, size_t bytes) {
+    auto* b = static_cast<mock_dev_buf*>(dev_buf);
+    if (!b || !b->mem || off + bytes > b->mem->size()) return nullptr;
+    std::memcpy(dst, b->mem->data() + off, bytes);
+    b->reads++;
+    return reinterpret_cast<void*>(0x1);
+}
+
+expert_scheduler::pool_dma_token_t mock_dma_write(void* dev_buf, size_t off, const void* src, size_t bytes) {
+    auto* b = static_cast<mock_dev_buf*>(dev_buf);
+    if (!b || !b->mem || off + bytes > b->mem->size()) return nullptr;
+    std::memcpy(b->mem->data() + off, src, bytes);
+    b->writes++;
+    return reinterpret_cast<void*>(0x1);
+}
+
+bool mock_dma_wait(expert_scheduler::pool_dma_token_t) { return true; }
+bool mock_dma_poll(expert_scheduler::pool_dma_token_t) { return true; }
+} // namespace
+
+static bool test_scheduler_two_hop_cross_device_bounce() {
+    if (!write_test_file()) return false;
+    auto dio = async_dio_engine::create(64);
+    TEST_ASSERT(dio != nullptr, "DIO engine created");
+    dio_file_t* f = dio->open_file(TMP_FILE);
+    TEST_ASSERT(f != nullptr, "open test file");
+
+    moe_model_topology_t topo = build_topo();
+    std::vector<uint8_t> dev1(2 * EXPERT_BYTES, 0);
+    std::vector<uint8_t> dev2(4 * EXPERT_BYTES, 0);
+    mock_dev_buf ctx1{ &dev1, 0, 0 };
+    mock_dev_buf ctx2{ &dev2, 0, 0 };
+
+    uint8_t* const BASE1 = reinterpret_cast<uint8_t*>(0x10000000ULL);
+    uint8_t* const BASE2 = reinterpret_cast<uint8_t*>(0x20000000ULL);
+    vram_region_t r1{ 1, 0, BASE1, false, 2, &ctx1 };
+    vram_region_t r2{ 2, 0, BASE2, false, 4, &ctx2 };
+
+    expert_scheduler sched;
+    sched.set_pool_dma_read(1, mock_dma_read);
+    sched.set_pool_dma_write(1, mock_dma_write);
+    sched.set_pool_dma_wait(1, mock_dma_wait);
+    sched.set_pool_dma_poll(1, mock_dma_poll);
+    sched.set_pool_dma_read(2, mock_dma_read);
+    sched.set_pool_dma_write(2, mock_dma_write);
+    sched.set_pool_dma_wait(2, mock_dma_wait);
+    sched.set_pool_dma_poll(2, mock_dma_poll);
+
+    TEST_ASSERT(sched.init(topo, *dio, {f}, 0, {r1, r2}), "init two non-host-mapped tiers with 0 RAM");
+    sched.start();
+
+    auto pin_and_verify = [&](uint32_t layer) -> bool {
+        uint64_t need[BITMAP_WORDS] = { 0 };
+        batch_await_t aw;
+        for (uint32_t e = 0; e < N_EXPERTS; ++e) expert_scheduler::bit_set(need, e);
+        std::vector<expert_handle_t> pins(N_EXPERTS);
+        const int32_t np = sched.pin_layer(layer, need, aw, pins.data(), N_EXPERTS);
+        TEST_ASSERT(np == static_cast<int32_t>(N_EXPERTS), "all 4 experts pinned");
+        for (const auto& h : pins) {
+            TEST_ASSERT(h.pinned && h.slot >= 0, "handle valid");
+            const auto* sp = sched.subpool_of_slot(h.slot);
+            const uint8_t* ptr = sched.slot_col_mem(h.slot, 0);
+            TEST_ASSERT(sp != nullptr && ptr != nullptr, "subpool and slot ptr valid");
+            const size_t off = static_cast<size_t>(ptr - sp->base);
+            const std::vector<uint8_t>& backing = (sp->pool == 1) ? dev1 : dev2;
+            std::vector<uint8_t> expected(EXPERT_BYTES, static_cast<uint8_t>(0x40 + h.expert));
+            TEST_ASSERT(off + EXPERT_BYTES <= backing.size(), "offset within backing buffer");
+            TEST_ASSERT(std::memcmp(backing.data() + off, expected.data(), EXPERT_BYTES) == 0,
+                        "device backing bytes match payload");
+        }
+        for (const auto& h : pins) sched.unpin(h);
+        return true;
+    };
+
+    if (!pin_and_verify(0)) { sched.stop(); dio->close_file(f); return false; }
+    if (!pin_and_verify(1)) { sched.stop(); dio->close_file(f); return false; }
+    if (!pin_and_verify(0)) { sched.stop(); dio->close_file(f); return false; }
+    TEST_ASSERT(ctx1.reads > 0, "pool 1 DtoH read invoked for cross-device bounce");
+    TEST_ASSERT(ctx2.writes > 0, "pool 2 HtoD write invoked for cross-device bounce");
+
+    sched.stop();
+    dio->close_file(f);
+    std::printf("[+] test_scheduler_two_hop_cross_device_bounce PASSED\n"); std::fflush(stdout);
+    return true;
+}
+
 int main() {
     bool ok = true;
     ok = test_scheduler_load_and_pin() && ok;
     ok = test_scheduler_content() && ok;
+    ok = test_scheduler_ntier_pure_device_zero_ram() && ok;
+    ok = test_scheduler_tiny_single_digit_ram() && ok;
+    ok = test_scheduler_two_hop_cross_device_bounce() && ok;
     if (ok) { std::printf("ALL SCHEDULER TESTS PASSED\n"); return 0; }
     std::printf("SOME SCHEDULER TESTS FAILED\n");
     return 1;

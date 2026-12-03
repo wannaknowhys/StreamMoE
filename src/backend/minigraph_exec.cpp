@@ -1538,7 +1538,7 @@ struct bucket_build_t {
         if (!b) { t->data = nullptr; return; }
         cc.owned.push_back(b);
         t->buffer = b;
-        t->data = cc.dev ? stmoe_dev_buffer_host_offset(b, 0)
+        t->data = cc.dev ? stmoe_buffer_offset(b, 0)
                          : ggml_backend_buffer_get_base(b);
     }
     // Bind a fresh output tensor to the current target. Layout tensors (twins)
@@ -1551,7 +1551,7 @@ struct bucket_build_t {
                 if (ex && ex->layout_ok && seq >= 0 &&
                     seq < (int64_t) ex->out_off.size() && ex->out_off[(size_t) seq] >= 0) {
                     t->buffer = cc.dev->arena;
-                    t->data   = stmoe_dev_buffer_host_offset(cc.dev->arena, (size_t) ex->out_off[(size_t) seq]);
+                    t->data   = stmoe_buffer_offset(cc.dev->arena, (size_t) ex->out_off[(size_t) seq]);
                     return;
                 }
             } else {
@@ -1585,7 +1585,7 @@ static ggml_tensor * bucket_upload_leaf(chain_ctx_t & c, enum ggml_type type,
     for (int i = 0; i < 4; ++i) l->nb[i] = nb[i];
     if (c.dev && host_data) {
         const size_t bytes = ggml_nbytes(l);
-        const size_t off = (c.dev->stage_used + 63u) & ~size_t(63u);
+        const size_t off = (c.dev->stage_used + 127u) & ~size_t(127u);
         if (c.dev->stage_size > 0 && off + bytes > c.dev->stage_size) {
             LOG_ERROR("stream_moe: stage buffer overflow on pool " << c.dev->pool
                       << " (need " << off + bytes << ", cap " << c.dev->stage_size << ")");
@@ -1594,7 +1594,7 @@ static ggml_tensor * bucket_upload_leaf(chain_ctx_t & c, enum ggml_type type,
         }
         c.dev->stage_used = off + bytes;
         l->buffer = c.dev->stage;
-        l->data   = stmoe_dev_buffer_host_offset(c.dev->stage, off);
+        l->data   = stmoe_buffer_offset(c.dev->stage, off);
         // Backend-agnostic upload into the stage buffer (iron rule). The fake
         // base pointer makes the stage buffer's set_tensor resolve `off`.
         tensor_write_host(l, host_data, 0, bytes);
@@ -1636,7 +1636,7 @@ static ggml_tensor * bucket_source_leaf(chain_ctx_t & c, const ggml_tensor * src
             l->view_offs = src->view_offs;
             return l;
         }
-        const size_t off = (c.dev->stage_used + 63u) & ~size_t(63u);
+        const size_t off = (c.dev->stage_used + 127u) & ~size_t(127u);
         if (c.dev->stage_size > 0 && off + bytes > c.dev->stage_size) {
             LOG_ERROR("stream_moe: stage buffer overflow on pool " << c.dev->pool
                       << " (need " << off + bytes << ", cap " << c.dev->stage_size << ")");
@@ -1645,7 +1645,7 @@ static ggml_tensor * bucket_source_leaf(chain_ctx_t & c, const ggml_tensor * src
         }
         c.dev->stage_used = off + bytes;
         l->buffer = c.dev->stage;
-        l->data   = stmoe_dev_buffer_host_offset(c.dev->stage, off);
+        l->data   = stmoe_buffer_offset(c.dev->stage, off);
         if (src_host && src->data) {
             tensor_write_host(l, src->data, 0, bytes);
         } else if (src->buffer) {
@@ -1839,7 +1839,7 @@ static ggml_tensor * bucket_ext_leaf(bucket_build_t & b, const ggml_tensor * m) 
             ggml_tensor * l = ggml_new_tensor_4d(c.ctx, m->type, m->ne[0], m->ne[1], m->ne[2], m->ne[3]);
             for (int i = 0; i < 4; ++i) l->nb[i] = m->nb[i];
             l->buffer = rbuf;
-            l->data   = stmoe_dev_buffer_host_offset(rbuf, static_cast<size_t>(off));
+            l->data   = stmoe_buffer_offset(rbuf, static_cast<size_t>(off));
             return l;
         }
     }
@@ -1925,7 +1925,7 @@ static ggml_tensor * append_mm_bucket(bucket_build_t & b, ggml_tensor * nd) {
     if (c.dev) {
         ggml_backend_buffer_t wbuf = reinterpret_cast<ggml_backend_buffer_t>(sp->dev_buf);
         w3d->buffer = wbuf;
-        w3d->data   = stmoe_dev_buffer_host_offset(wbuf, col_off);
+        w3d->data   = stmoe_buffer_offset(wbuf, col_off);
     } else {
         w3d->data   = sp->base + col_off;
     }
@@ -2340,17 +2340,17 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         // block: one copy per reference per round (an upper bound on ext_ref).
         sc.leaf_host.resize(ext_ref * (n_rounds ? n_rounds : 1) + 64);
     }
-    auto align64 = [](size_t x) { return (x + 63u) & ~size_t(63u); };
+    auto align128 = [](size_t x) { return (x + 127u) & ~size_t(127u); };
     std::unordered_map<uint32_t, size_t> pool_bump;
     for (uint32_t ri = 0; ri < n_rounds; ++ri) {
         const mix_round_t & r = rounds[ri];
         if (r.width == 0 || r.n_active == 0) continue;
         const size_t cells = (size_t) r.width * r.n_active;
-        size_t b = align64(cells * (size_t) d_out * sizeof(float))            // pc [w,d,nt]
-                 + align64((size_t) d_out * r.n_active * sizeof(float))       // s  [1,d,nt]
-                 + align64((size_t) d_out * r.n_active * sizeof(float))       // acc[d,nt]
-                 + align64((size_t) d_in * r.n_active * sizeof(float))        // cur gather
-                 + (size_t) n_per_slot * align64(cells * sizeof(float));      // per-slot gathers
+        size_t b = align128(cells * (size_t) d_out * sizeof(float))            // pc [w,d,nt]
+                 + align128((size_t) d_out * r.n_active * sizeof(float))       // s  [1,d,nt]
+                 + align128((size_t) d_out * r.n_active * sizeof(float))       // acc[d,nt]
+                 + align128((size_t) d_in * r.n_active * sizeof(float))        // cur gather
+                 + (size_t) n_per_slot * align128(cells * sizeof(float));      // per-slot gathers
         pool_bump[r.pool] += b;
     }
     bool has_cpu_round = false;
@@ -2388,7 +2388,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         t.moe_out_same_dev = moe_out_same_dev;
 
         device_exec_ctx_t * dv = stream_moe_backend_device_exec(t.pool);
-        const size_t base = ex->layout_ok ? ((ex->result_bytes + 63u) & ~size_t(63u)) : 0;
+        const size_t base = ex->layout_ok ? ((ex->result_bytes + 127u) & ~size_t(127u)) : 0;
         t.acc_off    = base;
         t.arena_used = base + acc_bytes;
         const size_t arena_bytes = t.arena_used + pool_bump[t.pool];
@@ -2409,7 +2409,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             t.acc->data   = moe_out->data;
         } else {
             t.acc->buffer = t.arena;
-            t.acc->data   = stmoe_dev_buffer_host_offset(t.arena, t.acc_off);
+            t.acc->data   = stmoe_buffer_offset(t.arena, t.acc_off);
         }
         const std::vector<float> zeros(acc_sz, 0.0f);   // zero acc_d on the device
         ggml_backend_tensor_set(t.acc, zeros.data(), 0, acc_bytes);
@@ -2447,8 +2447,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     ggml_context * bctx = ggml_init(ip);
                     ggml_tensor * a = ggml_new_tensor_2d(bctx, GGML_TYPE_F32, d, k);
                     ggml_tensor * b = ggml_new_tensor_2d(bctx, GGML_TYPE_F32, d, k);
-                    a->buffer = dt.arena; a->data = stmoe_dev_buffer_host_offset(dt.arena, 0);
-                    b->buffer = dt.arena; b->data = stmoe_dev_buffer_host_offset(dt.arena, (size_t) (d * k) * 4);
+                    a->buffer = dt.arena; a->data = stmoe_buffer_offset(dt.arena, 0);
+                    b->buffer = dt.arena; b->data = stmoe_buffer_offset(dt.arena, (size_t) (d * k) * 4);
                     ggml_tensor * node = ggml_acc_inplace(bctx, a, b, (size_t) d * 4, (size_t) d * k * 4, (size_t) d * k * 4, 0);
                     ggml_cgraph * gf = ggml_new_graph(bctx);
                     ggml_build_forward_expand(gf, node);
@@ -2459,7 +2459,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     ggml_init_params ip = { 8u * 1024u * 1024u, nullptr, true };
                     ggml_context * bctx = ggml_init(ip);
                     ggml_tensor * b = ggml_new_tensor_2d(bctx, GGML_TYPE_F32, k, d);
-                    b->buffer = dt.arena; b->data = stmoe_dev_buffer_host_offset(dt.arena, 0);
+                    b->buffer = dt.arena; b->data = stmoe_buffer_offset(dt.arena, 0);
                     ggml_tensor * node = ggml_sum_rows(bctx, b);
                     ggml_cgraph * gf = ggml_new_graph(bctx);
                     ggml_build_forward_expand(gf, node);
@@ -2927,7 +2927,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         } else {
             dev_accs[di].assign(acc_sz, 0.0f);
 #ifdef STREAM_MOE_TEMP
-            if (std::getenv("STREAM_MOE_TMP_DEVDBG")) {
+            if (std::getenv("STREAM_MOE_TMP_DEVDBG") && t.arena_map) {
                 std::memcpy(dev_accs[di].data(), t.arena_map + t.acc_off, acc_bytes);
             } else {
                 ggml_backend_tensor_get(t.acc, dev_accs[di].data(), 0, acc_bytes);
