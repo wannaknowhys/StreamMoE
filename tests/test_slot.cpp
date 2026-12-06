@@ -172,12 +172,49 @@ static bool test_mpsc_queue() {
     return true;
 }
 
+static bool test_telemetry_ring() {
+    telemetry_ring ring;
+    ring.init(4, 16);
+
+    const uint16_t exps[3] = { 2, 7, 15 };
+    const uint16_t cnts[3] = { 1, 3, 2 };
+    TEST_ASSERT(ring.try_push_ids(1, 10, 4, 1000, exps, cnts, 3), "push ids 1");
+    TEST_ASSERT(ring.try_push_timing(1, 10, 4, 1000, 1200, 1800, 2, 1), "push timing 1");
+    TEST_ASSERT(ring.try_push_ids(2, 10, 1, 2000, exps, cnts, 2), "push ids 2");
+    TEST_ASSERT(ring.try_push_timing(2, 10, 1, 2000, 2100, 2500, 2, 0), "push timing 2");
+    // Ring is now full (cap=4): next push must drop non-blockingly and increment drops().
+    TEST_ASSERT(!ring.try_push_ids(3, 10, 1, 3000, exps, cnts, 1), "overflow drops without blocking");
+    TEST_ASSERT(ring.drops() == 1, "drop count == 1");
+
+    telemetry_hdr_t hdr{};
+    uint16_t out_e[16] = { 0 }, out_c[16] = { 0 };
+    TEST_ASSERT(ring.pop(hdr, out_e, out_c, 16), "pop ids 1");
+    TEST_ASSERT(hdr.kind == TELEMETRY_LAYER_IDS && hdr.layer == 1 && hdr.batch_seq == 10 &&
+                hdr.n_t == 4 && hdr.n_active == 3, "ids 1 header matches");
+    TEST_ASSERT(out_e[0] == 2 && out_e[1] == 7 && out_e[2] == 15 &&
+                out_c[0] == 1 && out_c[1] == 3 && out_c[2] == 2, "ids 1 payload matches");
+
+    TEST_ASSERT(ring.pop(hdr, out_e, out_c, 16), "pop timing 1");
+    TEST_ASSERT(hdr.kind == TELEMETRY_LAYER_TIMING && hdr.n_active == 0 &&
+                hdr.tsc_a == 1000 && hdr.tsc_b == 1200 && hdr.tsc_c == 1800 &&
+                hdr.n_hit == 2 && hdr.n_miss == 1, "timing 1 header matches");
+
+    // Drain remaining 2 and confirm empty
+    TEST_ASSERT(ring.pop(hdr, out_e, out_c, 16), "pop ids 2");
+    TEST_ASSERT(ring.pop(hdr, out_e, out_c, 16), "pop timing 2");
+    TEST_ASSERT(!ring.pop(hdr, out_e, out_c, 16), "ring empty");
+
+    std::printf("[+] test_telemetry_ring PASSED\n"); std::fflush(stdout);
+    return true;
+}
+
 int main() {
     bool ok = true;
     ok = test_slot_meta_lifecycle() && ok;
     ok = test_slot_wake_thread() && ok;
     ok = test_expert_directory() && ok;
     ok = test_mpsc_queue() && ok;
+    ok = test_telemetry_ring() && ok;
     if (ok) {
         std::printf("ALL SLOT CONTROL PLANE TESTS PASSED\n");
         return 0;

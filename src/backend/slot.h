@@ -432,4 +432,152 @@ private:
     std::unique_ptr<std::atomic<uint32_t>[]> seqs_;   // publish generation per slot
 };
 
+// ---- preallocated lock-free telemetry MPSC ring (ids + layer timing) ------
+// Carries per-layer full routing ids (TELEMETRY_LAYER_IDS, emitted before
+// pin_layer so the scheduler can update EST1/EMA/Markov and kick off d=1
+// prefetch early) and per-layer execution timing (TELEMETRY_LAYER_TIMING,
+// emitted after unpin for dynamic lag/compute profiling).
+//
+// Zero runtime heap allocation: headers and flat (experts, counts) slabs are
+// preallocated once at init(capacity, n_expert). Non-blocking on overflow:
+// drops and counts instead of stalling compute threads.
+enum telemetry_kind : uint8_t {
+    TELEMETRY_LAYER_IDS    = 1,
+    TELEMETRY_LAYER_TIMING = 2,
+};
+
+struct telemetry_hdr_t {
+    uint8_t  kind     = 0;
+    uint8_t  pad0_[1] = { 0 };
+    uint16_t n_active = 0;   // active experts written to slab (0 for TIMING)
+    uint32_t layer    = 0;
+    uint32_t batch_seq = 0;  // monotonic ubatch id (groups layers of one pass)
+    uint32_t n_t      = 0;   // tokens in this ubatch
+    uint32_t n_hit    = 0;   // pin hits (TIMING)
+    uint32_t n_miss   = 0;   // pin misses (TIMING)
+    uint64_t tsc_a    = 0;   // IDS: ids_ready tsc; TIMING: pin_start tsc
+    uint64_t tsc_b    = 0;   // TIMING: pin_done tsc
+    uint64_t tsc_c    = 0;   // TIMING: exec_done tsc
+};
+
+class telemetry_ring {
+public:
+    telemetry_ring() = default;
+
+    void init(uint32_t capacity, uint32_t max_experts_per_slot) {
+        cap_ = capacity;
+        stride_ = max_experts_per_slot;
+        head_.store(0, std::memory_order_relaxed);
+        tail_.store(0, std::memory_order_relaxed);
+        drops_.store(0, std::memory_order_relaxed);
+        headers_.assign(cap_, telemetry_hdr_t{});
+        experts_slab_.assign(static_cast<size_t>(cap_) * stride_, 0);
+        counts_slab_.assign(static_cast<size_t>(cap_) * stride_, 0);
+        seqs_.reset(new std::atomic<uint32_t>[cap_]);
+        for (uint32_t i = 0; i < cap_; ++i) seqs_[i].store(0, std::memory_order_relaxed);
+    }
+
+    bool try_push_ids(uint32_t layer, uint32_t batch_seq, uint32_t n_t, uint64_t tsc_ids,
+                      const uint16_t* experts, const uint16_t* counts, uint16_t n_active) {
+        if (cap_ == 0) return false;
+        uint32_t tail = 0;
+        if (!reserve_slot(tail)) return false;
+        const uint32_t slot = tail % cap_;
+        const uint16_t n = (n_active <= stride_) ? n_active : static_cast<uint16_t>(stride_);
+        telemetry_hdr_t& h = headers_[slot];
+        h.kind      = TELEMETRY_LAYER_IDS;
+        h.n_active  = n;
+        h.layer     = layer;
+        h.batch_seq = batch_seq;
+        h.n_t       = n_t;
+        h.n_hit     = 0;
+        h.n_miss    = 0;
+        h.tsc_a     = tsc_ids;
+        h.tsc_b     = 0;
+        h.tsc_c     = 0;
+        if (n > 0 && experts && counts) {
+            const size_t base = static_cast<size_t>(slot) * stride_;
+            std::memcpy(experts_slab_.data() + base, experts, static_cast<size_t>(n) * sizeof(uint16_t));
+            std::memcpy(counts_slab_.data() + base, counts, static_cast<size_t>(n) * sizeof(uint16_t));
+        }
+        seqs_[slot].store(tail + 1, std::memory_order_release);
+        return true;
+    }
+
+    bool try_push_timing(uint32_t layer, uint32_t batch_seq, uint32_t n_t,
+                         uint64_t tsc_pin_start, uint64_t tsc_pin_done, uint64_t tsc_exec_done,
+                         uint32_t n_hit, uint32_t n_miss) {
+        if (cap_ == 0) return false;
+        uint32_t tail = 0;
+        if (!reserve_slot(tail)) return false;
+        const uint32_t slot = tail % cap_;
+        telemetry_hdr_t& h = headers_[slot];
+        h.kind      = TELEMETRY_LAYER_TIMING;
+        h.n_active  = 0;
+        h.layer     = layer;
+        h.batch_seq = batch_seq;
+        h.n_t       = n_t;
+        h.n_hit     = n_hit;
+        h.n_miss    = n_miss;
+        h.tsc_a     = tsc_pin_start;
+        h.tsc_b     = tsc_pin_done;
+        h.tsc_c     = tsc_exec_done;
+        seqs_[slot].store(tail + 1, std::memory_order_release);
+        return true;
+    }
+
+    // Single-consumer pop (scheduler thread). Copies sparse (experts, counts)
+    // into caller-owned preallocated buffers. Non-blocking if next slot is
+    // still being written by a producer.
+    bool pop(telemetry_hdr_t& hdr_out, uint16_t* dst_experts, uint16_t* dst_counts, uint32_t dst_cap) {
+        if (cap_ == 0) return false;
+        const uint32_t head = head_.load(std::memory_order_relaxed);
+        const uint32_t tail = tail_.load(std::memory_order_acquire);
+        if (head == tail) return false;
+        const uint32_t slot = head % cap_;
+        if (seqs_[slot].load(std::memory_order_acquire) != head + 1) {
+            return false; // producer mid-write; pick up next tick
+        }
+        hdr_out = headers_[slot];
+        const uint32_t n = (hdr_out.n_active <= dst_cap) ? hdr_out.n_active : dst_cap;
+        if (n > 0 && dst_experts && dst_counts) {
+            const size_t base = static_cast<size_t>(slot) * stride_;
+            std::memcpy(dst_experts, experts_slab_.data() + base, static_cast<size_t>(n) * sizeof(uint16_t));
+            std::memcpy(dst_counts, counts_slab_.data() + base, static_cast<size_t>(n) * sizeof(uint16_t));
+        }
+        hdr_out.n_active = static_cast<uint16_t>(n);
+        head_.store(head + 1, std::memory_order_release);
+        return true;
+    }
+
+    uint64_t drops() const { return drops_.load(std::memory_order_relaxed); }
+
+private:
+    bool reserve_slot(uint32_t& out_tail) {
+        for (;;) {
+            const uint32_t head = head_.load(std::memory_order_acquire);
+            uint32_t tail = tail_.load(std::memory_order_relaxed);
+            if (tail - head >= cap_) {
+                drops_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            if (tail_.compare_exchange_weak(tail, tail + 1,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_relaxed)) {
+                out_tail = tail;
+                return true;
+            }
+        }
+    }
+
+    uint32_t cap_    = 0;
+    uint32_t stride_ = 0;
+    std::atomic<uint32_t> head_{0}, tail_{0};
+    std::atomic<uint64_t> drops_{0};
+    std::vector<telemetry_hdr_t>             headers_;
+    std::vector<uint16_t>                    experts_slab_;
+    std::vector<uint16_t>                    counts_slab_;
+    std::unique_ptr<std::atomic<uint32_t>[]> seqs_;
+};
+
 } // namespace stream_moe

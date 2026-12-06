@@ -166,6 +166,7 @@ public:
     //  - update_alpha: adapt eviction blend from hit-rate EMA
     void drain_completions(aio_req_t** done, uint32_t n);
     bool accept_requests();
+    bool drain_telemetry();
     void update_alpha();
     bool is_running() const { return running_.load(std::memory_order_relaxed); }
     // The DIO engine this pool submits loads to. Pools share one engine in
@@ -181,7 +182,16 @@ public:
     // fills `out` with one expert_handle_t per SET bit (indexed in ascending
     // expert order). Returns the number of needed experts, or -1 on failure.
     int32_t pin_layer(uint32_t layer, const uint64_t* needed, batch_await_t& await,
-                      expert_handle_t* out, uint32_t out_cap);
+                      expert_handle_t* out, uint32_t out_cap,
+                      uint32_t* out_hits = nullptr, uint32_t* out_misses = nullptr);
+
+    // Non-blocking telemetry publishers (compute thread -> scheduler thread).
+    // Preallocated ring: zero runtime heap allocation, drops on overflow.
+    void publish_layer_ids(uint32_t layer, uint32_t batch_seq, uint32_t n_t, uint64_t tsc_ids,
+                           const uint16_t* experts, const uint16_t* counts, uint16_t n_active);
+    void publish_layer_timing(uint32_t layer, uint32_t batch_seq, uint32_t n_t,
+                              uint64_t tsc_pin_start, uint64_t tsc_pin_done, uint64_t tsc_exec_done,
+                              uint32_t n_hit, uint32_t n_miss);
 
     // Release a pin (refcount--); slot becomes evictable at 0.
     void unpin(const expert_handle_t& h);
@@ -350,10 +360,16 @@ public:
     }
     const moe_model_topology_t& topology() const { return *topo_; }
 
-    // Telemetry (feeds profiler hits).
-    uint64_t total_lookups() const { return n_lookups_.load(std::memory_order_relaxed); }
-    uint64_t ram_hits()      const { return n_hits_.load(std::memory_order_relaxed); }
-    uint64_t disk_misses()   const { return n_misses_.load(std::memory_order_relaxed); }
+    // Telemetry (feeds profiler hits and dynamic lag profile).
+    uint64_t total_lookups()          const { return n_lookups_.load(std::memory_order_relaxed); }
+    uint64_t ram_hits()               const { return n_hits_.load(std::memory_order_relaxed); }
+    uint64_t disk_misses()            const { return n_misses_.load(std::memory_order_relaxed); }
+    uint64_t telemetry_drops()        const { return telemetry_.drops(); }
+    uint64_t telemetry_events()       const { return n_telemetry_events_.load(std::memory_order_relaxed); }
+    double   decode_compute_ema_ns()  const { return decode_compute_ema_ns_.load(std::memory_order_relaxed); }
+    double   decode_pin_wait_ema_ns() const { return decode_pin_wait_ema_ns_.load(std::memory_order_relaxed); }
+    double   prefill_compute_ema_ns() const { return prefill_compute_ema_ns_.load(std::memory_order_relaxed); }
+    double   telemetry_lag_ema_ns()   const { return telemetry_lag_ema_ns_.load(std::memory_order_relaxed); }
 
     size_t   pool_bytes() const { return pool_bytes_; }
     uint32_t num_slots() const { return num_slots_; }
@@ -518,6 +534,23 @@ private:
     std::atomic<uint64_t>   n_lookups_{0};
     std::atomic<uint64_t>   n_hits_{0};
     std::atomic<uint64_t>   n_misses_{0};
+
+    // Preallocated lock-free telemetry ring + scheduler-thread scratch state
+    telemetry_ring          telemetry_;
+    std::vector<uint16_t>   drain_exp_buf_;
+    std::vector<uint16_t>   drain_cnt_buf_;
+    std::vector<uint16_t>   prev_layer_exp_buf_;
+    bool                    prev_layer_valid_ = false;
+    uint32_t                prev_layer_ = 0;
+    uint32_t                prev_batch_seq_ = 0;
+    uint16_t                prev_layer_n_active_ = 0;
+    bool                    has_token_batch_seq_ = false;
+    uint32_t                last_token_batch_seq_ = 0;
+    std::atomic<uint64_t>   n_telemetry_events_{0};
+    std::atomic<double>     decode_compute_ema_ns_{0.0};
+    std::atomic<double>     decode_pin_wait_ema_ns_{0.0};
+    std::atomic<double>     prefill_compute_ema_ns_{0.0};
+    std::atomic<double>     telemetry_lag_ema_ns_{0.0};
 
     expert_stats_tracker    stats_;
 };

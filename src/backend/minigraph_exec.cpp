@@ -6,6 +6,7 @@
 #include "backend/tensor_io.h"
 #include "backend/device_iface.h"
 #include "common/logger.h"
+#include "common/tsc.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
@@ -3833,15 +3834,36 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
         }
     }
 
+    // Stack-only sparse count table (zero heap allocs) for full-layer telemetry.
+    uint16_t exp_count_map[MAX_EXPERTS_PER_LAYER] = { 0 };
+    uint16_t tel_experts[MAX_EXPERTS_PER_LAYER];
+    uint16_t tel_counts[MAX_EXPERTS_PER_LAYER];
+    uint16_t tel_n_active = 0;
+
     std::vector<keyed_expert_t> keys;
+    keys.reserve(std::min<size_t>(ids_compact.size(), topo.n_expert));
     for (int32_t e : ids_compact) {
         if (e >= 0 && e < static_cast<int32_t>(topo.n_expert)) {
-            bool exists = false;
-            for (const auto & x : keys) {
-                if (x.expert == static_cast<uint32_t>(e)) { exists = true; break; }
+            const uint32_t ue = static_cast<uint32_t>(e);
+            if (ue < MAX_EXPERTS_PER_LAYER) {
+                if (exp_count_map[ue] == 0) {
+                    keys.push_back({ static_cast<uint32_t>(layer), ue });
+                    tel_experts[tel_n_active++] = static_cast<uint16_t>(ue);
+                }
+                if (exp_count_map[ue] < UINT16_MAX) {
+                    ++exp_count_map[ue];
+                }
+            } else {
+                bool exists = false;
+                for (const auto & x : keys) {
+                    if (x.expert == ue) { exists = true; break; }
+                }
+                if (!exists) keys.push_back({ static_cast<uint32_t>(layer), ue });
             }
-            if (!exists) keys.push_back({ static_cast<uint32_t>(layer), static_cast<uint32_t>(e) });
         }
+    }
+    for (uint16_t i = 0; i < tel_n_active; ++i) {
+        tel_counts[i] = exp_count_map[tel_experts[i]];
     }
     if (!keys.empty() && keys[0].layer != static_cast<uint32_t>(layer)) {
         LOG_ERROR("stream_moe: burst keys layer mismatch (" << keys[0].layer << " vs " << layer << ")");
@@ -3852,6 +3874,19 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
         fprintf(stderr, "[burst] L%d: keys=%zu n_expert=%u\n",
                 layer, keys.size(), topo.n_expert);
 #endif
+    static std::atomic<uint32_t> g_tel_batch_seq{0};
+    static thread_local int32_t  tl_last_layer = -1;
+    static thread_local uint32_t tl_batch_seq  = 0;
+    if (tl_last_layer < 0 || layer <= tl_last_layer) {
+        tl_batch_seq = g_tel_batch_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    tl_last_layer = layer;
+    const uint32_t batch_seq = tl_batch_seq;
+
+    const uint64_t tsc_pin_start = tsc_now();
+    sched.publish_layer_ids(static_cast<uint32_t>(layer), batch_seq, n_t,
+                            tsc_pin_start, tel_experts, tel_counts, tel_n_active);
+
     uint64_t needed[BITMAP_WORDS] = { 0 };
     for (const auto & k : keys) expert_scheduler::bit_set(needed, k.expert);
     batch_await_t await;
@@ -3859,8 +3894,11 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
 #ifdef STREAM_MOE_TEMP
     auto _pin_t0 = std::chrono::steady_clock::now();
 #endif
+    uint32_t pin_hits = 0, pin_misses = 0;
     const int32_t np = sched.pin_layer(static_cast<uint32_t>(layer), needed, await,
-                                       pins.data(), static_cast<uint32_t>(pins.size()));
+                                       pins.data(), static_cast<uint32_t>(pins.size()),
+                                       &pin_hits, &pin_misses);
+    const uint64_t tsc_pin_done = tsc_now();
 #ifdef STREAM_MOE_TEMP
     { _pt.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _pin_t0).count(); _pt.n++; }
 #endif
@@ -3897,6 +3935,10 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
     auto _unpin_t0 = std::chrono::steady_clock::now();
 #endif
     for (const auto & h : pins) sched.unpin(h);
+    const uint64_t tsc_exec_done = tsc_now();
+    sched.publish_layer_timing(static_cast<uint32_t>(layer), batch_seq, n_t,
+                               tsc_pin_start, tsc_pin_done, tsc_exec_done,
+                               pin_hits, pin_misses);
 #ifdef STREAM_MOE_TEMP
     { _ut.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _unpin_t0).count(); _ut.n++; }
 #endif

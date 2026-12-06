@@ -254,7 +254,16 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
     load_free_.resize(max_in_flight_);
     for (uint32_t i = 0; i < max_in_flight_; ++i) load_free_[i] = i;
     load_in_use_.assign(max_in_flight_, 0);
-    stats_.init("", topo.n_layer, topo.n_expert, 8192);
+    telemetry_.init(4096, topo.n_expert);
+    drain_exp_buf_.assign(topo.n_expert, 0);
+    drain_cnt_buf_.assign(topo.n_expert, 0);
+    prev_layer_exp_buf_.assign(topo.n_expert, 0);
+    prev_layer_valid_ = false;
+    has_token_batch_seq_ = false;
+    const std::string stats_path = expert_stats_tracker::resolve_stats_path(
+        topo.shard_paths.empty() ? std::string() : topo.shard_paths[0],
+        topo.n_layer, topo.n_expert);
+    stats_.init(stats_path, topo.n_layer, topo.n_expert, 8192);
 
     // Preallocate single-expert host bounce buffer for cross-device moves
     // (e.g. CUDA0 -> Vulkan0) when more than one pool exists.
@@ -602,6 +611,8 @@ void expert_scheduler::stop() {
         move_thread_.join();
         move_thread_ = std::thread();   // reset so start() can relaunch
     }
+    drain_telemetry();
+    stats_.flush();
 }
 
 void expert_scheduler::clear_directory(uint32_t layer, uint32_t expert) {
@@ -1267,8 +1278,90 @@ void expert_scheduler::update_alpha() {
     }
 }
 
+void expert_scheduler::publish_layer_ids(uint32_t layer, uint32_t batch_seq, uint32_t n_t,
+                                         uint64_t tsc_ids, const uint16_t* experts,
+                                         const uint16_t* counts, uint16_t n_active) {
+    telemetry_.try_push_ids(layer, batch_seq, n_t, tsc_ids, experts, counts, n_active);
+}
+
+void expert_scheduler::publish_layer_timing(uint32_t layer, uint32_t batch_seq, uint32_t n_t,
+                                            uint64_t tsc_pin_start, uint64_t tsc_pin_done,
+                                            uint64_t tsc_exec_done, uint32_t n_hit, uint32_t n_miss) {
+    telemetry_.try_push_timing(layer, batch_seq, n_t, tsc_pin_start, tsc_pin_done,
+                               tsc_exec_done, n_hit, n_miss);
+}
+
+bool expert_scheduler::drain_telemetry() {
+    bool drained_any = false;
+    telemetry_hdr_t hdr{};
+    const uint32_t buf_cap = static_cast<uint32_t>(drain_exp_buf_.size());
+    while (telemetry_.pop(hdr, drain_exp_buf_.data(), drain_cnt_buf_.data(), buf_cap)) {
+        drained_any = true;
+        n_telemetry_events_.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t now = tsc_now();
+
+        if (hdr.kind == TELEMETRY_LAYER_IDS) {
+            if (hdr.tsc_a > 0 && now >= hdr.tsc_a) {
+                const double lag_ns = static_cast<double>(tsc_delta_ns(now - hdr.tsc_a));
+                const double prev = telemetry_lag_ema_ns_.load(std::memory_order_relaxed);
+                telemetry_lag_ema_ns_.store(prev == 0.0 ? lag_ns : (prev * 0.9 + lag_ns * 0.1),
+                                            std::memory_order_relaxed);
+            }
+            stats_.record_layer_batch(hdr.layer, hdr.n_t,
+                                      drain_exp_buf_.data(), drain_cnt_buf_.data(),
+                                      hdr.n_active);
+            // Advance global token counter once per ubatch (not once per layer)
+            if (!has_token_batch_seq_ || hdr.batch_seq != last_token_batch_seq_) {
+                has_token_batch_seq_ = true;
+                last_token_batch_seq_ = hdr.batch_seq;
+                stats_.notify_tokens_generated(hdr.n_t);
+            }
+            // Online cross-layer Markov update for single-token decode steps
+            if (hdr.n_t == 1) {
+                if (prev_layer_valid_ && prev_batch_seq_ == hdr.batch_seq &&
+                    hdr.layer == prev_layer_ + 1) {
+                    stats_.record_cross_layer(hdr.layer,
+                                              prev_layer_exp_buf_.data(), prev_layer_n_active_,
+                                              drain_exp_buf_.data(), hdr.n_active);
+                }
+                const uint16_t n_copy = (hdr.n_active <= buf_cap)
+                    ? hdr.n_active : static_cast<uint16_t>(buf_cap);
+                if (n_copy > 0) {
+                    std::memcpy(prev_layer_exp_buf_.data(), drain_exp_buf_.data(),
+                                static_cast<size_t>(n_copy) * sizeof(uint16_t));
+                }
+                prev_layer_n_active_ = n_copy;
+                prev_layer_ = hdr.layer;
+                prev_batch_seq_ = hdr.batch_seq;
+                prev_layer_valid_ = true;
+            } else {
+                prev_layer_valid_ = false;
+            }
+        } else if (hdr.kind == TELEMETRY_LAYER_TIMING) {
+            if (hdr.tsc_b >= hdr.tsc_a && hdr.tsc_c >= hdr.tsc_b) {
+                const double pin_ns = static_cast<double>(tsc_delta_ns(hdr.tsc_b - hdr.tsc_a));
+                const double cmp_ns = static_cast<double>(tsc_delta_ns(hdr.tsc_c - hdr.tsc_b));
+                if (hdr.n_t == 1) {
+                    const double p_cmp = decode_compute_ema_ns_.load(std::memory_order_relaxed);
+                    decode_compute_ema_ns_.store(p_cmp == 0.0 ? cmp_ns : (p_cmp * 0.9 + cmp_ns * 0.1),
+                                                 std::memory_order_relaxed);
+                    const double p_wait = decode_pin_wait_ema_ns_.load(std::memory_order_relaxed);
+                    decode_pin_wait_ema_ns_.store(p_wait == 0.0 ? pin_ns : (p_wait * 0.9 + pin_ns * 0.1),
+                                                  std::memory_order_relaxed);
+                } else {
+                    const double p_pre = prefill_compute_ema_ns_.load(std::memory_order_relaxed);
+                    prefill_compute_ema_ns_.store(p_pre == 0.0 ? cmp_ns : (p_pre * 0.9 + cmp_ns * 0.1),
+                                                  std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+    return drained_any;
+}
+
 int32_t expert_scheduler::pin_layer(uint32_t layer, const uint64_t* needed, batch_await_t& await,
-                                    expert_handle_t* out, uint32_t out_cap) {
+                                    expert_handle_t* out, uint32_t out_cap,
+                                    uint32_t* out_hits, uint32_t* out_misses) {
     if (!topo_ || layer >= topo_->n_layer) return -1;
     const uint32_t n_experts = topo_->n_expert;
     const uint32_t want = bit_count(needed, n_experts);
@@ -1308,6 +1401,9 @@ int32_t expert_scheduler::pin_layer(uint32_t layer, const uint64_t* needed, batc
             ++n_missing;
         }
     }
+
+    if (out_hits)   *out_hits = n_hit;
+    if (out_misses) *out_misses = n_missing;
 
     if (n_missing == 0) {
         n_lookups_.fetch_add(want, std::memory_order_relaxed);
@@ -1501,6 +1597,10 @@ void global_expert_scheduler::worker_loop() {
         // 2b. finish async cross-pool moves (dst READY + dir, src released).
         for (auto* s : snap) {
             if (s->is_running()) s->drain_moves();
+        }
+        // 2c. drain full-layer routing ids & timing telemetry (updates EST1/EMA/Markov).
+        for (auto* s : snap) {
+            if (s->is_running() && s->drain_telemetry()) any = true;
         }
         // 3. adapt eviction alpha (overall hit-rate EMA, scheduler-thread owned).
         for (auto* s : snap) {

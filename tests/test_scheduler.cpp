@@ -353,6 +353,48 @@ static bool test_scheduler_two_hop_cross_device_bounce() {
     return true;
 }
 
+static bool test_est2_and_markov_persistence() {
+    const std::string est_path = "temp/test_est2_roundtrip.est";
+    std::remove(est_path.c_str());
+
+    {
+        expert_stats_tracker st;
+        TEST_ASSERT(st.init(est_path, 4, 8, 8192), "est2 init");
+        const uint16_t l0_e[2] = { 1, 3 };
+        const uint16_t l0_c[2] = { 1, 1 };
+        const uint16_t l1_e[2] = { 5, 6 };
+        const uint16_t l1_c[2] = { 1, 1 };
+        for (int i = 0; i < 10; ++i) {
+            st.record_layer_batch(0, 1, l0_e, l0_c, 2);
+            st.record_layer_batch(1, 1, l1_e, l1_c, 2);
+            st.record_cross_layer(1, l0_e, 2, l1_e, 2);
+            st.notify_tokens_generated(1);
+        }
+        TEST_ASSERT(st.get_global_count(0, 1) == 10, "global count == 10");
+        TEST_ASSERT(st.score_next_layer_markov(1, l0_e, 2, 5) >
+                    st.score_next_layer_markov(1, l0_e, 2, 0),
+                    "markov prefers observed transition");
+        TEST_ASSERT(st.flush(), "est2 atomic flush");
+    }
+
+    // Reload into a fresh tracker and verify both FREQ and MRK1 sections survived
+    {
+        expert_stats_tracker st2;
+        TEST_ASSERT(st2.init(est_path, 4, 8, 8192), "est2 reload");
+        TEST_ASSERT(st2.get_global_count(0, 1) == 10, "reloaded global count == 10");
+        TEST_ASSERT(st2.get_global_count(1, 5) == 10, "reloaded L1E5 count == 10");
+        const uint16_t l0_e[2] = { 1, 3 };
+        TEST_ASSERT(st2.score_next_layer_markov(1, l0_e, 2, 5) >= 20.0,
+                    "reloaded MRK1 preserves cross-layer transition counts");
+        TEST_ASSERT(st2.score_next_layer_markov(1, l0_e, 2, 0) < 1.0,
+                    "reloaded MRK1 keeps unobserved transition low");
+    }
+
+    std::remove(est_path.c_str());
+    std::printf("[+] test_est2_and_markov_persistence PASSED\n"); std::fflush(stdout);
+    return true;
+}
+
 int main() {
     bool ok = true;
     ok = test_scheduler_load_and_pin() && ok;
@@ -360,6 +402,7 @@ int main() {
     ok = test_scheduler_ntier_pure_device_zero_ram() && ok;
     ok = test_scheduler_tiny_single_digit_ram() && ok;
     ok = test_scheduler_two_hop_cross_device_bounce() && ok;
+    ok = test_est2_and_markov_persistence() && ok;
     if (ok) { std::printf("ALL SCHEDULER TESTS PASSED\n"); return 0; }
     std::printf("SOME SCHEDULER TESTS FAILED\n");
     return 1;
