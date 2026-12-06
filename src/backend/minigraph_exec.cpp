@@ -2351,9 +2351,13 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     }
     if (d_out <= 0) return GGML_STATUS_FAILED;
     // Shared activation dimension (uploaded per round by the cur gather).
+    // Under Route B whole-layer ownership, the first MUL_MAT_ID's src[1] is a
+    // dense head compute node (e.g. RMS_NORM/MUL), not GGML_OP_NONE; match any
+    // MUL_MAT_ID input produced outside ex->compute.
     int64_t d_in = 0;
     for (const auto * cn : ex->compute) {
-        if (cn && cn->op == GGML_OP_MUL_MAT_ID && cn->src[1] && cn->src[1]->op == GGML_OP_NONE) {
+        if (cn && cn->op == GGML_OP_MUL_MAT_ID && cn->src[1] &&
+            std::find(ex->compute.begin(), ex->compute.end(), cn->src[1]) == ex->compute.end()) {
             d_in = std::max(d_in, (int64_t) cn->src[1]->ne[0]);
         }
     }
