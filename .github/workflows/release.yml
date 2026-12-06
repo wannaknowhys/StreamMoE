@@ -1,0 +1,202 @@
+name: StreamMoE Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      enable_vulkan:
+        description: 'Build dynamic Vulkan backend plugin (ggml-vulkan)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Release Build (Linux Ubuntu 22.04 x64)
+    runs-on: ubuntu-22.04
+    env:
+      ENABLE_VULKAN: ${{ github.event_name == 'workflow_dispatch' && (inputs.enable_vulkan && 'ON' || 'OFF') || 'ON' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build & Vulkan dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y cmake ninja-build g++ libomp-dev liburing-dev make wget ca-certificates
+          if [ "$ENABLE_VULKAN" = "ON" ]; then
+            wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo apt-key add -
+            sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-jammy.list https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list
+            sudo apt-get update -y
+            sudo apt-get install -y vulkan-sdk
+          fi
+
+      - name: Build vendored libllama + tools (dynamic .so + all CPU variants + static liburing.a)
+        run: |
+          make llamalibs TAG=StreamMoE \
+            GGML_VULKAN="$ENABLE_VULKAN" \
+            GGML_CUDA=OFF \
+            GGML_CPU_ALL_VARIANTS=ON \
+            LLAMA_BUILD_TOOLS=ON
+
+      - name: Run unit tests
+        run: |
+          make test TAG=StreamMoE
+
+      - name: Build converter
+        run: |
+          make convert TAG=StreamMoE
+
+      - name: Package Linux release tarball
+        run: |
+          STAGE="dist/StreamMoE-linux-x64"
+          mkdir -p "$STAGE"
+          cp -a build/StreamMoE/llama-build/bin/llama-server "$STAGE/"
+          cp -a build/StreamMoE/llama-build/bin/llama-cli "$STAGE/"
+          cp -a build/StreamMoE/llama-build/bin/lib*.so* "$STAGE/"
+          cp -a build/StreamMoE/bin/stream_moe_convert "$STAGE/"
+          for f in README.md README.zh-CN.md LICENSE LICENSE.txt; do
+            if [ -f "$f" ]; then cp -a "$f" "$STAGE/"; fi
+          done
+          ls -lh "$STAGE"
+          tar -czvf dist/StreamMoE-linux-x64.tar.gz -C dist StreamMoE-linux-x64
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StreamMoE-linux-x64
+          path: dist/StreamMoE-linux-x64.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Release Build (Windows x64)
+    runs-on: windows-latest
+    env:
+      ENABLE_VULKAN: ${{ github.event_name == 'workflow_dispatch' && (inputs.enable_vulkan && 'ON' || 'OFF') || 'ON' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply StreamMoE patches to third_party/llama.cpp
+        shell: bash
+        run: |
+          git -C third_party/llama.cpp apply ../../patches/streammoe-macros.patch ../../patches/tsc_timer.patch ../../patches/route-b-inject.patch
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Setup VS-bundled LLVM / Clang & Ninja
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          $vsLlvm = Join-Path $env:VCINSTALLDIR "Tools\Llvm\x64"
+          if (Test-Path (Join-Path $vsLlvm "bin\clang-cl.exe")) {
+            Write-Host "Using VS-bundled LLVM: $vsLlvm"
+            $fwd = $vsLlvm.Replace('\', '/')
+            "CLANG=$fwd/bin/clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "CLANGXX=$fwd/bin/clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "RC=$fwd/bin/llvm-rc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+            if (Test-Path (Join-Path $vsLlvm "lib\libomp.lib")) {
+              "LIBOMP=$fwd/lib/libomp.lib" | Out-File -FilePath $env:GITHUB_ENV -Append
+              "LIBOMP_DLL=$vsLlvm\bin\libomp.dll" | Out-File -FilePath $env:GITHUB_ENV -Append
+            }
+            (Join-Path $vsLlvm "bin") | Out-File -FilePath $env:GITHUB_PATH -Append
+          } else {
+            "CL=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+
+      - name: Install Vulkan SDK
+        if: env.ENABLE_VULKAN == 'ON'
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "VulkanSDK-Installer.exe"
+          curl.exe -sSL -o $installer "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe"
+          & $installer --accept-licenses --default-answer --confirm-command install
+          $sdkDir = Get-ChildItem "C:\VulkanSDK" -Directory | Sort-Object Name | Select-Object -Last 1 -ExpandProperty FullName
+          if (-not $sdkDir) { throw "Vulkan SDK directory not found under C:\VulkanSDK" }
+          Write-Host "Installed Vulkan SDK: $sdkDir"
+          "VULKAN_SDK=$sdkDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          (Join-Path $sdkDir "Bin") | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Build vendored libllama, tests & converter (dynamic DLL + all CPU variants)
+        shell: cmd
+        run: |
+          set GGML_VULKAN=%ENABLE_VULKAN%
+          set GGML_CUDA=OFF
+          set GGML_CPU_ALL_VARIANTS=ON
+          set LLAMA_BUILD_TOOLS=ON
+          call build.bat llamalibs StreamMoE
+          if errorlevel 1 exit /b 1
+          call build.bat test StreamMoE
+          if errorlevel 1 exit /b 1
+          call build.bat convert StreamMoE
+
+      - name: Package Windows release zip
+        shell: pwsh
+        run: |
+          $stage = "dist\StreamMoE-win-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "build\StreamMoE\llama-build\bin\llama-server.exe" $stage
+          Copy-Item "build\StreamMoE\llama-build\bin\llama-cli.exe" $stage
+          Copy-Item "build\StreamMoE\llama-build\bin\*.dll" $stage
+          Copy-Item "build\StreamMoE\bin\stream_moe_convert.exe" $stage
+          foreach ($f in @("README.md", "README.zh-CN.md", "LICENSE", "LICENSE.txt")) {
+            if (Test-Path $f) { Copy-Item $f $stage }
+          }
+          Get-ChildItem $stage | Format-Table Name, Length -AutoSize
+          Compress-Archive -Path $stage -DestinationPath "dist\StreamMoE-win-x64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StreamMoE-win-x64
+          path: dist/StreamMoE-win-x64.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum StreamMoE-linux-x64.tar.gz StreamMoE-win-x64.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
+            gh release upload "${{ github.ref_name }}" \
+              release-assets/StreamMoE-linux-x64.tar.gz \
+              release-assets/StreamMoE-win-x64.zip \
+              release-assets/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "${{ github.ref_name }}" \
+              release-assets/StreamMoE-linux-x64.tar.gz \
+              release-assets/StreamMoE-win-x64.zip \
+              release-assets/SHA256SUMS.txt \
+              --title "StreamMoE ${{ github.ref_name }}" \
+              --generate-notes
+          fi
