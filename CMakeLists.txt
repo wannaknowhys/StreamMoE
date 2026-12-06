@@ -36,7 +36,7 @@ else()
     set(ASYNC_DIO_SRC src/io/async_dio_posix.cpp)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_path(STREAM_MOE_LIBURING_INCLUDE_DIR liburing.h)
-        find_library(STREAM_MOE_LIBURING_LIBRARY NAMES uring)
+        find_library(STREAM_MOE_LIBURING_LIBRARY NAMES liburing.a uring)
     endif()
 endif()
 
