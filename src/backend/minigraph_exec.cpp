@@ -3954,18 +3954,21 @@ static enum ggml_status exec_fused_tail_and_head(int32_t layer_tail, int32_t lay
     tmr_scope_guard_t _fguard{ (g_ubatch_nt == 1) ? g_fth_dec : g_fth_pre };
 #endif
     // 1. Pre-tail: copy closure-produced tensors (e.g. moe_out) to the tail's device.
+    // Match against ex_tail->compute explicitly (not just src_key == closure_dev),
+    // because when C1 == closure_dev a tail-produced tensor (e.g. l_out-last -> C2
+    // output_norm) also lives on closure_dev and must NOT fire before tail executes.
     {
-        const std::string closure_dev = route_b_closure_device();
+        const moe_layer_exec_t * ex_tail = moe_chain_layer_exec(layer_tail);
         std::vector<const route_b_relay_t *> batch;
-        for (const auto & r : route_b_relays()) {
-            if (r.layer != layer_tail || !r.src || !r.dst) continue;
-            if (executed_relays.count(&r)) continue;
-            if (r.stage != ROUTE_B_XFER_TAIL) continue;
-            const char * sd = route_b_node_device(r.src);
-            const std::string src_key = (sd ? sd : "");
-            if (src_key != closure_dev) continue;
-            batch.push_back(&r);
-            executed_relays.insert(&r);
+        if (ex_tail && !ex_tail->compute.empty()) {
+            for (const auto & r : route_b_relays()) {
+                if (r.layer != layer_tail || !r.src || !r.dst) continue;
+                if (executed_relays.count(&r)) continue;
+                if (r.stage != ROUTE_B_XFER_TAIL) continue;
+                if (std::find(ex_tail->compute.begin(), ex_tail->compute.end(), r.src) == ex_tail->compute.end()) continue;
+                batch.push_back(&r);
+                executed_relays.insert(&r);
+            }
         }
         dispatch_relay_batch(batch, cpu);
     }
@@ -4014,18 +4017,21 @@ static enum ggml_status exec_dense_tail(int32_t layer, ggml_context * ctx,
     tmr_scope_guard_t _tguard{ (g_ubatch_nt == 1) ? g_tail_dec : g_tail_pre };
 #endif
     // Pre-tail: copy closure-produced tensors (e.g. moe_out) to the tail's device.
+    // Match against ex->compute explicitly so tail-produced tensors on the same
+    // device (e.g. l_out-last -> C2 output_norm when C1 == closure_dev) wait for
+    // topo_segment_execute to flush the producer segment first.
     {
-        const std::string closure_dev = route_b_closure_device();
+        const moe_layer_exec_t * ex = moe_chain_layer_exec(layer);
         std::vector<const route_b_relay_t *> batch;
-        for (const auto & r : route_b_relays()) {
-            if (r.layer != layer || !r.src || !r.dst) continue;
-            if (executed_relays.count(&r)) continue;
-            if (r.stage != ROUTE_B_XFER_TAIL) continue;
-            const char * sd = route_b_node_device(r.src);
-            const std::string src_key = (sd ? sd : "");
-            if (src_key != closure_dev) continue;
-            batch.push_back(&r);
-            executed_relays.insert(&r);
+        if (ex && !ex->compute.empty()) {
+            for (const auto & r : route_b_relays()) {
+                if (r.layer != layer || !r.src || !r.dst) continue;
+                if (executed_relays.count(&r)) continue;
+                if (r.stage != ROUTE_B_XFER_TAIL) continue;
+                if (std::find(ex->compute.begin(), ex->compute.end(), r.src) == ex->compute.end()) continue;
+                batch.push_back(&r);
+                executed_relays.insert(&r);
+            }
         }
         dispatch_relay_batch(batch, cpu);
     }

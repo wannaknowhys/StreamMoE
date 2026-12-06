@@ -272,9 +272,26 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     // device (host when there is no single pool device). Done before the carry
     // analysis so a closure consumer reports the pool device.
     const std::string closure_dev = route_b_closure_device();
-    for (auto & kv : g_layer_exec)
-        for (const ggml_tensor * cn : kv.second.compute)
+    std::set<const ggml_tensor*> closure_set;
+    for (auto & kv : g_layer_exec) {
+        for (const ggml_tensor * cn : kv.second.compute) {
             dev_of[const_cast<ggml_tensor*>(cn)] = closure_dev;
+            closure_set.insert(cn);
+        }
+    }
+    // Propagate closure_dev to pure alias/view nodes whose root is in the MoE closure
+    // (e.g. ffn_moe_gate, ffn_moe_up, ffn_moe_weighted (view)), so they never appear
+    // on the dense C1 device or trigger bogus cross-device relays.
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const ggml_tensor * nd = gf->nodes[i];
+        if (!nd || !is_alias_op(nd) || !nd->view_src) continue;
+        const ggml_tensor * root = nd;
+        while (root && root->view_src) root = root->view_src;
+        if (root && closure_set.count(root)) {
+            dev_of[nd] = closure_dev;
+            closure_set.insert(nd);
+        }
+    }
 
     // carry: captured node consumed in a different layer
     std::set<const ggml_tensor*> carry;
@@ -491,17 +508,13 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     for (auto & kv : g_layer_nodes) {
         const int L = kv.first;
         for (ggml_tensor * c : kv.second) {
-            if (!c) continue;
+            if (!c || is_alias_op(c)) continue;       // pure alias views follow their root; never rewire src
             // The MoE closure is executed by the bucket engine, which stages its
             // own leaves (cur / ids / routing weights) and writes moe_out itself -
             // do NOT insert xfer shells for closure nodes. (moe_out's cross-device
             // move is still handled: it is the tail node's src, and the tail is a
             // dense node processed here.)
-            if (const moe_layer_exec_t * cex = moe_chain_layer_exec(L)) {
-                bool in_closure = false;
-                for (const auto * cn : cex->compute) if (cn == c) { in_closure = true; break; }
-                if (in_closure) continue;
-            }
+            if (closure_set.count(c)) continue;
             auto cit = dev_of.find(c);
             const std::string cdev = cit != dev_of.end() ? cit->second : std::string();
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
@@ -805,15 +818,12 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         for (auto & kv : g_layer_nodes) {
             const moe_layer_exec_t * cex = moe_chain_layer_exec(kv.first);
             for (const ggml_tensor * nd : kv.second) {
-                if (!nd) continue;
+                if (!nd || is_alias_op(nd)) continue;
+                (void) cex;
                 // The MoE closure is executed by the bucket engine, which stages
                 // its own operands (cur / ids / routing weights) itself - they are
                 // not plan transfers, so do not audit them here.
-                if (cex) {
-                    bool in_closure = false;
-                    for (const auto * cn : cex->compute) if (cn == nd) { in_closure = true; break; }
-                    if (in_closure) continue;
-                }
+                if (closure_set.count(nd)) continue;
                 const std::string * nde = tensor_dev(nd);
                 const std::string node_dev = nde ? *nde : std::string();
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
@@ -1317,6 +1327,46 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                 if (!physical && kv.first >= 0 && size_t(kv.first) < physical_layers.size()) {
                     physical = physical_layers[kv.first];
                     g_node_physical[nd] = physical;
+                }
+                // Re-anchor weightless ops inside layer L whose build callback passed il=-1
+                // (e.g. build_norm with -1) so they do not bounce to C2 mid-tail.
+                // Only re-anchor when the op has no weight leaf pinned to another device
+                // (including host/CPU weights where buft device is nullptr), reads from
+                // layer_dev, and feeds a consumer on layer_dev (so post-last-layer
+                // output_norm/lm_head stay on C2).
+                if (kv.first >= 0 && size_t(kv.first) < physical_layers.size() &&
+                    route_b_official_layer(nd) < 0 && !is_alias_op(nd) && nd->op != GGML_OP_NONE) {
+                    auto * layer_dev = physical_layers[kv.first];
+                    if (layer_dev && physical != layer_dev && ggml_backend_dev_supports_op(layer_dev, nd)) {
+                        const bool layer_is_cpu = (ggml_backend_dev_type(layer_dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+                        bool has_pinned_other = false;
+                        bool has_layer_src = false;
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            const ggml_tensor * src = nd->src[s];
+                            if (!src) continue;
+                            if (src->op == GGML_OP_NONE && src->buffer && src->buffer->buft) {
+                                auto * sd = ggml_backend_buft_get_device(src->buffer->buft);
+                                const bool src_is_cpu = (!sd || ggml_backend_dev_type(sd) == GGML_BACKEND_DEVICE_TYPE_CPU);
+                                if (src_is_cpu ? !layer_is_cpu : (sd != layer_dev)) has_pinned_other = true;
+                            } else if (route_b_op_physical(src) == layer_dev) {
+                                has_layer_src = true;
+                            }
+                        }
+                        bool has_layer_consumer = false;
+                        if (!has_pinned_other && has_layer_src) {
+                            for (const auto * cons : kv.second) {
+                                if (!cons || cons == nd || route_b_op_physical(cons) != layer_dev) continue;
+                                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                                    if (cons->src[s] == nd) { has_layer_consumer = true; break; }
+                                }
+                                if (has_layer_consumer) break;
+                            }
+                        }
+                        if (!has_pinned_other && has_layer_src && has_layer_consumer) {
+                            physical = layer_dev;
+                            g_node_physical[nd] = physical;
+                        }
+                    }
                 }
                 bool closure = false;
                 auto ex = g_layer_exec.find(kv.first);

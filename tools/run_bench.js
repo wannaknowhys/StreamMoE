@@ -509,7 +509,7 @@ async function runOne(run, port, healthTimeout, txtFile = null) {
     const now = new Date();
     const pad2 = (n) => String(n).padStart(2, '0');
     const tsDir = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}T${pad2(now.getHours())}-${pad2(now.getMinutes())}-${pad2(now.getSeconds())}`;
-    const txtOutDir = path.join(REPO_ROOT, 'temp', 'bench_outputs', tsDir);
+    const txtOutDir = (process.env.SM_BENCH_TXT_DIR && process.env.SM_BENCH_TXT_DIR.trim()) || path.join(REPO_ROOT, 'temp', 'bench_outputs', tsDir);
     fs.mkdirSync(txtOutDir, { recursive: true });
     console.log('[run_bench] txt outputs -> ' + txtOutDir);
 
