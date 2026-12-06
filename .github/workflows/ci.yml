@@ -21,7 +21,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build g++ libomp-dev liburing-dev make
 
-      - name: Build vendored libllama (dynamic .so + route_b + io_uring)
+      - name: Build vendored libllama (dynamic .so + route_b + static liburing.a)
         run: |
           make llamalibs TAG=StreamMoE GGML_VULKAN=OFF GGML_CUDA=OFF GGML_CPU_ALL_VARIANTS=OFF LLAMA_BUILD_TOOLS=OFF
 
@@ -53,13 +53,26 @@ jobs:
       - name: Setup LLVM / Clang & Ninja
         shell: pwsh
         run: |
-          if (-not (Test-Path "C:\Program Files\LLVM\bin\clang-cl.exe")) {
-            choco install llvm -y --no-progress
-          }
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
             choco install ninja -y --no-progress
           }
-          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+          $vsLlvm = Join-Path $env:VCINSTALLDIR "Tools\Llvm\x64"
+          if (Test-Path (Join-Path $vsLlvm "bin\clang-cl.exe")) {
+            Write-Host "Using VS-bundled LLVM: $vsLlvm"
+            $fwd = $vsLlvm.Replace('\', '/')
+            "CLANG=$fwd/bin/clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "CLANGXX=$fwd/bin/clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "RC=$fwd/bin/llvm-rc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+            if (Test-Path (Join-Path $vsLlvm "lib\libomp.lib")) {
+              "LIBOMP=$fwd/lib/libomp.lib" | Out-File -FilePath $env:GITHUB_ENV -Append
+              "LIBOMP_DLL=$vsLlvm\bin\libomp.dll" | Out-File -FilePath $env:GITHUB_ENV -Append
+            }
+            (Join-Path $vsLlvm "bin") | Out-File -FilePath $env:GITHUB_PATH -Append
+          } else {
+            Write-Host "Falling back to C:\Program Files\LLVM with STL mismatch override"
+            "CL=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
 
       - name: Build vendored libllama & Run Tests
         shell: cmd
