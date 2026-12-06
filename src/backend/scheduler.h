@@ -341,6 +341,13 @@ public:
         uint32_t s = dir_->scan(layer, expert, &pool);
         return s == SLOT_UNASSIGNED ? -1 : static_cast<int32_t>(s);
     }
+    // Current READY slot index for (layer, expert) in a specific pool, or -1.
+    int32_t slot_in_pool(uint32_t layer, uint32_t expert, uint32_t pool) const {
+        if (!dir_ || pool >= n_pools_) return -1;
+        const uint32_t s = dir_->find(layer, expert, pool);
+        return s == SLOT_UNASSIGNED ? -1 : static_cast<int32_t>(s);
+    }
+    void set_prefetch_enabled(bool en) { prefetch_enabled_.store(en, std::memory_order_relaxed); }
     void unpin_slot(int32_t slot) {
         if (slot >= 0 && slot < static_cast<int32_t>(num_slots_)) slots_[slot].unpin();
     }
@@ -369,6 +376,10 @@ public:
     uint64_t ram_hits()               const { return n_hits_.load(std::memory_order_relaxed); }
     uint64_t disk_misses()            const { return n_misses_.load(std::memory_order_relaxed); }
     uint64_t nine_zero_cost_evicts()  const { return n_nine_zero_cost_evicts_.load(std::memory_order_relaxed); }
+    uint64_t prefetch_issued()        const { return n_prefetch_issued_.load(std::memory_order_relaxed); }
+    uint64_t prefetch_hits()          const { return n_prefetch_hits_.load(std::memory_order_relaxed); }
+    uint64_t prefetch_wasted()        const { return n_prefetch_wasted_.load(std::memory_order_relaxed); }
+    uint32_t prefetch_budget()        const { return prefetch_budget_.load(std::memory_order_relaxed); }
     uint64_t telemetry_drops()        const { return telemetry_.drops(); }
     uint64_t telemetry_events()       const { return n_telemetry_events_.load(std::memory_order_relaxed); }
     double   decode_compute_ema_ns()  const { return decode_compute_ema_ns_.load(std::memory_order_relaxed); }
@@ -388,7 +399,14 @@ public:
 
 private:
     uint32_t next_tier_pool(uint32_t group, uint32_t pool) const;
-    int32_t alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool);
+    int32_t alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool,
+                           uint32_t protect_layer = UINT32_MAX);
+    // NINE background promotion (scheduler thread only): copy a READY lower-tier
+    // replica into `dst_pool` with keep_src=true without blocking demand work.
+    bool promote_expert_nine(uint32_t layer, uint32_t expert, uint32_t dst_pool,
+                             uint32_t protect_layer);
+    void maybe_prefetch_next_layer(uint32_t cur_layer, const uint16_t* cur_experts, uint16_t n_cur);
+    void update_prefetch_guardrail();
     async_load_t* start_async_load(int32_t slot, uint32_t layer, uint32_t expert);
     void clear_directory(uint32_t layer, uint32_t expert);
     // Settle a load whose DIO reads all completed (pending == 0): mark the
@@ -540,6 +558,16 @@ private:
     std::atomic<uint64_t>   n_hits_{0};
     std::atomic<uint64_t>   n_misses_{0};
     std::atomic<uint64_t>   n_nine_zero_cost_evicts_{0};
+    std::atomic<uint64_t>   n_prefetch_issued_{0};
+    std::atomic<uint64_t>   n_prefetch_hits_{0};
+    std::atomic<uint64_t>   n_prefetch_wasted_{0};
+    std::atomic<bool>       prefetch_enabled_{true};
+    std::atomic<uint32_t>   prefetch_budget_{4};
+    uint32_t                prefetch_max_budget_ = 8;
+    uint32_t                prefetch_win_hits_ = 0;
+    uint32_t                prefetch_win_wasted_ = 0;
+    std::atomic<uint32_t>   moves_in_flight_{0};
+    std::vector<uint8_t>    prefetched_slot_;   // scheduler-thread owned: 1 if slot arrived via prefetch
 
     // Preallocated lock-free telemetry ring + scheduler-thread scratch state
     telemetry_ring          telemetry_;
