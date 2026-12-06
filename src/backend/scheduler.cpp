@@ -351,28 +351,34 @@ const expert_scheduler::subpool_t* expert_scheduler::ram_subpool(uint32_t group)
 
 bool expert_scheduler::submit_move(uint32_t layer, uint32_t expert,
                                    uint32_t src_pool, uint32_t src_slot,
-                                   uint32_t dst_pool, uint32_t dst_slot) {
+                                   uint32_t dst_pool, uint32_t dst_slot,
+                                   bool keep_src) {
     const subpool_t* ssp = subpool_of_slot(static_cast<int32_t>(src_slot));
     const subpool_t* dsp = subpool_of_slot(static_cast<int32_t>(dst_slot));
     if (!ssp || !dsp) return false;
     // both pools must belong to the same group (same column set / strides)
     if (ssp->group != dsp->group || ssp->cols.size() != dsp->cols.size()) return false;
 
+    // NINE replica retention: pin src_slot so it cannot be evicted mid-copy
+    // while remaining READY for concurrent read-only compute pins.
+    if (keep_src && slots_[src_slot].try_pin() < 0) return false;
+
     move_task_t t;
     t.layer = layer; t.expert = expert;
     t.src_pool = src_pool; t.src_slot = src_slot;
     t.dst_pool = dst_pool; t.dst_slot = dst_slot;
+    t.keep_src = keep_src;
     t.owner = this;
     t.req_tsc = tsc_now();
     for (size_t c = 0; c < ssp->cols.size(); ++c) {
         const column_t& sc = ssp->cols[c];
         const column_t& dc = dsp->cols[c];
-        if (sc.stride != dc.stride) return false;   // must be same layout
+        if (sc.stride != dc.stride) { if (keep_src) slots_[src_slot].unpin(); return false; }
         move_task_t::copy_t cp;
         cp.src = col_slice_ptr(*ssp, sc, static_cast<int32_t>(src_slot));
         cp.dst = col_slice_ptr(*dsp, dc, static_cast<int32_t>(dst_slot));
         cp.bytes = sc.stride;
-        if (!cp.src || !cp.dst) return false;
+        if (!cp.src || !cp.dst) { if (keep_src) slots_[src_slot].unpin(); return false; }
         // v2r: DMA the device source instead of reading the slow rebar host map.
         if (ssp->pool != 0 && ssp->dev_buf) {
             cp.dev_buf = ssp->dev_buf;
@@ -569,11 +575,14 @@ void expert_scheduler::drain_moves() {
             // in flight), account it exactly like a DIO settle; otherwise no-op.
             active_settle(t.layer, t.expert, t.dst_slot);
         }
-        // src slot: content copied away (was EVICTING / exclusive during the
-        // move). Release it to EMPTY so a requeued alloc can reuse it. If the
-        // move was a r2v the src was a RAM copy that is now redundant - releasing
-        // is also correct (RAM keeps the dst or drops; content is on disk).
-        slots_[t.src_slot].release_to_empty();
+        // NINE replica retention: if keep_src is set (RAM->VRAM promotion /
+        // prefetch), only release our in-flight pin so the source replica stays
+        // READY in its lower tier; otherwise release the evicted source slot.
+        if (t.keep_src) {
+            slots_[t.src_slot].unpin();
+        } else {
+            slots_[t.src_slot].release_to_empty();
+        }
         SCHED_DIAG("expert_scheduler: moved L" << t.layer << " E" << t.expert
                   << " pool " << t.src_pool << " slot " << t.src_slot
                   << " -> pool " << t.dst_pool << " slot " << t.dst_slot);
@@ -600,8 +609,18 @@ void expert_scheduler::stop() {
             move_task_t t = std::move(move_done_.front());
             move_done_.pop_front();
             lk.unlock();
-            slots_[t.dst_slot].mark_ready();
-            dir_->transition(t.layer, t.expert, t.dst_pool, EXPERT_READY, t.dst_slot);
+            if (!t.failed) {
+                slots_[t.dst_slot].mark_ready();
+                dir_->transition(t.layer, t.expert, t.dst_pool, EXPERT_READY, t.dst_slot);
+            } else {
+                slots_[t.dst_slot].mark_failed();
+                dir_->transition(t.layer, t.expert, t.dst_pool, EXPERT_ABSENT, SLOT_UNASSIGNED);
+            }
+            if (t.keep_src) {
+                slots_[t.src_slot].unpin();
+            } else {
+                slots_[t.src_slot].release_to_empty();
+            }
             lk.lock();
         }
     }
@@ -687,34 +706,66 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
         LOG_ERROR("expert_scheduler: layer " << layer << " not in group " << gidx << " layer list");
         return -1;
     }
-    // Freshly-loaded, never-pinned experts are protected (evicting one would undo
-    // an in-flight load) UNLESS nothing else is evictable - a pool full of
-    // protected slots must still make room or the scheduler stalls.
+    // §3.8 Marginal-loss + modular-distance eviction with NINE replica awareness:
+    //   val(e) = p(e) * miss_cost(e) / (1 + 0.05 * d_mod(cur_layer -> L_u))
+    // Multiplicative miss_cost avoids pinning cold unreplicated experts over
+    // hot replicated ones:
+    //   - Non-LLC pool: 1.0 if a lower tier already holds a copy (zero-cost
+    //     overwrite), else 4.0 (sole upper copy; risks disk miss or demote).
+    //   - LLC pool (RAM): 0.5 if an upper tier (VRAM) already holds a copy
+    //     (prefer dropping redundant RAM replicas under RAM pressure), else 4.0.
+    // Freshly-loaded (last == 0) slots remain protected on pass 0 unless the
+    // pool has no other evictable victims (pass 1).
+    const uint32_t lower_tier_hint = next_tier_pool(gidx, pool);
+    auto has_replica_in_lower = [&](uint32_t L_u, uint32_t e) -> bool {
+        for (uint32_t lp = lower_tier_hint; lp != UINT32_MAX; lp = next_tier_pool(gidx, lp)) {
+            const expert_state lst = dir_->state(L_u, e, lp);
+            if (lst == EXPERT_READY || lst == EXPERT_LOADING || lst == EXPERT_MOVING_IN) return true;
+        }
+        return false;
+    };
+    auto has_replica_in_higher = [&](uint32_t L_u, uint32_t e) -> bool {
+        if (gidx >= group_tiers_.size()) return false;
+        for (uint32_t hp : group_tiers_[gidx]) {
+            if (hp == pool) break;
+            if (dir_->state(L_u, e, hp) == EXPERT_READY) return true;
+        }
+        return false;
+    };
+
     for (int pass = 0; pass < 2 && victim < 0; ++pass) {
         const bool allow_fresh = (pass == 1);
-        for (uint32_t k = 0; k < n_g_layers; ++k) {
-            const uint32_t L_u = g_layers[(pos + n_g_layers - k) % n_g_layers];
-            double best_in_layer = std::numeric_limits<double>::infinity();
-            int32_t cand = -1;
-            uint32_t cand_e = 0;
+        double best_val = std::numeric_limits<double>::infinity();
+        for (uint32_t u_pos = 0; u_pos < n_g_layers; ++u_pos) {
+            const uint32_t L_u = g_layers[u_pos];
+            uint32_t d_mod = (u_pos + n_g_layers - pos) % n_g_layers;
+            if (d_mod == 0) d_mod = n_g_layers;
+            const double dist_denom = 1.0 + 0.05 * static_cast<double>(d_mod);
             for (uint32_t e = 0; e < topo_->n_expert; ++e) {
                 const uint32_t s = dir_->find(L_u, e, pool);   // READY in this pool only
-                if (s == SLOT_UNASSIGNED || !in_pool_sps(s)) continue;   // stay in this group's region
-                uint64_t w = slots_[s].load();
+                if (s == SLOT_UNASSIGNED || !in_pool_sps(s)) continue;
+                const uint64_t w = slots_[s].load();
                 if (slot_word_state(w) != SLOT_READY || slot_word_refcount(w) != 0) continue;
                 const uint64_t last = dir_->last_used(L_u, e);
                 if (!allow_fresh && last == 0) continue;
                 const uint64_t recency = (cur > last) ? (cur - last) : 0;
-                const double freq = stats_.get_adaptive_frequency(L_u, e);
-                const double score = a * (1.0 / (1.0 + static_cast<double>(recency))) + (1.0 - a) * freq;
-                if (score < best_in_layer) {
-                    best_in_layer = score;
-                    cand = static_cast<int32_t>(s);
-                    cand_e = e;
+                const double p_rec = 1.0 / (1.0 + static_cast<double>(recency));
+                const double p_stat = stats_.get_combined_prob(L_u, e);
+                const double p = (p_stat > 0.0) ? (0.8 * p_stat + 0.2 * p_rec) : (a * p_rec);
+                double miss_cost = 4.0;
+                if (lower_tier_hint != UINT32_MAX) {
+                    miss_cost = has_replica_in_lower(L_u, e) ? 1.0 : 4.0;
+                } else if (has_replica_in_higher(L_u, e)) {
+                    miss_cost = 0.5;
+                }
+                const double val = (p * miss_cost) / dist_denom;
+                if (val < best_val) {
+                    best_val = val;
+                    victim = static_cast<int32_t>(s);
+                    v_layer = L_u;
+                    v_expert = e;
                 }
             }
-            if (cand >= 0) { victim = cand; v_layer = L_u; v_expert = cand_e; break; }
-            // no evictable expert in this layer; continue around the ring.
         }
     }
     if (victim < 0) {
@@ -742,6 +793,17 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
     //    would leave fewer slack slots than active_n_left_ needs.
     const uint32_t lower_pool = next_tier_pool(gidx, pool);
     if (lower_pool != UINT32_MAX) {
+        // NINE zero-cost overwrite: if any lower tier already holds a copy of
+        // (v_layer, v_expert), drop the upper replica directly without paying
+        // PCIe demote bandwidth or stalling for a move roundtrip.
+        if (has_replica_in_lower(v_layer, v_expert)) {
+            n_nine_zero_cost_evicts_.fetch_add(1, std::memory_order_relaxed);
+            SCHED_DIAG("expert_scheduler: NINE zero-cost overwrite L" << v_layer << " E" << v_expert
+                      << " in pool " << pool << " (lower replica exists)");
+            slots_[victim].begin_reload();
+            dir_->transition(layer, expert, pool, EXPERT_LOADING, static_cast<uint32_t>(victim));
+            return victim;
+        }
         bool allow_demote = true;
         if (active_present_ && group_of(active_layer_) == gidx && active_n_left_ > 0) {
             uint32_t slack = 0;

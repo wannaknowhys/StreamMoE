@@ -75,6 +75,9 @@ struct move_task_t {
                                // not be copied (no DMA path / DMA error);
                                // drain_moves then fails the dst slot instead
                                // of marking it READY.
+    bool keep_src = false;     // NINE: when true (RAM->VRAM promotion/prefetch),
+                               // src_slot stays READY + pinned during copy and
+                               // is unpinned (not released) on completion.
     struct copy_t {
         const uint8_t* src = nullptr;   // column slice source (resolved)
         uint8_t*       dst = nullptr;   // column slice destination (resolved)
@@ -203,7 +206,8 @@ public:
     // Scheduler-thread only (the caller already holds the exclusive slots).
     bool submit_move(uint32_t layer, uint32_t expert,
                      uint32_t src_pool, uint32_t src_slot,
-                     uint32_t dst_pool, uint32_t dst_slot);
+                     uint32_t dst_pool, uint32_t dst_slot,
+                     bool keep_src = false);
     // Control-plane tail for finished moves: called by the global worker loop
     // after the move worker reports completions. dst slot -> READY + dir READY;
     // src slot released for reuse. Single-threaded (global scheduler thread).
@@ -364,6 +368,7 @@ public:
     uint64_t total_lookups()          const { return n_lookups_.load(std::memory_order_relaxed); }
     uint64_t ram_hits()               const { return n_hits_.load(std::memory_order_relaxed); }
     uint64_t disk_misses()            const { return n_misses_.load(std::memory_order_relaxed); }
+    uint64_t nine_zero_cost_evicts()  const { return n_nine_zero_cost_evicts_.load(std::memory_order_relaxed); }
     uint64_t telemetry_drops()        const { return telemetry_.drops(); }
     uint64_t telemetry_events()       const { return n_telemetry_events_.load(std::memory_order_relaxed); }
     double   decode_compute_ema_ns()  const { return decode_compute_ema_ns_.load(std::memory_order_relaxed); }
@@ -534,6 +539,7 @@ private:
     std::atomic<uint64_t>   n_lookups_{0};
     std::atomic<uint64_t>   n_hits_{0};
     std::atomic<uint64_t>   n_misses_{0};
+    std::atomic<uint64_t>   n_nine_zero_cost_evicts_{0};
 
     // Preallocated lock-free telemetry ring + scheduler-thread scratch state
     telemetry_ring          telemetry_;
