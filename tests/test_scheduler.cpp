@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <thread>
 #include <chrono>
@@ -77,6 +78,13 @@ static moe_model_topology_t build_topo() {
 }
 
 static bool write_test_file() {
+    {
+        std::filesystem::path p(TMP_FILE);
+        if (p.has_parent_path()) {
+            std::error_code ec;
+            std::filesystem::create_directories(p.parent_path(), ec);
+        }
+    }
     std::ofstream out(TMP_FILE, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) return false;
     std::vector<uint8_t> zero(64 * 1024, 0);

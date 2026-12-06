@@ -1,6 +1,6 @@
 # StreamMoE build rules (single source of truth for the build).
-# Consumed via cmake: Windows -> cmake -G Ninja + ninja (build.bat); Linux -> cmake + make (Makefile).
-# Pre-req: vendored libllama static libs in <build>/<tag>/llama-build (see `llamalibs`).
+# Consumed via cmake: Windows -> cmake -G Ninja + ninja (build.bat); Linux -> cmake + ninja/make (Makefile).
+# Pre-req: vendored libllama libs in <build>/<tag>/llama-build (see `llamalibs`).
 
 cmake_minimum_required(VERSION 3.20)
 project(stream_moe CXX)
@@ -11,12 +11,17 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fopenmp -D_CRT_SECURE_NO_WARNINGS")
 if(WIN32)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DUNICODE -D_UNICODE")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fopenmp -D_CRT_SECURE_NO_WARNINGS -DUNICODE -D_UNICODE")
+else()
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fopenmp -DSTREAMMOE_BUILD_VIA_SCRIPT=1")
+    set(CMAKE_INSTALL_RPATH "$ORIGIN")
+    set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 endif()
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+
+find_package(Threads REQUIRED)
 
 # vendored libllama build dir produced by `llamalibs` (cmake+ninja over third_party/llama.cpp)
 set(LLAMA_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/../llama-build" CACHE PATH "vendored libllama build directory")
@@ -24,6 +29,16 @@ set(LLAMA_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/../llama-build" CACHE PATH "ven
 set(STREAMMOE_LIBOMP "" CACHE FILEPATH "path to libomp.lib (Windows clang)")
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/../bin")
+
+if(WIN32)
+    set(ASYNC_DIO_SRC src/io/async_dio_win.cpp)
+else()
+    set(ASYNC_DIO_SRC src/io/async_dio_posix.cpp)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_path(STREAM_MOE_LIBURING_INCLUDE_DIR liburing.h)
+        find_library(STREAM_MOE_LIBURING_LIBRARY NAMES uring)
+    endif()
+endif()
 
 set(CORE_SRCS
     src/common/crash.cpp
@@ -34,12 +49,8 @@ set(CORE_SRCS
     src/loader/moe_loader.cpp
     src/pool/expert_stats.cpp
     src/profile/profiler.cpp
+    ${ASYNC_DIO_SRC}
 )
-if(WIN32)
-    list(APPEND CORE_SRCS src/io/async_dio_win.cpp)
-else()
-    list(APPEND CORE_SRCS src/io/async_dio_posix.cpp)
-endif()
 
 function(streammoe_inc tgt)
     target_include_directories(${tgt} PRIVATE
@@ -49,11 +60,19 @@ function(streammoe_inc tgt)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/src
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/vendor)
+    if(NOT WIN32 AND STREAM_MOE_LIBURING_INCLUDE_DIR AND STREAM_MOE_LIBURING_LIBRARY)
+        target_include_directories(${tgt} PRIVATE ${STREAM_MOE_LIBURING_INCLUDE_DIR})
+        target_compile_definitions(${tgt} PRIVATE STREAM_MOE_HAVE_IO_URING=1)
+        target_link_libraries(${tgt} PRIVATE ${STREAM_MOE_LIBURING_LIBRARY})
+    endif()
+    target_link_libraries(${tgt} PRIVATE Threads::Threads)
 endfunction()
 
 function(streammoe_target tgt)
     streammoe_inc(${tgt})
+    set(_is_shared OFF)
     if(EXISTS "${LLAMA_BUILD_DIR}/bin/llama.dll" OR EXISTS "${LLAMA_BUILD_DIR}/bin/libllama.so" OR EXISTS "${LLAMA_BUILD_DIR}/bin/libllama.dylib")
+        set(_is_shared ON)
         target_compile_definitions(${tgt} PRIVATE LLAMA_SHARED GGML_SHARED)
         if(NOT EXISTS "${LLAMA_BUILD_DIR}/ggml/src/ggml-cpu.lib" AND NOT EXISTS "${LLAMA_BUILD_DIR}/ggml/src/libggml-cpu.a")
             target_compile_definitions(${tgt} PRIVATE GGML_BACKEND_DL)
@@ -72,25 +91,42 @@ function(streammoe_target tgt)
             target_link_libraries(${tgt} PRIVATE "${STREAMMOE_LIBOMP}")
         endif()
     else()
-        target_link_libraries(${tgt} PRIVATE
-            "${LLAMA_BUILD_DIR}/src/libllama.a"
-            "${LLAMA_BUILD_DIR}/ggml/src/libggml.a"
-            "${LLAMA_BUILD_DIR}/ggml/src/libggml-base.a")
-        if(EXISTS "${LLAMA_BUILD_DIR}/ggml/src/libggml-cpu.a")
-            target_link_libraries(${tgt} PRIVATE "${LLAMA_BUILD_DIR}/ggml/src/libggml-cpu.a")
+        if(_is_shared AND EXISTS "${LLAMA_BUILD_DIR}/bin/libllama.so")
+            target_link_libraries(${tgt} PRIVATE
+                "${LLAMA_BUILD_DIR}/bin/libllama.so"
+                "${LLAMA_BUILD_DIR}/bin/libggml.so"
+                "${LLAMA_BUILD_DIR}/bin/libggml-base.so"
+                ${CMAKE_DL_LIBS})
+        elseif(_is_shared AND EXISTS "${LLAMA_BUILD_DIR}/bin/libllama.dylib")
+            target_link_libraries(${tgt} PRIVATE
+                "${LLAMA_BUILD_DIR}/bin/libllama.dylib"
+                "${LLAMA_BUILD_DIR}/bin/libggml.dylib"
+                "${LLAMA_BUILD_DIR}/bin/libggml-base.dylib"
+                ${CMAKE_DL_LIBS})
+        else()
+            target_link_libraries(${tgt} PRIVATE
+                "${LLAMA_BUILD_DIR}/src/libllama.a"
+                "${LLAMA_BUILD_DIR}/ggml/src/libggml.a"
+                "${LLAMA_BUILD_DIR}/ggml/src/libggml-base.a"
+                ${CMAKE_DL_LIBS})
+            if(EXISTS "${LLAMA_BUILD_DIR}/ggml/src/libggml-cpu.a")
+                target_link_libraries(${tgt} PRIVATE "${LLAMA_BUILD_DIR}/ggml/src/libggml-cpu.a")
+            endif()
         endif()
     endif()
 endfunction()
 
 # ---- unit tests ----
 enable_testing()
-# test_async_dio: temporarily DISABLED (SoA refactor removed sub_tensor_req_t::
-# slot_offset; the multi-tensor staging case tests the pre-SoA single-slot
-# packing model and needs a rewrite - see docs/WORK_IN_PROGRESS.md). The file
-# is kept for the rewrite; re-enable by restoring this target.
-# add_executable(test_async_dio src/io/async_dio_win.cpp src/io/staging_reader.cpp tests/test_async_dio.cpp)
-# streammoe_inc(test_async_dio)
-# add_test(NAME test_async_dio COMMAND test_async_dio WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+# test_async_dio_engine: cross-platform async DIO batch submit/wait verification
+# (Windows IOCP; Linux io_uring -> io_submit -> pread fallback tiers).
+add_executable(test_async_dio_engine ${ASYNC_DIO_SRC} tests/test_async_dio_engine.cpp)
+streammoe_inc(test_async_dio_engine)
+if(WIN32)
+    target_link_libraries(test_async_dio_engine PRIVATE synchronization)
+endif()
+add_test(NAME test_async_dio_engine COMMAND test_async_dio_engine WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(test_moe_loader src/loader/model_builder.cpp src/loader/topo_builder.cpp src/io/staging_reader.cpp src/loader/moe_loader.cpp tests/test_moe_loader.cpp)
 streammoe_target(test_moe_loader)
@@ -100,7 +136,7 @@ add_executable(test_profiler src/profile/profiler.cpp tests/test_profiler.cpp)
 streammoe_inc(test_profiler)
 add_test(NAME test_profiler COMMAND test_profiler WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
-add_executable(test_scheduler src/backend/scheduler.cpp src/io/staging_reader.cpp src/io/async_dio_win.cpp src/pool/expert_stats.cpp tests/test_scheduler.cpp)
+add_executable(test_scheduler src/backend/scheduler.cpp src/io/staging_reader.cpp ${ASYNC_DIO_SRC} src/pool/expert_stats.cpp tests/test_scheduler.cpp)
 streammoe_inc(test_scheduler)
 if(WIN32)
     target_link_libraries(test_scheduler PRIVATE synchronization)
@@ -137,11 +173,21 @@ if(EXISTS "${LLAMA_BUILD_DIR}/ggml/src/ggml-cuda/ggml-cuda.lib")
     target_link_libraries(test_device_cuda PRIVATE
         "${LLAMA_BUILD_DIR}/ggml/src/ggml-cuda/ggml-cuda.lib"
         CUDA::cudart CUDA::cublas CUDA::cuda_driver)
+elseif(EXISTS "${LLAMA_BUILD_DIR}/ggml/src/ggml-cuda/libggml-cuda.a")
+    find_package(CUDAToolkit REQUIRED)
+    target_link_libraries(test_device_cuda PRIVATE
+        "${LLAMA_BUILD_DIR}/ggml/src/ggml-cuda/libggml-cuda.a"
+        CUDA::cudart CUDA::cublas CUDA::cuda_driver)
 endif()
 if(EXISTS "${LLAMA_BUILD_DIR}/ggml/src/ggml-vulkan/ggml-vulkan.lib")
     find_package(Vulkan REQUIRED)
     target_link_libraries(test_device_cuda PRIVATE
         "${LLAMA_BUILD_DIR}/ggml/src/ggml-vulkan/ggml-vulkan.lib"
+        Vulkan::Vulkan)
+elseif(EXISTS "${LLAMA_BUILD_DIR}/ggml/src/ggml-vulkan/libggml-vulkan.a")
+    find_package(Vulkan REQUIRED)
+    target_link_libraries(test_device_cuda PRIVATE
+        "${LLAMA_BUILD_DIR}/ggml/src/ggml-vulkan/libggml-vulkan.a"
         Vulkan::Vulkan)
 endif()
 add_test(NAME test_device_cuda COMMAND test_device_cuda WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
@@ -152,6 +198,3 @@ add_executable(stream_moe_convert
     src/convert/writer.cpp
     src/loader/model_builder.cpp)
 streammoe_target(stream_moe_convert)
-
-
-

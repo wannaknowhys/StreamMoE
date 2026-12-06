@@ -1135,9 +1135,9 @@ int  mm_layer(const ggml_tensor * n);
 bool is_view_op(const ggml_tensor * n);
 bool is_alias_op(const ggml_tensor * n);
 bool is_fused_op(enum ggml_op op);
-void collect_chain(const ggml_cgraph * gf, std::vector<char>& chain,
+static void collect_chain(const ggml_cgraph * gf, std::vector<char>& chain,
                    std::vector<int>& layer, int& n_anchors);
-void collect_layer_nodes(const ggml_cgraph * gf,
+static void collect_layer_nodes(const ggml_cgraph * gf,
                          std::map<int, std::vector<ggml_tensor*>> & out);
 } // namespace
 

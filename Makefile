@@ -1,46 +1,114 @@
-# StreamMoE build dispatcher (POSIX). Build rules live in CMakeLists.txt;
-# this Makefile only forwards to cmake + make/ninja.
-# Targets mirror build.bat: llamalibs | test | clean
-#   llamalibs: build vendored libllama static libs into build/<tag>/llama-build
-#   test     : build + run unit tests
-#   clean    : remove build/
-# Usage: make llamalibs TAG=main  |  make test TAG=main
+# StreamMoE build dispatcher (POSIX / Linux). Build rules live in CMakeLists.txt;
+# this Makefile mirrors build.bat for Linux/macOS (supports dynamic .so plugins
+# via BUILD_SHARED_LIBS=ON + GGML_BACKEND_DL=ON + $ORIGIN RPATH).
 #
-# NOTE: Linux route-B is not yet exercised here. The async DIO source is already
-# platform-selected (common/CMakeLists.txt: async_dio_win.cpp on WIN32 else
-# async_dio_posix.cpp - and the POSIX backend is still a sync-pread shell, see
-# docs/WORK_IN_PROGRESS.md D). Features are not passed yet, so this dispatcher
-# stays featureless (pure upstream libs for tests) until Linux is a real target.
-TAG ?= main
+# Targets:
+#   make apply-patches        - Apply StreamMoE patches to third_party/llama.cpp (idempotent)
+#   make llamalibs [TAG=...]  - Build vendored libllama + llama-cli + llama-server
+#   make test      [TAG=...]  - Run check_tensor_data + build & run all unit tests
+#   make convert   [TAG=...]  - Build stream_moe_convert
+#   make clean                - Remove build/
+#
+# Env overrides:
+#   TAG=StreamMoE (default; main aliases to StreamMoE) | StreamMoE_dump | upstream_dump
+#   GGML_VULKAN=ON|OFF (default OFF)
+#   GGML_CUDA=ON|OFF   (default OFF)
+#   GGML_CPU_ALL_VARIANTS=ON|OFF (default ON for dynamic StreamMoE/StreamMoE_dump, OFF for static)
+#   STREAM_MOE_DL=ON|OFF (default ON for StreamMoE/StreamMoE_dump)
+
+TAG ?= StreamMoE
+ifeq ($(TAG),main)
+TAG := StreamMoE
+endif
+
 BUILD := build/$(TAG)
 LLAMA_BUILD := $(BUILD)/llama-build
 CMAKE ?= cmake
-NINJA ?= ninja
-UNAME_S := $(shell uname -s)
-GENERATOR := $(if $(filter Linux%,$(UNAME_S)),Unix Makefiles,Ninja)
-NPROC := $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+NINJA := $(shell command -v ninja 2>/dev/null)
+GENERATOR ?= $(if $(NINJA),Ninja,Unix Makefiles)
+NPROC := $(shell nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 
-.PHONY: llamalibs test clean help
+# Feature selection by tag (mirrors build.bat)
+ifeq ($(TAG),StreamMoE)
+STREAM_MOE_FEATURES ?= route_b
+STREAM_MOE_DL ?= ON
+else ifeq ($(TAG),StreamMoE_dump)
+STREAM_MOE_FEATURES ?= route_b,prefill_export
+STREAM_MOE_DL ?= ON
+else ifeq ($(TAG),upstream_dump)
+STREAM_MOE_FEATURES ?= prefill_export
+STREAM_MOE_DL ?= OFF
+else
+STREAM_MOE_FEATURES ?= route_b
+STREAM_MOE_DL ?= OFF
+endif
 
-llamalibs:
+ifeq ($(STREAM_MOE_DL),ON)
+STREAM_MOE_SHARED ?= ON
+STREAM_MOE_BACKEND_DL ?= ON
+STREAM_MOE_NATIVE ?= OFF
+GGML_CPU_ALL_VARIANTS ?= ON
+else
+STREAM_MOE_SHARED ?= OFF
+STREAM_MOE_BACKEND_DL ?= OFF
+STREAM_MOE_NATIVE ?= ON
+GGML_CPU_ALL_VARIANTS ?= OFF
+endif
+
+GGML_VULKAN ?= OFF
+GGML_CUDA ?= OFF
+LLAMA_BUILD_TOOLS ?= ON
+
+.PHONY: apply-patches llamalibs test convert clean help
+
+apply-patches:
+	@for p in patches/streammoe-macros.patch patches/tsc_timer.patch patches/route-b-inject.patch; do \
+		if git -C third_party/llama.cpp apply --reverse --check "../../$$p" 2>/dev/null; then \
+			echo "[=] Patch already applied: $$p"; \
+		else \
+			echo "[+] Applying patch: $$p"; \
+			git -C third_party/llama.cpp apply "../../$$p"; \
+		fi; \
+	done
+
+llamalibs: apply-patches
 	@mkdir -p $(LLAMA_BUILD)
-	$(CMAKE) -S third_party/llama.cpp -B $(LLAMA_BUILD) -G $(GENERATOR) \
-		-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-		-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF \
-		-DLLAMA_CURL=OFF -DGGML_OPENMP=ON -DGGML_NATIVE=ON
-	$(CMAKE) --build $(LLAMA_BUILD) -j $(NPROC) --target llama llama-common-base
-	@echo [+] llamalibs done for tag $(TAG)
+	$(CMAKE) -S third_party/llama.cpp -B $(LLAMA_BUILD) -G "$(GENERATOR)" \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DBUILD_SHARED_LIBS=$(STREAM_MOE_SHARED) \
+		-DGGML_BACKEND_DL=$(STREAM_MOE_BACKEND_DL) \
+		-DGGML_CPU_ALL_VARIANTS=$(GGML_CPU_ALL_VARIANTS) \
+		-DGGML_NATIVE=$(STREAM_MOE_NATIVE) \
+		-DCMAKE_INSTALL_RPATH='$$ORIGIN' \
+		-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+		-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=$(LLAMA_BUILD_TOOLS) \
+		-DLLAMA_ALL_WARNINGS=OFF -DLLAMA_CURL=OFF -DGGML_OPENMP=ON \
+		-DGGML_VULKAN=$(GGML_VULKAN) -DGGML_CUDA=$(GGML_CUDA) \
+		-DSTREAM_MOE_FEATURES="$(STREAM_MOE_FEATURES)"
+	$(CMAKE) --build $(LLAMA_BUILD) -j $(NPROC) --target llama ggml-cpu $(if $(filter ON,$(LLAMA_BUILD_TOOLS)),llama-cli llama-server,)
+	@echo "[+] llamalibs done for tag $(TAG) (shared=$(STREAM_MOE_SHARED), dl=$(STREAM_MOE_BACKEND_DL))"
 
 test:
-	@test -f $(LLAMA_BUILD)/src/libllama.a || { echo "[-] run: make llamalibs TAG=$(TAG) first"; exit 1; }
-	$(CMAKE) -S . -B $(BUILD)/cmake -G $(GENERATOR) -DCMAKE_BUILD_TYPE=Release \
+	@if command -v node >/dev/null 2>&1; then node scripts/check_tensor_data.js; fi
+	@test -f $(LLAMA_BUILD)/bin/libllama.so -o -f $(LLAMA_BUILD)/src/libllama.a || { echo "[-] run: make llamalibs TAG=$(TAG) first"; exit 1; }
+	$(CMAKE) -S . -B $(BUILD)/cmake -G "$(GENERATOR)" -DCMAKE_BUILD_TYPE=Release \
 		-DLLAMA_BUILD_DIR=$(abspath $(LLAMA_BUILD))
-	$(CMAKE) --build $(BUILD)/cmake -j $(NPROC) --target test
-	@echo [+] All unit tests passed for tag $(TAG)
+	$(CMAKE) --build $(BUILD)/cmake -j $(NPROC) --target test_async_dio_engine test_moe_loader test_profiler test_scheduler test_slot test_mix_plan test_scatter_plan test_device_cuda
+	@if ls $(LLAMA_BUILD)/bin/lib*.so* >/dev/null 2>&1; then cp -a $(LLAMA_BUILD)/bin/lib*.so* $(BUILD)/bin/; fi
+	ctest --test-dir $(BUILD)/cmake --output-on-failure
+	@echo "[+] All unit tests passed for tag $(TAG)"
+
+convert:
+	@test -f $(LLAMA_BUILD)/bin/libllama.so -o -f $(LLAMA_BUILD)/src/libllama.a || { echo "[-] run: make llamalibs TAG=$(TAG) first"; exit 1; }
+	$(CMAKE) -S . -B $(BUILD)/cmake -G "$(GENERATOR)" -DCMAKE_BUILD_TYPE=Release \
+		-DLLAMA_BUILD_DIR=$(abspath $(LLAMA_BUILD))
+	$(CMAKE) --build $(BUILD)/cmake -j $(NPROC) --target stream_moe_convert
+	@if ls $(LLAMA_BUILD)/bin/lib*.so* >/dev/null 2>&1; then cp -a $(LLAMA_BUILD)/bin/lib*.so* $(BUILD)/bin/; fi
+	@echo "[+] converter built: $(BUILD)/bin/stream_moe_convert"
 
 clean:
 	@rm -rf build
-	@echo [+] Clean complete.
+	@echo "[+] Clean complete."
 
 help:
-	@echo "make llamalibs TAG=main | build | test | clean   (rules in CMakeLists.txt)"
+	@echo "make apply-patches | llamalibs | test | convert | clean  [TAG=StreamMoE] [GGML_VULKAN=ON] [GGML_CUDA=ON]"

@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-linux:
-    name: Build & Test (Linux Ubuntu)
+    name: Build & Test (Linux Ubuntu, shared .so)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -19,14 +19,22 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libomp-dev make
+          sudo apt-get install -y cmake ninja-build g++ libomp-dev liburing-dev make
+
+      - name: Build vendored libllama (dynamic .so + route_b + io_uring)
+        run: |
+          make llamalibs TAG=StreamMoE GGML_VULKAN=OFF GGML_CUDA=OFF GGML_CPU_ALL_VARIANTS=OFF LLAMA_BUILD_TOOLS=OFF
 
       - name: Compile and Run All Unit Tests
         run: |
-          make test
+          make test TAG=StreamMoE
+
+      - name: Build Converter
+        run: |
+          make convert TAG=StreamMoE
 
   build-windows:
-    name: Build & Test (Windows)
+    name: Build & Test (Windows, dynamic DLL)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -34,14 +42,34 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Setup LLVM / Clang
+      - name: Apply StreamMoE patches to third_party/llama.cpp
+        shell: bash
         run: |
-          choco install llvm -y --no-progress
+          git -C third_party/llama.cpp apply ../../patches/streammoe-macros.patch ../../patches/tsc_timer.patch ../../patches/route-b-inject.patch
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Setup LLVM / Clang & Ninja
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\clang-cl.exe")) {
+            choco install llvm -y --no-progress
+          }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
 
-      - name: Build and Run Tests
+      - name: Build vendored libllama & Run Tests
         shell: cmd
         run: |
-          set CLANG_CXX=clang++.exe
-          set CLANG_CC=clang.exe
-          call build.bat test
+          set GGML_VULKAN=OFF
+          set GGML_CUDA=OFF
+          set GGML_CPU_ALL_VARIANTS=OFF
+          set LLAMA_BUILD_TOOLS=OFF
+          call build.bat llamalibs StreamMoE
+          if errorlevel 1 exit /b 1
+          call build.bat test StreamMoE
+          if errorlevel 1 exit /b 1
+          call build.bat convert StreamMoE

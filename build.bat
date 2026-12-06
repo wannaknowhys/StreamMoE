@@ -15,13 +15,25 @@ rem =====================================================================
 
 rem cmake/ninja/clang paths use FORWARD slashes - backslash \D etc. is an
 rem invalid escape in CMake string parsing (vendored llamalibs already did this).
-set CMAKE=F:/Dev/cmake/bin/cmake.exe
-set NINJA=F:/Dev/cmake/bin/ninja.exe
-set CLANG=F:/Dev/LLVM/bin/clang-cl.exe
-set CLANGXX=F:/Dev/LLVM/bin/clang-cl.exe
-set RC=F:/Dev/LLVM/bin/llvm-rc.exe
-set LIBOMP=F:/Dev/LLVM/lib/libomp.lib
-set LIBOMP_DLL=F:\Dev\LLVM\bin\libomp.dll
+if "%CMAKE%"=="" if exist "F:/Dev/cmake/bin/cmake.exe" set CMAKE=F:/Dev/cmake/bin/cmake.exe
+if "%CMAKE%"=="" for /f "delims=" %%I in ('where cmake.exe 2^>nul') do if "%CMAKE%"=="" set "CMAKE=%%~fI"
+if not "%CMAKE%"=="" set "CMAKE=!CMAKE:\=/!"
+if "%NINJA%"=="" if exist "F:/Dev/cmake/bin/ninja.exe" set NINJA=F:/Dev/cmake/bin/ninja.exe
+if "%NINJA%"=="" for /f "delims=" %%I in ('where ninja.exe 2^>nul') do if "%NINJA%"=="" set "NINJA=%%~fI"
+if not "%NINJA%"=="" set "NINJA=!NINJA:\=/!"
+if "%CLANG%"=="" if exist "F:/Dev/LLVM/bin/clang-cl.exe" set CLANG=F:/Dev/LLVM/bin/clang-cl.exe
+if "%CLANG%"=="" if exist "C:/Program Files/LLVM/bin/clang-cl.exe" set CLANG=C:/Program Files/LLVM/bin/clang-cl.exe
+if "%CLANG%"=="" for /f "delims=" %%I in ('where clang-cl.exe 2^>nul') do if "%CLANG%"=="" set "CLANG=%%~fI"
+if not "%CLANG%"=="" set "CLANG=!CLANG:\=/!"
+if "%CLANGXX%"=="" set "CLANGXX=!CLANG!"
+if "%RC%"=="" if exist "F:/Dev/LLVM/bin/llvm-rc.exe" set RC=F:/Dev/LLVM/bin/llvm-rc.exe
+if "%RC%"=="" if exist "C:/Program Files/LLVM/bin/llvm-rc.exe" set RC=C:/Program Files/LLVM/bin/llvm-rc.exe
+if "%RC%"=="" for /f "delims=" %%I in ('where llvm-rc.exe 2^>nul') do if "%RC%"=="" set "RC=%%~fI"
+if not "%RC%"=="" set "RC=!RC:\=/!"
+if "%LIBOMP%"=="" if exist "F:/Dev/LLVM/lib/libomp.lib" set LIBOMP=F:/Dev/LLVM/lib/libomp.lib
+if "%LIBOMP%"=="" if exist "C:/Program Files/LLVM/lib/libomp.lib" set LIBOMP=C:/Program Files/LLVM/lib/libomp.lib
+if "%LIBOMP_DLL%"=="" if exist "F:\Dev\LLVM\bin\libomp.dll" set LIBOMP_DLL=F:\Dev\LLVM\bin\libomp.dll
+if "%LIBOMP_DLL%"=="" if exist "C:\Program Files\LLVM\bin\libomp.dll" set LIBOMP_DLL=C:\Program Files\LLVM\bin\libomp.dll
 
 set CMD=%1
 if "%CMD%"=="" set CMD=build
@@ -132,6 +144,7 @@ if "%STREAM_MOE_DL%"=="ON" set STREAM_MOE_SHARED=ON
 if "%STREAM_MOE_DL%"=="ON" set STREAM_MOE_BACKEND_DL=ON
 if "%STREAM_MOE_DL%"=="ON" set STREAM_MOE_NATIVE=OFF
 if "%STREAM_MOE_DL%"=="ON" set STREAM_MOE_CPU_VARIANTS=ON
+if not "%GGML_CPU_ALL_VARIANTS%"=="" set STREAM_MOE_CPU_VARIANTS=%GGML_CPU_ALL_VARIANTS%
 if "%STREAM_MOE_DL%"=="ON" set STREAM_MOE_CPU_FLAGS=
 if "%STREAM_MOE_DL%"=="ON" set STREAM_MOE_MSVC_RT=MultiThreadedDLL
 set GGML_VULKAN_DEFAULT=OFF
@@ -183,10 +196,10 @@ if exist "%LLAMA_BUILD%\CMakeCache.txt" (
     )
 )
 "%CMAKE%" -S third_party/llama.cpp -B "%LLAMA_BUILD%" -G Ninja ^
-    -DCMAKE_MAKE_PROGRAM=%NINJA% ^
-    -DCMAKE_C_COMPILER=%CLANG% ^
-    -DCMAKE_CXX_COMPILER=%CLANGXX% ^
-    -DCMAKE_RC_COMPILER=%RC% ^
+    -DCMAKE_MAKE_PROGRAM="%NINJA%" ^
+    -DCMAKE_C_COMPILER="%CLANG%" ^
+    -DCMAKE_CXX_COMPILER="%CLANGXX%" ^
+    -DCMAKE_RC_COMPILER="%RC%" ^
     -DCMAKE_BUILD_TYPE=%STREAM_MOE_BUILD_TYPE% -DBUILD_SHARED_LIBS=%STREAM_MOE_SHARED% -DGGML_BACKEND_DL=%STREAM_MOE_BACKEND_DL% ^
     -DCMAKE_MSVC_RUNTIME_LIBRARY=%STREAM_MOE_MSVC_RT% ^
     -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=%LLAMA_BUILD_TOOLS% ^
@@ -198,9 +211,13 @@ if exist "%LLAMA_BUILD%\CMakeCache.txt" (
     -DSTREAM_MOE_FEATURES="%STREAM_MOE_FEATURES%" ^
     -DOpenMP_C_FLAGS=-Xclang;-fopenmp -DOpenMP_CXX_FLAGS=-Xclang;-fopenmp ^
     -DOpenMP_C_LIB_NAMES=libomp -DOpenMP_CXX_LIB_NAMES=libomp ^
-    -DOpenMP_libomp_LIBRARY=%LIBOMP% %VULKAN_TOOLCHAIN_ARGS% %CUDA_TOOLCHAIN_ARGS%
+    -DOpenMP_libomp_LIBRARY="%LIBOMP%" %VULKAN_TOOLCHAIN_ARGS% %CUDA_TOOLCHAIN_ARGS%
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
-"%NINJA%" -C "%LLAMA_BUILD%" llama llama-cli llama-server
+if /i "%LLAMA_BUILD_TOOLS%"=="OFF" (
+    "%NINJA%" -C "%LLAMA_BUILD%" llama ggml-cpu
+) else (
+    "%NINJA%" -C "%LLAMA_BUILD%" llama llama-cli llama-server
+)
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 rem OpenMP runtime DLL lives in the LLVM bin dir (lib/libomp.dll does not exist) -
 rem copy it next to the binaries or llama-server dies with STATUS_DLL_NOT_FOUND.
@@ -249,19 +266,19 @@ if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 if "%TEST_NEED_CUDA%"=="ON" set TEST_CUDA_ARGS=-DCUDAToolkit_ROOT="!CUDA_TOOLKIT_ROOT_FWD!"
 if "%TEST_NEED_CUDA%"=="ON" set "PATH=!CUDA_TOOLKIT_ROOT!\bin;!PATH!"
 "%CMAKE%" -S . -B "%OUT%\cmake" -G Ninja ^
-    -DCMAKE_MAKE_PROGRAM=%NINJA% ^
-    -DCMAKE_C_COMPILER=%CLANG% ^
-    -DCMAKE_CXX_COMPILER=%CLANGXX% ^
-    -DCMAKE_RC_COMPILER=%RC% ^
+    -DCMAKE_MAKE_PROGRAM="%NINJA%" ^
+    -DCMAKE_C_COMPILER="%CLANG%" ^
+    -DCMAKE_CXX_COMPILER="%CLANGXX%" ^
+    -DCMAKE_RC_COMPILER="%RC%" ^
     -DCMAKE_MSVC_RUNTIME_LIBRARY=%TEST_MSVC_RT% ^
     -DCMAKE_BUILD_TYPE=Release ^
     -DLLAMA_BUILD_DIR="%CD%\%LLAMA_BUILD%" ^
-    -DSTREAMMOE_LIBOMP=%LIBOMP% %TEST_CUDA_ARGS%
+    -DSTREAMMOE_LIBOMP="%LIBOMP%" %TEST_CUDA_ARGS%
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 echo [StreamMoE] Building unit-test executables ...
 rem test_async_dio is DISABLED (SoA refactor - see CMakeLists.txt) - keep the
 rem list in sync with the enabled test targets there.
-"%NINJA%" -C "%OUT%\cmake" test_moe_loader test_profiler test_scheduler test_slot test_mix_plan test_scatter_plan test_device_cuda
+"%NINJA%" -C "%OUT%\cmake" test_async_dio_engine test_moe_loader test_profiler test_scheduler test_slot test_mix_plan test_scatter_plan test_device_cuda
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 copy /Y "%LIBOMP_DLL%" "%OUT%\bin\libomp.dll" >nul
 if exist "%LLAMA_BUILD%\bin\*.dll" copy /Y "%LLAMA_BUILD%\bin\*.dll" "%OUT%\bin\" >nul
@@ -287,7 +304,7 @@ if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 set "CL=!STREAMMOE_SCRIPT_CL!"
 if not exist build\asan\llama-build mkdir build\asan\llama-build
 "%CMAKE%" -S third_party/llama.cpp -B build/asan/llama-build -G Ninja ^
-    -DCMAKE_MAKE_PROGRAM=%NINJA% ^
+    -DCMAKE_MAKE_PROGRAM="%NINJA%" ^
     -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe ^
     -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_TRY_COMPILE_CONFIGURATION=Release ^
     -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF ^
@@ -319,14 +336,14 @@ if not exist "%LLAMA_BUILD%\src\llama.lib" (
 set CONV_MSVC_RT=MultiThreaded
 if exist "%LLAMA_BUILD%\bin\llama.dll" set CONV_MSVC_RT=MultiThreadedDLL
 "%CMAKE%" -S . -B "%OUT%\cmake" -G Ninja ^
-    -DCMAKE_MAKE_PROGRAM=%NINJA% ^
-    -DCMAKE_C_COMPILER=%CLANG% ^
-    -DCMAKE_CXX_COMPILER=%CLANGXX% ^
-    -DCMAKE_RC_COMPILER=%RC% ^
+    -DCMAKE_MAKE_PROGRAM="%NINJA%" ^
+    -DCMAKE_C_COMPILER="%CLANG%" ^
+    -DCMAKE_CXX_COMPILER="%CLANGXX%" ^
+    -DCMAKE_RC_COMPILER="%RC%" ^
     -DCMAKE_MSVC_RUNTIME_LIBRARY=%CONV_MSVC_RT% ^
     -DCMAKE_BUILD_TYPE=Release ^
     -DLLAMA_BUILD_DIR="%CD%\%LLAMA_BUILD%" ^
-    -DSTREAMMOE_LIBOMP=%LIBOMP%
+    -DSTREAMMOE_LIBOMP="%LIBOMP%"
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 "%NINJA%" -C "%OUT%\cmake" stream_moe_convert
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
@@ -400,7 +417,14 @@ if not exist "!CUDA_HOST_COMPILER!" (
     echo [-] CUDA_HOST_COMPILER not found: "!CUDA_HOST_COMPILER!"
     exit /b 1
 )
-if "%CUDA_ARCHS%"=="" set "CUDA_ARCHS=60"
+if "%CUDA_ARCHS%"=="" (
+    if /i "%STREAM_MOE_DL%"=="ON" (
+        set "CUDA_ARCHS=50-virtual;60-real;61-virtual;70-virtual;75-virtual;80-virtual;86-real;89-real;90-virtual"
+        echo !CUDA_TOOLKIT_ROOT! | findstr /R /C:"v12\.8" /C:"v12\.9" >nul && set "CUDA_ARCHS=!CUDA_ARCHS!;120a-real"
+    ) else (
+        set "CUDA_ARCHS=60"
+    )
+)
 exit /b 0
 
 :clean
