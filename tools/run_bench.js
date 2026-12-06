@@ -323,7 +323,7 @@ async function postChat(port, messages, nPredict) {
     const j = await postJson(port, '/v1/chat/completions', { model: 'm', messages, max_tokens: nPredict, temperature: (P.temperature ?? 0), cache_prompt: true, stream: false });
     if (j.error) return { error: String(j.error.message || j.error) };
     const msg = j.choices && j.choices[0] && j.choices[0].message;
-    return Object.assign(statsOf(j.timings || {}), { content: msg ? (msg.content || '') : '' });
+    return Object.assign(statsOf(j.timings || {}), { content: msg ? (msg.content || '') : '', reasoning: msg ? (msg.reasoning_content || '') : '' });
 }
 
 const mean = (xs) => { const a = xs.filter((x) => typeof x === 'number' && isFinite(x)); return a.length ? a.reduce((s, x) => s + x, 0) / a.length : null; };
@@ -445,6 +445,9 @@ async function runOne(run, port, healthTimeout, txtFile = null) {
                     writeTxt(`[System]:\n${system}\n`);
                 }
                 writeTxt(`[User]:\n${prompt}\n`);
+                if (r.reasoning) {
+                    writeTxt(`[Reasoning]:\n${r.reasoning}\n`);
+                }
                 writeTxt(`[Assistant]:\n${r.content || ''}\n`);
 
                 records.push(Object.assign({}, base, {
