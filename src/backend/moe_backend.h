@@ -49,6 +49,7 @@ ggml_backend_buffer_type_t stream_moe_register_backend_helper_compute_buft();
 // looks up the scheduler by the weight buft of the graph's MoE nodes.
 void stream_moe_backend_bind_scheduler(ggml_backend_buffer_type_t buft, class expert_scheduler* sched);
 void stream_moe_backend_set_threads(int threads);
+void stream_moe_backend_bind_graph_context(ggml_backend_t backend, const struct ggml_cgraph* gf);
 
 // ---- M2 device-exec resources (per device pool) --------------------------
 // One exec context per device pool (pool index 1 = first device region /

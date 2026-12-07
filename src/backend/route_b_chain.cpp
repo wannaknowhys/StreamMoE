@@ -1225,6 +1225,7 @@ static size_t pack_interval(const std::vector<ggml_tensor*> & nodes,
 bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml_backend_t our_backend,
                               const std::vector<ggml_backend_dev_t> & physical_layers, bool probe) {
     if (!gf || !sched || !our_backend) return false;
+    stream_moe_backend_bind_graph_context(our_backend, gf);
     // Privatise the WHOLE chain closure (BFS from routed mm anchors, shared
     // with verify): routed mm + named hidden intermediates + output end + the
     // anonymous per-topk convergence adds. View/layout nodes are left to the

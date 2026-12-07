@@ -134,6 +134,7 @@ struct moe_dev_ctx {
 struct moe_backend_ctx {
     scratch_arena arena;
     ggml_backend_t cpu = nullptr; // stock CPU backend for mini-graph delegation
+    expert_scheduler* sched = nullptr; // bound per-context scheduler for weightless splits
 };
 
 // Model pools bind their expert buft to a scheduler; graph_compute resolves
@@ -238,7 +239,11 @@ ggml_backend_t moe_dev_init_backend(ggml_backend_dev_t dev, const char*) {
                 if (bnd.buft == buft) { sched = bnd.sched; break; }
             }
         }
-        if (!sched && g_bindings.size() == 1) {
+        if (sched) {
+            bctx->sched = sched;
+        } else if (bctx->sched) {
+            sched = bctx->sched;
+        } else if (g_bindings.size() == 1) {
             sched = g_bindings[0].sched;   // single-pool: weightless chain split
         }
         if (!sched) {
@@ -301,7 +306,12 @@ bool moe_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t bu
 bool moe_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
     if (!op) return false;
     if (op->op == GGML_OP_MUL_MAT_ID && op->src[0] && std::strstr(op->src[0]->name, "_exps")) {
-        return true;
+        if (!op->src[0]->buffer || !op->src[0]->buffer->buft) return false;
+        auto* ctx = static_cast<moe_dev_ctx*>(dev->context);
+        for (const auto& eb : ctx->expert_bufts) {
+            if (op->src[0]->buffer->buft == eb) return true;
+        }
+        return false;
     }
     if (auto * physical = route_b_op_physical(op)) {
         return physical != dev && ggml_backend_dev_supports_op(physical, op);
@@ -423,6 +433,18 @@ void stream_moe_backend_bind_scheduler(ggml_backend_buffer_type_t buft, expert_s
     g_bindings.push_back({ buft, sched });
 }
 void stream_moe_backend_set_threads(int threads) { g_threads = threads > 0 ? threads : 1; }
+void stream_moe_backend_bind_graph_context(ggml_backend_t backend, const struct ggml_cgraph* gf) {
+    if (!backend || !backend->context || !gf) return;
+    auto* bctx = static_cast<moe_backend_ctx*>(backend->context);
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const ggml_tensor* nd = gf->nodes[i];
+        if (!nd->src[0] || !nd->src[0]->buffer || !nd->src[0]->buffer->buft) continue;
+        ggml_backend_buffer_type_t buft = nd->src[0]->buffer->buft;
+        for (const auto& bnd : g_bindings) {
+            if (bnd.buft == buft) { bctx->sched = bnd.sched; return; }
+        }
+    }
+}
 
 // ---- M2 device-exec resources -------------------------------------------------
 
