@@ -549,6 +549,25 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     // dense head/tail MERGED with the MoE closure, one pool per device).
     std::map<std::string, region_plan_t> plans;
     for (auto & kv : dev_of) plans[kv.second];   // one plan per device with a node
+    // Carry over persistent grow-only buffers from g_plans so layout_arena()
+    // reuses them across graph builds instead of leaking a fresh device buffer
+    // on every build when g_plans = plans overwrites the previous pointers.
+    for (auto & pkv : plans) {
+        auto git = g_plans.find(pkv.first);
+        if (git != g_plans.end()) {
+            pkv.second.buf = git->second.buf;
+            pkv.second.cap = git->second.cap;
+            git->second.buf = nullptr;
+            git->second.cap = 0;
+        }
+    }
+    for (auto & gkv : g_plans) {
+        if (gkv.second.buf) {
+            ggml_backend_buffer_free(gkv.second.buf);
+            gkv.second.buf = nullptr;
+            gkv.second.cap = 0;
+        }
+    }
 
     for (auto & pkv : plans) {
         const std::string & D = pkv.first;
