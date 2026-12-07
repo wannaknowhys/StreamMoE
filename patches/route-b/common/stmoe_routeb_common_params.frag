@@ -18,6 +18,7 @@
     // Dense placement (docs/DENSE_PLACEMENT.md, Phase 1a): "C1:<dev>,C2:<dev>"
     // (GLOBAL = C2 alias; RAM/CPU = host). Empty = all dense on CPU.
     std::string dense_placement;
+    std::string draft_dense_placement;
 
     std::vector<std::string> route_b_placement_options;
     std::string route_b_fit_source;

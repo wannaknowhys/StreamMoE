@@ -164,6 +164,7 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
     sm_tmr::timer _t("route_b_setup");
     for (const auto& p : g_pools) {
         if (p->model_path == model_path) {
+            route_b_activate_state(p->buft);
             return p->overrides; // already initialized
         }
     }
@@ -177,6 +178,7 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
     stream_moe_register_backend();
 
     pool->buft = stream_moe_create_expert_buft();
+    if (pool->buft) route_b_activate_state(pool->buft);
     if (!pool->buft) {
         std::fprintf(stderr, "route B: stream_moe expert buft unavailable - keeping llama.cpp defaults\n");
         return nullptr;
@@ -421,8 +423,10 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
 LLAMA_API bool route_b_fill_dense(const char* tensor_name, ggml_tensor* t) {
     if (!tensor_name || !t) return false;
     const std::string name(tensor_name);
+    const void* active_key = route_b_active_key();
     for (auto& p : g_pools) {
         if (!p->topo) continue;
+        if (active_key && p->buft != active_key) continue;
         auto it = p->dense_srcs.find(name);
         if (it == p->dense_srcs.end()) continue; // expert / unknown: scheduler or default path
         std::vector<sub_tensor_req_t> reqs;

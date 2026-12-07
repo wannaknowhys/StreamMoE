@@ -135,6 +135,7 @@ struct moe_backend_ctx {
     scratch_arena arena;
     ggml_backend_t cpu = nullptr; // stock CPU backend for mini-graph delegation
     expert_scheduler* sched = nullptr; // bound per-context scheduler for weightless splits
+    const void* buft = nullptr;
 };
 
 // Model pools bind their expert buft to a scheduler; graph_compute resolves
@@ -246,6 +247,14 @@ ggml_backend_t moe_dev_init_backend(ggml_backend_dev_t dev, const char*) {
         } else if (g_bindings.size() == 1) {
             sched = g_bindings[0].sched;   // single-pool: weightless chain split
         }
+        if (sched) {
+            if (!bctx->buft) {
+                for (const auto& bnd : g_bindings) {
+                    if (bnd.sched == sched) { bctx->buft = bnd.buft; break; }
+                }
+            }
+            if (bctx->buft) route_b_activate_state(bctx->buft);
+        }
         if (!sched) {
             LOG_ERROR("stream_moe: graph_compute without a scheduler (expert backend not wired)");
             return GGML_STATUS_FAILED;
@@ -279,7 +288,8 @@ ggml_backend_buffer_type_t moe_dev_get_buffer_type(ggml_backend_dev_t dev) {
 
 // Device-exec resources (defined below). Declared here so supports_buft can
 // masquerade the device bufts we run on.
-std::vector<device_exec_ctx_t> g_dev_execs;   // index = pool - 1 (pool 1 = first device)
+std::unordered_map<const void*, std::vector<device_exec_ctx_t>> g_dev_execs_map;
+std::vector<device_exec_ctx_t>& active_dev_execs() { return g_dev_execs_map[route_b_active_key()]; }
 
 bool moe_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     // Whole-layer ownership (docs/ROUTE_B_LAYER_OWNERSHIP.md): accept host bufts
@@ -295,8 +305,10 @@ bool moe_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t bu
     // device weight onto our host buft (`%s#%s#%d`, ggml-backend.cpp) and the
     // device subgraph then receives a host operand - an invalid Vulkan
     // subbuffer. The weight stays on the device; the executor runs it there.
-    for (const auto& e : g_dev_execs) {
-        if (e.dev && (buft == e.arena_buft || buft == e.stage_buft)) return true;
+    for (const auto& kv : g_dev_execs_map) {
+        for (const auto& e : kv.second) {
+            if (e.dev && (buft == e.arena_buft || buft == e.stage_buft)) return true;
+        }
     }
     auto * physical = ggml_backend_buft_get_device(buft);
     auto * backend = physical ? route_b_device_backend(ggml_backend_dev_name(physical)) : nullptr;
@@ -441,7 +453,7 @@ void stream_moe_backend_bind_graph_context(ggml_backend_t backend, const struct 
         if (!nd->src[0] || !nd->src[0]->buffer || !nd->src[0]->buffer->buft) continue;
         ggml_backend_buffer_type_t buft = nd->src[0]->buffer->buft;
         for (const auto& bnd : g_bindings) {
-            if (bnd.buft == buft) { bctx->sched = bnd.sched; return; }
+            if (bnd.buft == buft) { bctx->sched = bnd.sched; bctx->buft = bnd.buft; return; }
         }
     }
 }
@@ -449,11 +461,11 @@ void stream_moe_backend_bind_graph_context(ggml_backend_t backend, const struct 
 // ---- M2 device-exec resources -------------------------------------------------
 
 namespace {
-// g_dev_execs is declared near moe_dev_supports_buft (index = pool - 1).
+// active_dev_execs() is declared near moe_dev_supports_buft (index = pool - 1).
 
 device_exec_ctx_t* exec_ctx(uint32_t pool) {
     if (pool == 0) return nullptr;
-    return (pool - 1 < g_dev_execs.size()) ? &g_dev_execs[pool - 1] : nullptr;
+    return (pool - 1 < active_dev_execs().size()) ? &active_dev_execs()[pool - 1] : nullptr;
 }
 
 bool ensure_buffer(ggml_backend_buffer_t& buf, size_t& cap, uint8_t*& map,
@@ -476,8 +488,8 @@ void stream_moe_backend_bind_device_exec(uint32_t pool, ggml_backend_dev_t dev,
                                          ggml_backend_buffer_type_t arena_buft,
                                          ggml_backend_buffer_type_t stage_buft) {
     if (pool == 0 || !dev) return;
-    if (pool - 1 >= g_dev_execs.size()) g_dev_execs.resize(pool);   // 1-based
-    auto& e = g_dev_execs[pool - 1];
+    if (pool - 1 >= active_dev_execs().size()) active_dev_execs().resize(pool);   // 1-based
+    auto& e = active_dev_execs()[pool - 1];
     e.dev        = dev;
     e.arena_buft = arena_buft;
     e.stage_buft = stage_buft;
@@ -493,7 +505,7 @@ void stream_moe_backend_attach_device_backend(ggml_backend_t be) {
     if (!be) return;
     ggml_backend_dev_t dev = ggml_backend_get_device(be);
     if (!dev) return;
-    for (auto& e : g_dev_execs) {
+    for (auto& e : active_dev_execs()) {
         if (e.dev != dev) continue;
         if (e.owns_be && e.be && e.be != be) {
             ggml_backend_free(e.be);
@@ -536,10 +548,10 @@ void stream_moe_backend_replicate_leaf(const ggml_tensor* t) {
     if (bytes == 0) return;
     if (std::getenv("STREAM_MOE_DBG"))
         std::fprintf(stderr, "[leaf] replicate %s (%zu B) into %zu device pool(s)\n",
-                     t->name ? t->name : "?", bytes, g_dev_execs.size());
+                     t->name ? t->name : "?", bytes, active_dev_execs().size());
     std::vector<uint8_t> host(bytes);
     tensor_read_host(t, host.data(), 0, bytes);
-    for (auto& e : g_dev_execs) {
+    for (auto& e : active_dev_execs()) {
         if (!e.dev || !e.stage_buft) continue;   // no device pool registered
         bool found = false;
         for (const auto& r : e.resident_leaves) if (r.t == t) { found = true; break; }

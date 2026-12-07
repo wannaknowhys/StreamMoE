@@ -1,4 +1,5 @@
             if (model.route_b_enabled()) {
+        stream_moe::route_b_activate_state(model.route_b_key());
                 std::vector<ggml_backend_dev_t> physical_layers;
                 for (int il = 0; il < model.hparams.n_layer_all; ++il) {
                     physical_layers.push_back(model.dev_layer_physical(il));

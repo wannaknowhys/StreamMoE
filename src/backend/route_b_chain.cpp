@@ -1,3 +1,4 @@
+#include <memory>
 #include "backend/route_b_chain.h"
 
 #include "backend/alloc.h"
@@ -32,26 +33,6 @@ static size_t pack_interval(const std::vector<ggml_tensor*> & nodes,
                             ggml_backend_buffer_type_t buft = nullptr);
 
 namespace {
-void * g_fullalloc_buf = nullptr;
-size_t g_fullalloc_cap = 0;
-
-// Whole-layer arena (R3): one ggml_backend_buffer holding
-// [carry][compact][closure]. Null on the production (MoE-only) path.
-ggml_backend_buffer_t g_arena = nullptr;
-size_t g_arena_cap = 0;
-size_t g_arena_closure_off = 0;   // byte offset of the closure block inside g_arena
-size_t g_arena_closure_size = 0;
-int    g_dump_ubatch = -1;        // bin-dump ubatch subdirectory index
-int    g_build_id = 0;            // layout_arena call counter (per-build seed)
-
-// Per-device arena plan (docs/PER_DEVICE_ARENA.md 3). One plan per device, each
-// with its own grow-only buffer. Two regions by liveness:
-//   carry  - cross-layer pipeline (logically one, physically per device; moved
-//            explicitly at a device boundary)
-//   scratch- within-layer temporaries (compact merged with closure), reused
-//            across layers
-// Key = device name ("" = host). Filled by layout_arena (per-device grouping
-// lands incrementally; today the host plan carries everything).
 struct region_plan_t {
     std::string dev;
     ggml_backend_buffer_t buf = nullptr;
@@ -62,54 +43,66 @@ struct region_plan_t {
     std::unordered_map<const ggml_tensor*, size_t> carry1_off, carryN_off, sync_off, scratch_off, xfer_off;
     std::set<const ggml_tensor*> cross_device;   // carry a remote consumer reads
 };
-static std::map<std::string, region_plan_t> g_plans;
 
-// Device name -> backend (docs/PER_DEVICE_ARENA.md SS8.5). Recorded by
-// route_b_setup; the executor uses it to run a layer's dense head/tail on the
-// placement device. Host plan nodes resolve to the CPU backend (no entry).
-static std::map<std::string, ggml_backend_t> g_dev_backends;
-// Node -> device ("" = host), refreshed by layout_arena each build.
-static std::unordered_map<const ggml_tensor*, std::string> g_node_dev;
-static std::unordered_map<const ggml_tensor*, ggml_backend_dev_t> g_node_physical;
-
-// Cross-device carry relays of the current build (docs/PER_DEVICE_ARENA.md 3).
-// A carry tensor is the producer node's output, so it stays on the producer's
-// device; a consumer on another device gets a local copy (a shell allocated in
-// the consumer's carry region) and its src is rewired to it. The executor runs
-// ggml_backend_tensor_copy(src, dst) at the consumer layer's front.
-static std::vector<route_b_relay_t> g_relays;
-// Shell context for the relay copies (no_alloc; buffer/data set by layout_arena).
-// Recreated every layout_arena - the graph is rebuilt, so shells never outlive
-// the build that references them.
-static ggml_context * g_relay_ctx = nullptr;
-
+struct route_b_chain_state_t {
+    void * fullalloc_buf = nullptr;
+    size_t fullalloc_cap = 0;
+    ggml_backend_buffer_t arena = nullptr;
+    size_t arena_cap = 0;
+    size_t arena_closure_off = 0;
+    size_t arena_closure_size = 0;
+    int    dump_ubatch = -1;
+    int    build_id = 0;
+    std::map<std::string, region_plan_t> plans;
+    std::map<std::string, ggml_backend_t> dev_backends;
+    std::unordered_map<const ggml_tensor*, std::string> node_dev;
+    std::unordered_map<const ggml_tensor*, ggml_backend_dev_t> node_physical;
+    std::vector<route_b_relay_t> relays;
+    ggml_context * relay_ctx = nullptr;
 #if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
-// Tensors the prefill export reads after compute (route_b_set_export_retained).
-// layout_arena keeps them out of the reuse pool so the export's post-split read
-// sees the computed value. Refreshed on every graph build.
-static std::vector<const ggml_tensor*> g_export_retained;
+    std::vector<const ggml_tensor*> export_retained;
 #endif
+    std::map<int, moe_layer_exec_t> layer_exec;
+    std::map<int, std::vector<ggml_tensor*>> layer_nodes;
+    std::map<int, std::vector<ggml_tensor*>> layer_nodes_all;
+    std::unordered_map<const ggml_tensor*, int> official_layer;
+    std::map<int, moe_layer_plan_t> layer_plan;
+    std::vector<std::string> expert_pool_devs;
+};
+
+static const void * g_active_state_key = nullptr;
+static std::unordered_map<const void *, std::unique_ptr<route_b_chain_state_t>> g_chain_states;
+static route_b_chain_state_t & st() {
+    auto & ptr = g_chain_states[g_active_state_key];
+    if (!ptr) ptr = std::make_unique<route_b_chain_state_t>();
+    return *ptr;
+}
+
+#define g_fullalloc_buf      (st().fullalloc_buf)
+#define g_fullalloc_cap      (st().fullalloc_cap)
+#define g_arena              (st().arena)
+#define g_arena_cap          (st().arena_cap)
+#define g_arena_closure_off  (st().arena_closure_off)
+#define g_arena_closure_size (st().arena_closure_size)
+#define g_dump_ubatch        (st().dump_ubatch)
+#define g_build_id           (st().build_id)
+#define g_plans              (st().plans)
+#define g_dev_backends       (st().dev_backends)
+#define g_node_dev           (st().node_dev)
+#define g_node_physical      (st().node_physical)
+#define g_relays             (st().relays)
+#define g_relay_ctx          (st().relay_ctx)
+#define g_export_retained    (st().export_retained)
+#define g_layer_exec         (st().layer_exec)
+#define g_layer_nodes        (st().layer_nodes)
+#define g_layer_nodes_all    (st().layer_nodes_all)
+#define g_official_layer     (st().official_layer)
+#define g_layer_plan         (st().layer_plan)
+#define g_expert_pool_devs   (st().expert_pool_devs)
 
 bool is_alias_op(const ggml_tensor * n);   // defined later in this file
 bool is_view_op(const ggml_tensor * n);    // defined later in this file
-
-// C4 replication cap: closure-used non-per-expert leaves at or below this size
-// are copied once into every device pool (gemma per-expert scale = 512 B/layer).
 constexpr size_t kResidentLeafMaxBytes = 1u << 20;   // 1 MiB
-
-// Whole-layer burst capture: per-layer privatised compute sequence from the
-// last graph build (see moe_chain_assign_backend).
-std::map<int, moe_layer_exec_t> g_layer_exec;
-// Whole-layer node capture (dense + MoE, graph order) from the last build.
-std::map<int, std::vector<ggml_tensor*>> g_layer_nodes;
-// Debug-only: whole-layer capture populated on EVERY build (both paths), so the
-// executor can dump per-node contents even on the MoE-only baseline path.
-std::map<int, std::vector<ggml_tensor*>> g_layer_nodes_all;
-// Official layer index per node, recorded from llama's graph-build callback
-// (route_b_on_node). Populated during build, cleared by moe_chain_assign_backend.
-std::unordered_map<const ggml_tensor*, int> g_official_layer;
-// Build-time layer plans (docs/LAYER_EXECUTOR_DESIGN.md 4.1).
-std::map<int, moe_layer_plan_t> g_layer_plan;
 
 // Build the per-layer plan (head / MoE / tail / moe_out) from the captured layer
 // list + the MoE closure. Same split rule as the old runtime code in
@@ -1037,6 +1030,9 @@ void * moe_chain_fullalloc_buffer(size_t need_bytes) {
     return g_fullalloc_buf;
 }
 
+void route_b_activate_state(const void * key) { g_active_state_key = key; }
+const void * route_b_active_key() { return g_active_state_key; }
+
 void route_b_begin_graph() {
     g_official_layer.clear();
     g_node_physical.clear();
@@ -1064,7 +1060,6 @@ ggml_backend_dev_t route_b_op_physical(const ggml_tensor * node) {
 // route_b_setup. The MoE closure runs where the experts live, so these place it
 // (docs/PER_DEVICE_ARENA.md 3): a single non-host device -> the closure goes
 // there; none or several -> the host plan.
-static std::vector<std::string> g_expert_pool_devs;
 
 void route_b_add_expert_pool_device(const char * dev) {
     g_expert_pool_devs.push_back(dev ? dev : "");

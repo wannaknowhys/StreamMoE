@@ -97,6 +97,14 @@
     ));
 
     add_opt(common_arg(
+        {"--moe-draft-dense-placement", "--draft-dense-placement"}, "<C1:dev,C2:dev>",
+        "StreamMoE: dense placement for DRAFT model (e.g. C1:Vulkan0)",
+        [](common_params & params, const std::string & value) {
+            params.draft_dense_placement = value;
+        }
+    ));
+
+    add_opt(common_arg(
         {"--dense-placement"}, "<C1:dev,C2:dev>",
         "StreamMoE: dense placement (docs/DENSE_PLACEMENT.md). C1 = per-layer dense "
         "(all layers), C2 = global dense (output layer; alias GLOBAL). dev = RAM | CPU | "
