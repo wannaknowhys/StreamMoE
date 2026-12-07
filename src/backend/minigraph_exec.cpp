@@ -1534,6 +1534,7 @@ struct device_target_t {
     uint8_t *              arena_map = nullptr;
     uint8_t *              stage_map = nullptr;
     size_t                 arena_used = 0;    // bump region (above result_bytes)
+    size_t                 arena_size = 0;
     size_t                 stage_used = 0;
     size_t                 stage_size = 0;
     size_t                 acc_off = 0;       // acc_d[d_out, n_t] inside the arena
@@ -1696,6 +1697,18 @@ struct bucket_build_t {
     // overran the f32 scratch). Freed at the layer end.
     void bind_owned(ggml_tensor * t, size_t nbytes) {
         chain_ctx_t & cc = *c;
+        // Bump-allocate device temporaries out of the pre-sized grow-only
+        // cc.dev->arena (avoids thousands of per-round vkAllocateMemory calls
+        // and WDDM VRAM fragmentation). Fall back to owned buffer only on overflow.
+        if (cc.dev && cc.dev->arena) {
+            const size_t off = (cc.dev->arena_used + 127u) & ~size_t(127u);
+            if (off + nbytes <= cc.dev->arena_size) {
+                t->buffer = cc.dev->arena;
+                t->data   = stmoe_buffer_offset(cc.dev->arena, off);
+                cc.dev->arena_used = off + nbytes;
+                return;
+            }
+        }
         ggml_backend_buffer_type_t bt = cc.dev
             ? ggml_backend_buffer_get_type(cc.dev->arena) : cc.cpu_buft;
         ggml_backend_buffer_t b = bt ? ggml_backend_buft_alloc_buffer(bt, nbytes) : nullptr;
@@ -2268,12 +2281,31 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     const uint32_t n_expert = sched.topology().n_expert;
     const uint32_t n_pools  = sched.n_pools();
 
-    // Per-expert pool from the pinned handles (pin_layer returns one per active
-    // expert with its pool). -1 = not active / unknown.
+    // Per-expert bucket key = (pool, subpool) from the pinned handles.
+    // Multi-region device pools (e.g. Vulkan >2 GB split into 2+ vk::DeviceMemory
+    // subpools) must not mix experts from different subpool buffers in one
+    // MUL_MAT_ID round because w3d binds a single sp->dev_buf.
     std::vector<int32_t> expert_pool(n_expert, -1);
+    std::vector<int32_t> expert_bucket(n_expert, -1);
+    std::vector<std::pair<uint32_t, const expert_scheduler::subpool_t *>> buckets;
     for (const auto & h : pins) {
-        if (h.expert < n_expert) expert_pool[h.expert] = (int32_t) h.pool;
+        if (h.expert >= n_expert) continue;
+        expert_pool[h.expert] = (int32_t) h.pool;
+        const expert_scheduler::subpool_t * sp = sched.subpool_of_slot((int32_t) h.slot);
+        int32_t bid = -1;
+        for (size_t bi = 0; bi < buckets.size(); ++bi) {
+            if (buckets[bi].first == h.pool && buckets[bi].second == sp) {
+                bid = (int32_t) bi;
+                break;
+            }
+        }
+        if (bid < 0) {
+            bid = (int32_t) buckets.size();
+            buckets.push_back({ h.pool, sp });
+        }
+        expert_bucket[h.expert] = bid;
     }
+    const uint32_t n_buckets = buckets.empty() ? n_pools : (uint32_t) buckets.size();
 
     // Round list: real build_mix_plan rounds (single RAM pool degenerates to one
     // full round); STREAM_MOE_TEMP may force the test-only scattered split.
@@ -2284,13 +2316,17 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
 #ifdef STREAM_MOE_TEMP
     const char * split_env = std::getenv("STREAM_MOE_TMP_BUCKET_ROUNDS");
     if (split_env && *split_env) {
-        plan = test_split_rounds(ids_compact.data(), n_k, n_t, expert_pool.data(),
-                                 n_expert, n_pools, sc);
+        plan = test_split_rounds(ids_compact.data(), n_k, n_t, expert_bucket.data(),
+                                 n_expert, n_buckets, sc);
     } else
 #endif
     {
-        plan = build_mix_plan(ids_compact.data(), n_k, n_t, expert_pool.data(),
-                              n_expert, n_pools, sc.plan_ids, sc.plan_scatter, sc.plan_rounds);
+        plan = build_mix_plan(ids_compact.data(), n_k, n_t, expert_bucket.data(),
+                              n_expert, n_buckets, sc.plan_ids, sc.plan_scatter, sc.plan_rounds);
+    }
+    // Remap virtual subpool bucket ids back to physical pool ids.
+    for (auto & r : sc.plan_rounds) {
+        if (r.pool < buckets.size()) r.pool = buckets[r.pool].first;
     }
     const mix_round_t * rounds   = plan.rounds;
     const uint32_t      n_rounds = plan.n_rounds;
@@ -2515,8 +2551,9 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         if (r.width == 0 || r.n_active == 0) continue;
         const size_t cells = (size_t) r.width * r.n_active;
         size_t b = align128(cells * (size_t) d_out * sizeof(float))            // pc [w,d,nt]
-                 + align128((size_t) d_out * r.n_active * sizeof(float))       // s  [1,d,nt]
-                 + align128((size_t) d_out * r.n_active * sizeof(float))       // acc[d,nt]
+                 + align128((size_t) d_out * r.n_active * sizeof(float))       // s  [1,d,nt] / accA
+                 + align128((size_t) d_out * r.n_active * sizeof(float))       // acc[d,nt]   / accB
+                 + align128((size_t) d_out * n_t * sizeof(float))              // per_token scatter
                  + align128((size_t) d_in * r.n_active * sizeof(float))        // cur gather
                  + (size_t) n_per_slot * align128(cells * sizeof(float));      // per-slot gathers
         pool_bump[r.pool] += b;
@@ -2566,6 +2603,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         }
         t.arena = dv->arena; t.stage = dv->stage;
         t.arena_map = dv->arena_map; t.stage_map = dv->stage_map;
+        t.arena_size = dv->arena ? ggml_backend_buffer_get_size(dv->arena) : 0;
         t.stage_size = dv->stage ? ggml_backend_buffer_get_size(dv->stage) : 0;
         t.gf = ggml_new_graph_custom(ctx, 4096, false);
         t.acc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, n_t);
@@ -2685,6 +2723,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         std::fill(b.ids_exp,  b.ids_exp  + n_cells, 0);
         std::fill(b.ids_slot, b.ids_slot + n_cells, 0);
         bool ok = true;
+        const expert_scheduler::subpool_t * round_sp = nullptr;
         for (uint32_t i = 0; i < r.n_active && ok; ++i) {
             const uint32_t a = b.order[i];
             for (uint32_t s = 0; s < r.width; ++s) {
@@ -2694,6 +2733,11 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 if (slot < 0) { ok = false; break; }
                 const expert_scheduler::subpool_t * osp = c.sched->subpool_of_slot(slot);
                 if (!osp) { ok = false; break; }
+                if (!round_sp) round_sp = osp;
+                else if (osp != round_sp) {
+                    LOG_ERROR("stream_moe: mixed subpool in round L" << layer);
+                    ok = false; break;
+                }
                 const size_t idx = (size_t) i * r.width + s;
                 b.ids_exp[idx]  = e;
                 b.ids_slot[idx] = slot - static_cast<int32_t>(osp->slot_begin);
