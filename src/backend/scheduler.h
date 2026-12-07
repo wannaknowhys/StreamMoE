@@ -379,6 +379,9 @@ public:
     uint64_t prefetch_issued()        const { return n_prefetch_issued_.load(std::memory_order_relaxed); }
     uint64_t prefetch_hits()          const { return n_prefetch_hits_.load(std::memory_order_relaxed); }
     uint64_t prefetch_wasted()        const { return n_prefetch_wasted_.load(std::memory_order_relaxed); }
+    uint64_t pool_hits(uint32_t pool) const { return pool < 8 ? n_pool_hits_[pool].load(std::memory_order_relaxed) : 0; }
+    uint64_t pin_stalls()             const { return n_pin_stalls_.load(std::memory_order_relaxed); }
+    uint64_t pin_stall_ns()           const { return pin_stall_ns_.load(std::memory_order_relaxed); }
     uint32_t prefetch_budget()        const { return prefetch_budget_.load(std::memory_order_relaxed); }
     uint64_t telemetry_drops()        const { return telemetry_.drops(); }
     uint64_t telemetry_events()       const { return n_telemetry_events_.load(std::memory_order_relaxed); }
@@ -561,6 +564,9 @@ private:
     std::atomic<uint64_t>   n_prefetch_issued_{0};
     std::atomic<uint64_t>   n_prefetch_hits_{0};
     std::atomic<uint64_t>   n_prefetch_wasted_{0};
+    std::atomic<uint64_t>   n_pool_hits_[8]{};
+    std::atomic<uint64_t>   n_pin_stalls_{0};
+    std::atomic<uint64_t>   pin_stall_ns_{0};
     std::atomic<bool>       prefetch_enabled_{true};
     std::atomic<uint32_t>   prefetch_budget_{4};
     uint32_t                prefetch_max_budget_ = 8;

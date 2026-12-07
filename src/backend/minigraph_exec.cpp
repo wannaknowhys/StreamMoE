@@ -44,6 +44,16 @@
 
 namespace stream_moe {
 
+static std::atomic<uint64_t> g_perf_layers{0}, g_perf_rounds{0}, g_perf_dev_rounds{0}, g_perf_cpu_rounds{0};
+void stream_moe_exec_perf_snapshot(uint64_t* layers, uint64_t* rounds,
+                                   uint64_t* dev_rounds, uint64_t* cpu_rounds) {
+    if (layers)     *layers     = g_perf_layers.load(std::memory_order_relaxed);
+    if (rounds)     *rounds     = g_perf_rounds.load(std::memory_order_relaxed);
+    if (dev_rounds) *dev_rounds = g_perf_dev_rounds.load(std::memory_order_relaxed);
+    if (cpu_rounds) *cpu_rounds = g_perf_cpu_rounds.load(std::memory_order_relaxed);
+}
+
+
 namespace {
 
 #ifdef STREAM_MOE_TEMP
@@ -2330,6 +2340,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     }
     const mix_round_t * rounds   = plan.rounds;
     const uint32_t      n_rounds = plan.n_rounds;
+
     if (n_rounds == 0) {
         LOG_ERROR("stream_moe: chain_buckets empty round list L" << layer);
 #ifdef STREAM_MOE_TEMP
@@ -2566,6 +2577,19 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             has_cpu_round = true;
             break;
         }
+    }
+    {
+        uint64_t nr = 0, ndev = 0, ncpu = 0;
+        for (uint32_t ri = 0; ri < n_rounds; ++ri) {
+            const mix_round_t & r = rounds[ri];
+            if (r.width == 0 || r.n_active == 0) continue;
+            ++nr;
+            if (r.pool != 0 && dev_targets.count(r.pool)) ++ndev; else ++ncpu;
+        }
+        g_perf_layers.fetch_add(1, std::memory_order_relaxed);
+        g_perf_rounds.fetch_add(nr, std::memory_order_relaxed);
+        g_perf_dev_rounds.fetch_add(ndev, std::memory_order_relaxed);
+        g_perf_cpu_rounds.fetch_add(ncpu, std::memory_order_relaxed);
     }
     const bool single_dev_target = (dev_targets.size() == 1 && !has_cpu_round);
     const bool single_target = (n_rounds == 1 &&

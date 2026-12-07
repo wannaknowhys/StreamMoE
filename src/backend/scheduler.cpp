@@ -1597,6 +1597,7 @@ int32_t expert_scheduler::pin_layer(uint32_t layer, const uint64_t* needed, batc
     // scheduler's +1 (B).
     uint64_t missing[BITMAP_WORDS] = { 0 };
     uint32_t n_missing = 0, n_hit = 0;
+    uint32_t pool_hits_local[8] = { 0 };
     uint32_t o = 0;
     for (uint32_t e = 0; e < n_experts; ++e) {
         if (!bit_test(needed, e)) continue;
@@ -1611,6 +1612,7 @@ int32_t expert_scheduler::pin_layer(uint32_t layer, const uint64_t* needed, batc
         if (gen >= 0) {
             out[o++] = { static_cast<int32_t>(s), static_cast<uint32_t>(gen), layer, e, pool, true };
             ++n_hit;
+            if (pool < 8) ++pool_hits_local[pool];
             const uint64_t t = token_.fetch_add(1, std::memory_order_relaxed) + 1;
             dir_->touch_last_used(layer, e, t);
         } else {
@@ -1622,6 +1624,9 @@ int32_t expert_scheduler::pin_layer(uint32_t layer, const uint64_t* needed, batc
     if (out_hits)   *out_hits = n_hit;
     if (out_misses) *out_misses = n_missing;
 
+    for (uint32_t p = 0; p < 8; ++p) {
+        if (pool_hits_local[p]) n_pool_hits_[p].fetch_add(pool_hits_local[p], std::memory_order_relaxed);
+    }
     if (n_missing == 0) {
         n_lookups_.fetch_add(want, std::memory_order_relaxed);
         n_hits_.fetch_add(n_hit, std::memory_order_relaxed);
@@ -1650,8 +1655,12 @@ int32_t expert_scheduler::pin_layer(uint32_t layer, const uint64_t* needed, batc
     n_lookups_.fetch_add(want, std::memory_order_relaxed);
     n_hits_.fetch_add(n_hit, std::memory_order_relaxed);
 
+    const auto stall_t0 = std::chrono::steady_clock::now();
     requests_.push(req);                 // MPSC batch submit (blocking if full)
     await.wait();                        // wake-once: done == target, or failed
+    const uint64_t stall_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - stall_t0).count());
+    n_pin_stalls_.fetch_add(1, std::memory_order_relaxed);
+    pin_stall_ns_.fetch_add(stall_ns, std::memory_order_relaxed);
 
     if (await.is_failed()) {
         // All-or-nothing: release the A pins we took (B was already released by

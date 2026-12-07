@@ -548,4 +548,107 @@ LLAMA_API const char* route_b_dense_device(const char* spec, int il, int n_layer
     return out.c_str();
 }
 
+
+size_t route_b_format_perf_delta(char* buf, size_t buf_sz) {
+    if (!buf || buf_sz == 0) return 0;
+    buf[0] = '\0';
+    if (g_pools.empty()) return 0;
+
+    uint64_t lookups = 0, hits = 0, misses = 0, pref_iss = 0, pref_hits = 0;
+    uint64_t stalls = 0, stall_ns = 0;
+    uint64_t pool_hits[8] = { 0 };
+    uint32_t max_pools = 1;
+    std::string pool_names[8];
+    pool_names[0] = "RAM";
+
+    for (const auto& mp : g_pools) {
+        if (!mp->sched) continue;
+        const auto& sc = *mp->sched;
+        lookups   += sc.total_lookups();
+        hits      += sc.ram_hits();
+        misses    += sc.disk_misses();
+        pref_iss  += sc.prefetch_issued();
+        pref_hits += sc.prefetch_hits();
+        stalls    += sc.pin_stalls();
+        stall_ns  += sc.pin_stall_ns();
+        uint32_t np = std::min<uint32_t>(sc.n_pools(), 8);
+        if (np > max_pools) max_pools = np;
+        for (uint32_t p = 0; p < np; ++p) {
+            pool_hits[p] += sc.pool_hits(p);
+            if (p > 0 && pool_names[p].empty()) {
+                device_exec_ctx_t* dv = stream_moe_backend_device_exec(p);
+                if (dv && dv->dev) pool_names[p] = ggml_backend_dev_name(dv->dev);
+                else pool_names[p] = "DEV" + std::to_string(p);
+            }
+        }
+    }
+    uint64_t layers = 0, rounds = 0, dev_r = 0, cpu_r = 0;
+    stream_moe_exec_perf_snapshot(&layers, &rounds, &dev_r, &cpu_r);
+
+    struct prev_t {
+        uint64_t lookups = 0, hits = 0, misses = 0, pref_iss = 0, pref_hits = 0;
+        uint64_t stalls = 0, stall_ns = 0;
+        uint64_t pool_hits[8] = { 0 };
+        uint64_t layers = 0, rounds = 0, dev_r = 0, cpu_r = 0;
+    };
+    static prev_t prev;
+
+    const uint64_t d_look = lookups - prev.lookups;
+    const uint64_t d_hit  = hits - prev.hits;
+    const uint64_t d_miss = misses - prev.misses;
+    const uint64_t d_piss = pref_iss - prev.pref_iss;
+    const uint64_t d_phit = pref_hits - prev.pref_hits;
+    const uint64_t d_stl  = stalls - prev.stalls;
+    const uint64_t d_sns  = stall_ns - prev.stall_ns;
+    const uint64_t d_lay  = layers - prev.layers;
+    const uint64_t d_rnd  = rounds - prev.rounds;
+    const uint64_t d_devr = dev_r - prev.dev_r;
+    const uint64_t d_cpur = cpu_r - prev.cpu_r;
+    uint64_t d_ph[8] = { 0 };
+    for (uint32_t p = 0; p < 8; ++p) {
+        d_ph[p] = pool_hits[p] - prev.pool_hits[p];
+        prev.pool_hits[p] = pool_hits[p];
+    }
+    prev.lookups = lookups; prev.hits = hits; prev.misses = misses;
+    prev.pref_iss = pref_iss; prev.pref_hits = pref_hits;
+    prev.stalls = stalls; prev.stall_ns = stall_ns;
+    prev.layers = layers; prev.rounds = rounds; prev.dev_r = dev_r; prev.cpu_r = cpu_r;
+
+    if (d_look == 0) return 0;
+
+    std::string pool_str;
+    for (uint32_t p = 0; p < max_pools; ++p) {
+        if (!pool_str.empty()) pool_str += ", ";
+        const double pct = 100.0 * static_cast<double>(d_ph[p]) / static_cast<double>(d_look);
+        const char* nm = pool_names[p].empty() ? (p == 0 ? "RAM" : "DEV") : pool_names[p].c_str();
+        char item[64];
+        std::snprintf(item, sizeof(item), "%s:%.1f%%(%llu)", nm, pct, static_cast<unsigned long long>(d_ph[p]));
+        pool_str += item;
+    }
+    const double hit_pct  = 100.0 * static_cast<double>(d_hit) / static_cast<double>(d_look);
+    const double pref_pct = d_piss > 0 ? (100.0 * static_cast<double>(d_phit) / static_cast<double>(d_piss)) : 0.0;
+    const double stall_ms = static_cast<double>(d_sns) / 1e6;
+    const double r_per_l  = d_lay > 0 ? (static_cast<double>(d_rnd) / static_cast<double>(d_lay)) : 0.0;
+
+    int w = std::snprintf(
+        buf, buf_sz,
+        "stream_moe: pin=%llu/%llu (%.1f%%) [%s] miss=%llu pref=%llu/%llu (%.1f%%) stall=%llu (%.1f ms) rounds=%llu/%llu (%.2f/L, dev=%llu cpu=%llu)",
+        static_cast<unsigned long long>(d_hit),
+        static_cast<unsigned long long>(d_look),
+        hit_pct,
+        pool_str.c_str(),
+        static_cast<unsigned long long>(d_miss),
+        static_cast<unsigned long long>(d_phit),
+        static_cast<unsigned long long>(d_piss),
+        pref_pct,
+        static_cast<unsigned long long>(d_stl),
+        stall_ms,
+        static_cast<unsigned long long>(d_rnd),
+        static_cast<unsigned long long>(d_lay),
+        r_per_l,
+        static_cast<unsigned long long>(d_devr),
+        static_cast<unsigned long long>(d_cpur));
+    return w > 0 ? static_cast<size_t>(std::min<int>(w, static_cast<int>(buf_sz - 1))) : 0;
+}
+
 } // namespace stream_moe
