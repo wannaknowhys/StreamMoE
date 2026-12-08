@@ -582,6 +582,12 @@ void expert_scheduler::drain_moves() {
                 active_fail("async move failed");
             }
         } else {
+            if ((t.src_pool > 0 || t.dst_pool > 0) && t.done_tsc > t.req_tsc) {
+                const double m_ns = static_cast<double>(tsc_delta_ns(t.done_tsc - t.req_tsc));
+                const double prev_dma = dma_lat_ema_ns_.load(std::memory_order_relaxed);
+                dma_lat_ema_ns_.store(prev_dma == 0.0 ? m_ns : (prev_dma * 0.85 + m_ns * 0.15),
+                                      std::memory_order_relaxed);
+            }
             // dst slot: IO_INFLIGHT (reserved at submit) -> READY; dir entry lands.
             slots_[t.dst_slot].mark_ready();
             dir_->transition(t.layer, t.expert, t.dst_pool, EXPERT_READY, t.dst_slot);
@@ -781,9 +787,10 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
                 const double p_rec = 1.0 / (1.0 + static_cast<double>(recency));
                 const double p_stat = stats_.get_combined_prob(L_u, e);
                 const double p = (p_stat > 0.0) ? (0.8 * p_stat + 0.2 * p_rec) : p_rec;
-                double miss_cost = 4.0;
+                const double sole_cost = sole_miss_cost();
+                double miss_cost = sole_cost;
                 if (lower_tier_hint != UINT32_MAX) {
-                    miss_cost = has_replica_in_lower(L_u, e) ? 1.0 : 4.0;
+                    miss_cost = has_replica_in_lower(L_u, e) ? 1.0 : sole_cost;
                 } else if (has_replica_in_higher(L_u, e)) {
                     miss_cost = 0.5;
                 }
@@ -1070,6 +1077,54 @@ void expert_scheduler::active_clear_state() {
     active_stall_armed_ = false;
 }
 
+bool expert_scheduler::active_has_unsubmitted_absent() const {
+    if (!active_present_ || !topo_) return false;
+    const uint32_t n_experts = topo_->n_expert;
+    for (uint32_t e = 0; e < n_experts; ++e) {
+        if (!bit_test(active_still_need_, e)) continue;
+        bool tracked = false;
+        for (uint32_t p = 0; p < n_pools_; ++p) {
+            const expert_state st = dir_->state(active_layer_, e, p);
+            if (st == EXPERT_READY || st == EXPERT_LOADING ||
+                st == EXPERT_MOVING_IN || st == EXPERT_MOVING_OUT) {
+                tracked = true;
+                break;
+            }
+        }
+        if (!tracked) return true;
+    }
+    return false;
+}
+
+double expert_scheduler::sole_miss_cost() const {
+    const double t_ssd = ssd_lat_ema_ns_.load(std::memory_order_relaxed);
+    const double t_dma = dma_lat_ema_ns_.load(std::memory_order_relaxed);
+    if (t_ssd > 0.0 && t_dma > 0.0) {
+        const double ratio = t_ssd / t_dma;
+        return std::max(2.0, std::min(16.0, ratio));
+    }
+    return 4.0;
+}
+
+std::pair<uint32_t, uint64_t> expert_scheduler::expert_disk_key(uint32_t layer, uint32_t expert) const {
+    if (!topo_ || layer >= topo_->n_layer || expert >= topo_->n_expert) {
+        return { UINT32_MAX, UINT64_MAX };
+    }
+    const auto& plan = topo_->get_expert(layer, expert).read_plan;
+    if (plan.num_tensors == 0) return { UINT32_MAX, UINT64_MAX };
+    uint32_t min_shard = plan.slices[0].shard_idx;
+    uint64_t min_off   = plan.slices[0].file_read_start;
+    for (uint32_t s = 1; s < plan.num_tensors; ++s) {
+        const uint32_t sh = plan.slices[s].shard_idx;
+        const uint64_t of = plan.slices[s].file_read_start;
+        if (sh < min_shard || (sh == min_shard && of < min_off)) {
+            min_shard = sh;
+            min_off   = of;
+        }
+    }
+    return { min_shard, min_off };
+}
+
 void expert_scheduler::settle_loaded(async_load_t* t) {
     // Shared settle tail of drain_completions (DIO done) and drain_htod
     // (HtoD done): mark the slot READY (or FAILED) + dir entry + M5 active
@@ -1278,11 +1333,12 @@ bool expert_scheduler::accept_requests() {
 
     if (active_present_) {
         bool started_load = false, no_slot = false;
+        const uint32_t gidx = group_of(active_layer_);
+        if (gidx == static_cast<uint32_t>(-1)) { active_fail("bad layer"); return true; }
+        struct dio_item_t { uint32_t e; uint32_t shard; uint64_t off; };
+        std::vector<dio_item_t> to_load;
         for (uint32_t e = 0; e < n_experts; ++e) {
             if (!bit_test(active_still_need_, e)) continue;
-            if (load_free_.empty()) break;   // ring-full: try again next tick
-            const uint32_t gidx = group_of(active_layer_);
-            if (gidx == static_cast<uint32_t>(-1)) { active_fail("bad layer"); return true; }
             bool in_flight = false, resident = false;
             for (uint32_t p = 0; p < n_pools_; ++p) {
                 const expert_state st = dir_->state(active_layer_, e, p);
@@ -1290,14 +1346,23 @@ bool expert_scheduler::accept_requests() {
                 else if (st == EXPERT_LOADING || st == EXPERT_MOVING_IN || st == EXPERT_MOVING_OUT) in_flight = true;
             }
             if (resident) {
-                // Raced to READY since registration: pin it exactly like drain
-                // would (clears the bit + bumps). No second load is started.
                 uint32_t pool = 0;
                 const uint32_t s = dir_->scan(active_layer_, e, &pool);
                 if (s != SLOT_UNASSIGNED) { active_settle(active_layer_, e, s); }
                 continue;
             }
-            if (in_flight) continue;   // drain settles + pins it
+            if (in_flight) continue;
+            const auto dk = expert_disk_key(active_layer_, e);
+            to_load.push_back({ e, dk.first, dk.second });
+        }
+        if (to_load.size() > 1) {
+            std::sort(to_load.begin(), to_load.end(), [](const dio_item_t& a, const dio_item_t& b) {
+                return (a.shard != b.shard) ? (a.shard < b.shard) : (a.off < b.off);
+            });
+        }
+        for (const auto& item : to_load) {
+            if (load_free_.empty()) break;
+            const uint32_t e = item.e;
             int32_t slot = -1;
             if (gidx < group_tiers_.size()) {
                 for (uint32_t p : group_tiers_[gidx]) {
@@ -1308,7 +1373,6 @@ bool expert_scheduler::accept_requests() {
             if (slot < 0) { no_slot = true; continue; }
             async_load_t* t = start_async_load(slot, active_layer_, e);
             if (!t) {
-                // Ring-full: revert LOADING -> ABSENT so a later pass retries.
                 dir_->transition(active_layer_, e,
                                  subpool_of_slot(slot) ? subpool_of_slot(slot)->pool : 0,
                                  EXPERT_ABSENT, SLOT_UNASSIGNED);
@@ -1344,43 +1408,56 @@ bool expert_scheduler::accept_requests() {
     SCHED_DIAG("sched: accept req L" << req.layer << " needed-bits=" << bit_count(req.needed, topo_->n_expert)
               << " target=" << req.n_load_target << " load_free=" << load_free_.size());
     active_register(req);
-    // Immediately serve the newly registered request (its ABSENT items need a
-    // load this tick, not next tick).
+    // Immediately serve the newly registered request in disk-offset elevator order.
     bool served = false;
-    for (uint32_t e = 0; e < n_experts; ++e) {
-        if (!bit_test(active_still_need_, e)) continue;
-        if (load_free_.empty()) break;
+    if (active_present_) {
         const uint32_t gidx = group_of(active_layer_);
         if (gidx == static_cast<uint32_t>(-1)) { active_fail("bad layer"); return true; }
-        bool in_flight = false, resident = false;
-        for (uint32_t p = 0; p < n_pools_; ++p) {
-            const expert_state st = dir_->state(active_layer_, e, p);
-            if (st == EXPERT_READY) resident = true;
-            else if (st == EXPERT_LOADING || st == EXPERT_MOVING_IN || st == EXPERT_MOVING_OUT) in_flight = true;
-        }
-        if (resident) {
-            uint32_t pool = 0;
-            const uint32_t s = dir_->scan(active_layer_, e, &pool);
-            if (s != SLOT_UNASSIGNED) active_settle(active_layer_, e, s);
-            continue;
-        }
-        if (in_flight) continue;
-        int32_t slot = -1;
-        if (gidx < group_tiers_.size()) {
-            for (uint32_t p : group_tiers_[gidx]) {
-                slot = alloc_or_evict(active_layer_, e, p);
-                if (slot >= 0) break;
+        struct dio_item_t { uint32_t e; uint32_t shard; uint64_t off; };
+        std::vector<dio_item_t> to_load;
+        for (uint32_t e = 0; e < n_experts; ++e) {
+            if (!bit_test(active_still_need_, e)) continue;
+            bool in_flight = false, resident = false;
+            for (uint32_t p = 0; p < n_pools_; ++p) {
+                const expert_state st = dir_->state(active_layer_, e, p);
+                if (st == EXPERT_READY) resident = true;
+                else if (st == EXPERT_LOADING || st == EXPERT_MOVING_IN || st == EXPERT_MOVING_OUT) in_flight = true;
             }
+            if (resident) {
+                uint32_t pool = 0;
+                const uint32_t s = dir_->scan(active_layer_, e, &pool);
+                if (s != SLOT_UNASSIGNED) active_settle(active_layer_, e, s);
+                continue;
+            }
+            if (in_flight) continue;
+            const auto dk = expert_disk_key(active_layer_, e);
+            to_load.push_back({ e, dk.first, dk.second });
         }
-        if (slot < 0) continue;
-        async_load_t* t = start_async_load(slot, active_layer_, e);
-        if (!t) {
-            dir_->transition(active_layer_, e,
-                             subpool_of_slot(slot) ? subpool_of_slot(slot)->pool : 0,
-                             EXPERT_ABSENT, SLOT_UNASSIGNED);
-            break;
+        if (to_load.size() > 1) {
+            std::sort(to_load.begin(), to_load.end(), [](const dio_item_t& a, const dio_item_t& b) {
+                return (a.shard != b.shard) ? (a.shard < b.shard) : (a.off < b.off);
+            });
         }
-        served = true;
+        for (const auto& item : to_load) {
+            if (load_free_.empty()) break;
+            const uint32_t e = item.e;
+            int32_t slot = -1;
+            if (gidx < group_tiers_.size()) {
+                for (uint32_t p : group_tiers_[gidx]) {
+                    slot = alloc_or_evict(active_layer_, e, p);
+                    if (slot >= 0) break;
+                }
+            }
+            if (slot < 0) continue;
+            async_load_t* t = start_async_load(slot, active_layer_, e);
+            if (!t) {
+                dir_->transition(active_layer_, e,
+                                 subpool_of_slot(slot) ? subpool_of_slot(slot)->pool : 0,
+                                 EXPERT_ABSENT, SLOT_UNASSIGNED);
+                break;
+            }
+            served = true;
+        }
     }
     (void)served;
     return true;
@@ -1671,10 +1748,19 @@ bool expert_scheduler::promote_expert_nine(uint32_t layer, uint32_t expert, uint
 void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                                             const uint16_t* cur_experts, uint16_t n_cur) {
     if (!prefetch_enabled_.load(std::memory_order_relaxed)) return;
-    if (active_present_) return; // demand misses strictly preempt speculative prefetch
     if (!topo_ || topo_->n_layer < 2) return;
 
     const uint32_t B = std::max<uint32_t>(1u, n_t);
+    const uint32_t total_dio_if_pre = dio_in_flight_.load(std::memory_order_relaxed);
+    const uint32_t pf_cap_base = ssd_pf_cap_.load(std::memory_order_relaxed);
+    const uint32_t prefill_cap_max = std::max<uint32_t>(32u, std::min<uint32_t>(64u, max_in_flight_ / 4u));
+    const uint32_t pf_cap = (B >= 16) ? std::max<uint32_t>(pf_cap_base, prefill_cap_max) : pf_cap_base;
+    // Demand misses preempt speculative prefetch, EXCEPT during large-batch prefill's
+    // tail-wait phase when all demand misses are already in flight and QD has drained.
+    const bool tail_mode = active_present_ && (B >= 16) &&
+                           !active_has_unsubmitted_absent() && (total_dio_if_pre < pf_cap);
+    if (active_present_ && !tail_mode) return;
+
     const double t_layer_ns = std::max(100'000.0, estimate_layer_ns(B));
     const double t_ssd_raw  = ssd_lat_ema_ns_.load(std::memory_order_relaxed);
     const double t_ssd_ns   = (t_ssd_raw > 0.0) ? t_ssd_raw : 10'000'000.0;
@@ -1686,8 +1772,8 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
     const double uniform_p = static_cast<double>(std::max<uint32_t>(1u, topo_->n_expert_used))
                            / static_cast<double>(std::max<uint32_t>(1u, topo_->n_expert));
 
-    // Path A: fast inter-device promotion (RAM -> VRAM, d = 1)
-    {
+    // Path A: fast inter-device promotion (RAM -> VRAM, d = 1; skip during active tail)
+    if (!active_present_) {
         const uint32_t next_layer = (cur_layer + 1) % topo_->n_layer;
         const uint32_t gidx = group_of(next_layer);
         if (gidx < group_tiers_.size() && group_tiers_[gidx].size() >= 2) {
@@ -1751,7 +1837,6 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
     }
 
     // Path B: SSD -> LLC async DIO prefetch across d = 1..D_ssd
-    const uint32_t pf_cap = ssd_pf_cap_.load(std::memory_order_relaxed);
     if (dio_prefetch_in_flight_ >= pf_cap) return;
     if (load_free_.size() <= 8) return; // keep headroom for demand misses
     const uint32_t total_dio_if = dio_in_flight_.load(std::memory_order_relaxed);
@@ -1767,22 +1852,34 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
     const double admit_margin = (eff_ratio < 1.35) ? 1.08
                               : (eff_ratio > 1.55) ? 1.25 : 1.15;
 
+    const uint32_t cap_headroom = (total_dio_if < pf_cap)
+        ? std::min<uint32_t>(pf_cap - dio_prefetch_in_flight_, pf_cap - total_dio_if)
+        : 0u;
     const uint32_t avail_slots = std::min<uint32_t>(
-        pf_cap - dio_prefetch_in_flight_,
+        cap_headroom,
         static_cast<uint32_t>(load_free_.size() - 8));
     if (avail_slots == 0) return;
 
-    static constexpr uint32_t MAX_SSD_CAND = 48;
+    static constexpr uint32_t MAX_SSD_CAND = 64;
     const uint32_t k_max = std::min<uint32_t>(avail_slots, MAX_SSD_CAND);
-    struct ssd_cand_t { uint32_t layer; uint32_t expert; uint32_t pool; double val; };
+    struct ssd_cand_t {
+        uint32_t layer; uint32_t expert; uint32_t pool; double val;
+        uint32_t shard; uint64_t off;
+    };
     ssd_cand_t cands[MAX_SSD_CAND];
     uint32_t n_cands = 0;
 
+    const double sole_cost = sole_miss_cost();
     const double k_used = static_cast<double>(std::max<uint32_t>(1u, topo_->n_expert_used));
+    // Multi-hop Markov chain state for d = 1..3 (zero extra storage, reuses MRK1)
+    static constexpr uint32_t CHAIN_K = 8;
+    const uint32_t chain_limit = std::min<uint32_t>(CHAIN_K, std::max<uint32_t>(1u, topo_->n_expert_used));
+    uint16_t chain_exp[CHAIN_K] = {};
+    uint32_t chain_n = 0;
     for (uint32_t d = 1; d <= D_ssd; ++d) {
         const uint32_t L = (cur_layer + d) % topo_->n_layer;
         const uint32_t gidx = group_of(L);
-        if (gidx >= group_tiers_.size() || group_tiers_[gidx].empty()) continue;
+        if (gidx >= group_tiers_.size() || group_tiers_[gidx].empty()) { chain_n = 0; continue; }
         const uint32_t dst_pool = group_tiers_[gidx].back();
         const double dist_denom = 1.0 + 0.05 * static_cast<double>(d);
 
@@ -1798,20 +1895,57 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
         }
 
         // Normalize raw Markov co-occurrence counts into proper per-token probabilities [0, 1]
-        // for d=1 when B <= 8, with Bayesian shrinkage toward EST1+EMA when counts are sparse.
+        // across d = 1..3 when B <= 8 (chained via top-K predicted experts), with hop-attenuated
+        // Bayesian shrinkage toward EST1+EMA when counts are sparse.
+        const uint16_t* mk_src = (d == 1) ? cur_experts : chain_exp;
+        const uint32_t  mk_src_n = (d == 1) ? static_cast<uint32_t>(n_cur) : chain_n;
+        const bool use_mk = (d <= 3 && L > 0 && B <= 8 && mk_src_n > 0 && topo_->n_expert <= 1024);
         double mk_sum = 0.0;
-        const bool use_mk = (d == 1 && B <= 8 && n_cur > 0 && topo_->n_expert <= 1024);
         double mk_raw[1024];
         if (use_mk) {
             for (uint32_t e = 0; e < topo_->n_expert; ++e) {
-                const double s = stats_.score_next_layer_markov(L, cur_experts, n_cur, e);
+                const double s = stats_.score_next_layer_markov(L, mk_src, mk_src_n, e);
                 mk_raw[e] = s;
                 mk_sum += s;
             }
         }
-        const double w_mk = use_mk ? (mk_sum / (mk_sum + 4.0 * k_used)) : 0.0;
+        const double hop_decay = (d == 1) ? 1.0 : (d == 2) ? 0.65 : 0.40;
+        const double w_mk = use_mk ? ((mk_sum / (mk_sum + 4.0 * k_used)) * hop_decay) : 0.0;
+
+        uint16_t next_chain_e[CHAIN_K] = {};
+        double   next_chain_p[CHAIN_K] = {};
+        uint32_t next_chain_n = 0;
+        const bool track_chain = (B <= 8 && d < 3 && d < D_ssd);
 
         for (uint32_t e = 0; e < topo_->n_expert; ++e) {
+            const double p_base = stats_.get_combined_prob(L, e);
+            double p_tok = p_base;
+            if (use_mk && mk_sum > 0.0) {
+                const double p_mk = std::min(1.0, k_used * mk_raw[e] / mk_sum);
+                p_tok = w_mk * p_mk + (1.0 - w_mk) * p_base;
+            }
+            if (track_chain && p_tok > 0.0) {
+                if (next_chain_n < chain_limit) {
+                    uint32_t pos = next_chain_n++;
+                    while (pos > 0 && p_tok > next_chain_p[pos - 1]) {
+                        next_chain_p[pos] = next_chain_p[pos - 1];
+                        next_chain_e[pos] = next_chain_e[pos - 1];
+                        --pos;
+                    }
+                    next_chain_p[pos] = p_tok;
+                    next_chain_e[pos] = static_cast<uint16_t>(e);
+                } else if (p_tok > next_chain_p[chain_limit - 1]) {
+                    uint32_t pos = chain_limit - 1;
+                    while (pos > 0 && p_tok > next_chain_p[pos - 1]) {
+                        next_chain_p[pos] = next_chain_p[pos - 1];
+                        next_chain_e[pos] = next_chain_e[pos - 1];
+                        --pos;
+                    }
+                    next_chain_p[pos] = p_tok;
+                    next_chain_e[pos] = static_cast<uint16_t>(e);
+                }
+            }
+
             bool present_anywhere = false;
             for (uint32_t tp : group_tiers_[gidx]) {
                 const expert_state st = dir_->state(L, e, tp);
@@ -1822,12 +1956,6 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
             }
             if (present_anywhere) continue;
 
-            const double p_base = stats_.get_combined_prob(L, e);
-            double p_tok = p_base;
-            if (use_mk && mk_sum > 0.0) {
-                const double p_mk = std::min(1.0, k_used * mk_raw[e] / mk_sum);
-                p_tok = w_mk * p_mk + (1.0 - w_mk) * p_base;
-            }
             if (p_tok <= 0.0 && B >= 16) {
                 p_tok = uniform_p; // cold-start streaming prior for prefill batches
             }
@@ -1836,7 +1964,7 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
             const double p_use = (B == 1) ? std::min(p_tok, 1.0)
                 : (1.0 - std::pow(1.0 - std::min(p_tok, 0.999), static_cast<double>(B)));
             if (p_use < eff_min_prob) continue;
-            const double val = (p_use * 4.0) / dist_denom;
+            const double val = (p_use * sole_cost) / dist_denom;
 
             if (n_cands < k_max) {
                 uint32_t pos = n_cands++;
@@ -1844,16 +1972,30 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                     cands[pos] = cands[pos - 1];
                     --pos;
                 }
-                cands[pos] = { L, e, dst_pool, val };
+                cands[pos] = { L, e, dst_pool, val, 0u, 0ull };
             } else if (val > cands[k_max - 1].val) {
                 uint32_t pos = k_max - 1;
                 while (pos > 0 && val > cands[pos - 1].val) {
                     cands[pos] = cands[pos - 1];
                     --pos;
                 }
-                cands[pos] = { L, e, dst_pool, val };
+                cands[pos] = { L, e, dst_pool, val, 0u, 0ull };
             }
         }
+        chain_n = next_chain_n;
+        for (uint32_t ci = 0; ci < chain_n; ++ci) chain_exp[ci] = next_chain_e[ci];
+    }
+
+    // Elevator-sort selected top-value prefetch candidates by (shard, file_offset)
+    if (n_cands > 1) {
+        for (uint32_t i = 0; i < n_cands; ++i) {
+            const auto dk = expert_disk_key(cands[i].layer, cands[i].expert);
+            cands[i].shard = dk.first;
+            cands[i].off   = dk.second;
+        }
+        std::sort(cands, cands + n_cands, [](const ssd_cand_t& a, const ssd_cand_t& b) {
+            return (a.shard != b.shard) ? (a.shard < b.shard) : (a.off < b.off);
+        });
     }
 
     for (uint32_t i = 0; i < n_cands; ++i) {
@@ -1880,11 +2022,13 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
 }
 
 void expert_scheduler::refill_prefetch() {
-    if (!has_last_pf_ctx_ || active_present_) return;
+    if (!has_last_pf_ctx_) return;
     if (last_pf_nt_ < 16) return; // continuous streaming refill is for compute-bound prefill layers
     if (!prefetch_enabled_.load(std::memory_order_relaxed)) return;
-    const uint32_t pf_cap = ssd_pf_cap_.load(std::memory_order_relaxed);
-    if (dio_prefetch_in_flight_ > pf_cap / 2u) return;
+    if (active_present_ && active_has_unsubmitted_absent()) return;
+    const uint32_t prefill_cap_max = std::max<uint32_t>(32u, std::min<uint32_t>(64u, max_in_flight_ / 4u));
+    const uint32_t eff_cap = std::max<uint32_t>(ssd_pf_cap_.load(std::memory_order_relaxed), prefill_cap_max);
+    if (dio_prefetch_in_flight_ >= (eff_cap * 3u) / 4u) return;
     const uint64_t now = tsc_now();
     const uint64_t win_ns = std::max<uint64_t>(2'000'000'000ULL,
         static_cast<uint64_t>(3.0 * estimate_layer_ns(last_pf_nt_)));

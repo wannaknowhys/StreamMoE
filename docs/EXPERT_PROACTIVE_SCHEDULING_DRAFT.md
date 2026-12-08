@@ -785,6 +785,22 @@ Phase 1 按以下五条统一闭环：
    - 生产者（`pin_layer` 提交请求、`publish_layer_ids` / `publish_layer_timing` 推送遥测、`move_worker` 完成）递增 `wake_epoch_` 并调用 `WakeByAddressSingle` / `futex_wake`。
    - `worker_loop` 策略：有在途 DIO 时走 `dio->wait_events(..., timeout_ms=1)` 让 IOCP/io_uring 微秒级唤醒；有活跃推理（最近有请求/遥测或 `active_present_` / `moves_in_flight_ > 0`）时短自旋/让出 CPU，不调用 `sleep_for(1ms)`；仅在连续无任何推理与 IO 活动超过空闲窗口（如 20–50ms）后，才挂起在 `WaitOnAddress` / `futex`，实现推理期零抖动、空闲期 0% CPU。
 
+### 3.13 Phase 1.5 非 v3 文件格式优化方向（2026-12-08）
+
+在 `DeepSeek-V4-Flash-0731` 上落地 §3.12 并修复“Prefill demand miss 突发导致 BBR `ssd_ratio > 1.80` 空载自锁”后（`84cde40`），2728-token Prefill 预取从 `139/276` 提升至 `5529/7043 (78.5%)`，`stall` 从 `131.2s` 降至 `97.3s`（+13.3% 提速），但剩余瓶颈依然清晰（Prefill：`97.3s` stall + `121.2s` CPU 计算；Decode：`33.9s` stall；SSD 有效带宽仅 ~0.8 GB/s）。在不依赖 v3 离线文件转换的前提下，记录以下 5 个高收益方向：
+
+1. **Demand Miss 长尾期预取 + Prefill 预取并发放宽（本轮落地）**：
+   - 当 `active_present_ == true` 但当前层所有缺失专家均已提交（无未提交 ABSENT 项）且 `dio_in_flight_` 已回落至长尾低队列深度时，允许提前发射 `L+1` 预取，吃掉长尾等待期。
+   - 大 batch（`B >= 16`）下将预取并发上限 `pf_cap` 放宽至 `min(64, max_in_flight_/4)`、`MAX_SSD_CAND = 64`，并将 `refill_prefetch()` 补充水位放宽至 `75%` 满，充分压满 850ms 计算窗口内的 NVMe 带宽。
+2. **内存侧 DIO 批量电梯排序（本轮落地）**：
+   - 在 `accept_requests()` 与 `maybe_prefetch_ahead()` 批量提交异步 DIO 之前，将待读专家按 `(shard_idx, file_read_start)` 升序排序后提交。无需转换 GGUF 文件格式即可减少 NVMe 跨区随机跳读与队列尾延迟，并提升相邻专家触发硬件预读的概率。
+3. **$d \ge 2$ 多跳 Markov 链式预测（本轮落地）**：
+   - 复用现有 `MRK1` 持久化转移表（零额外存储），在 `B <= 8` 时用 $d=1$ 预测出的 Top-$K$ 专家作为输入，链式查询 $L+1 \to L+2$ 与 $L+2 \to L+3$ 的转移计数，并按跳数衰减贝叶斯权重（`1.0 / 0.65 / 0.40`）与静态频率融合，提升深视界（$d=2..3$）预取命中率、降低 `waste`。
+4. **基于实测 `T_ssd / T_dma` 的动态 `miss_cost` 定价（本轮落地）**：
+   - 在 `drain_moves()` 中实时维护设备搬运延迟 EMA（`dma_lat_ema_ns_`），用 `clamp(T_ssd / T_dma, 2.0, 16.0)` 替代 `alloc_or_evict()` 与 `maybe_prefetch_ahead()` 中的硬编码 `4.0`，使独占专家与多副本专家的驱逐价值比随真实硬件延迟自动校准。
+5. **Prefill 大 Batch 机会性 P100 + CPU 异构计算拆分（后续规划）**：
+   - 当 Prefill `stall` 被进一步压低后，超过一半耗时来自纯 CPU MoE 矩阵乘（`dev=0`），而 P100 在 Attention 结束后空闲。后续可针对大 batch（如 `B >= 128`）利用 VRAM 剩余显存，将高 token 数专家机会性异步 HtoD 到 P100 并行计算、CPU 分担剩余专家，直接压缩计算侧耗时。
+
 ## 4. 我的理解与看法
 
 ### 4.1 我理解你真正想要的是什么

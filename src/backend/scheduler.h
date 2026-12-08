@@ -464,6 +464,12 @@ private:
     void active_finish();
     // Clear the active-slot bookkeeping (shared tail of active_finish/active_fail).
     void active_clear_state();
+    // True when active_present_ still has ABSENT experts not yet submitted for IO/move.
+    bool active_has_unsubmitted_absent() const;
+    // Dynamic miss_cost for sole-copy experts priced by measured T_ssd / T_dma ratio.
+    double sole_miss_cost() const;
+    // Minimum (shard_idx, file_read_start) across an expert's read plan for DIO elevator sorting.
+    std::pair<uint32_t, uint64_t> expert_disk_key(uint32_t layer, uint32_t expert) const;
 
     // ---- exit-time leak check (STREAM_MOE_TEMP / dbg tag only) ----
     // Called from ~expert_scheduler (after stop(), before pool free) to audit
@@ -629,6 +635,7 @@ private:
     uint32_t                dio_prefetch_in_flight_ = 0;
     std::atomic<double>     ssd_lat_base_ns_{0.0};
     std::atomic<double>     ssd_lat_ema_ns_{0.0};
+    std::atomic<double>     dma_lat_ema_ns_{0.0};
     std::atomic<double>     ssd_bw_gbps_{0.0};
     std::atomic<uint32_t>   ssd_pf_cap_{8};
     uint32_t                ssd_pf_max_cap_ = 32;
