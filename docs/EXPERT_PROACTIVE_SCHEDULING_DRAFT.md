@@ -23,6 +23,15 @@
 > Q15 改为**按 B 自适应、无硬切换**（§3.9）；新增“按链路分视界”（§3.5：交换 lag 与 SSD 读 lag 各有各的提前层数）；
 > Q16 并入设计：副本选择 = 计算分配，按设备算力比例分摊，prefill 多设备分摊、decode 倾向单设备，
 > 由同一个层耗时最小化自然长出（§3.11）。
+> 修订 2026-12-08：同步已落地底座与 Phase 1 全面动态 Profile + 机会性激进跑定案。
+> 已在 `main` 落地：EST2 容器（`FREQ` + `MRK1` 持久化）、`telemetry_ring`（`TELEMETRY_LAYER_IDS` +
+> `TELEMETRY_LAYER_TIMING`）、在线跨层 Markov、NINE 边际估值驱逐、`RAM→VRAM` d=1 预取与浪费率护栏。
+> 新定案（§3.12）：(1) 取消 `n_t == 1` 硬开关，所有 batch 大小 `B`（decode / 投机验证 / prefill）
+> 统一按 `T_layer(B)` 与 `p_use = 1 − (1 − p_token)^B` 触发跨层预取，并在任意 `B` 下按 token 精确对齐更新 Markov；
+> (2) 开放 `SSD → RAM/VRAM` 跨层异步预读（不再限于双池 `RAM→VRAM` 晋升）；
+> (3) 消费现有 `req/dio/done_tsc` 建立分链路 `T_io_base / T_io_cur / BW_cur`，以 BBR 式 lag 拐点控并发
+> （低载激进推高 `pf_inflight_cap` 逼近带宽墙、拐点甜点区保持、刚性 miss 立即让位）+ 收益密度准入防洗池；
+> (4) `worker_loop` 改为事件驱动唤醒（`WaitOnAddress`/`futex` + IOCP `wait_events`），仅完全无推理任务时休眠。
 > 文档纪律（用户 2026-12-03 13:27 定）：**定案前只写中文、只 commit 不 push**；定案后再 push 并补英文版。
 > 来源：Yusu 2026-11-24 的设想，由 Muse 整理成文。原文设想见 §2；§3 是把设想形式化后的版本，
 > 其中凡是原文没说死、由我补上的地方都标了 `[推断]` 或列进 §6 的待定问题，不要当成已定结论读。
@@ -747,6 +756,35 @@ decode 倾向单设备，则副本应集中在 C1 设备上。两者冲突时由
 
 **范围说明。**这一节只定设计方向；改 `scan()` 本身仍是单独的一步落地（§7），不在接 ids 通道那一步里顺手做。
 
+### 3.12 全面动态 Profile 与机会性激进跑：Phase 1 落地规范（2026-12-08）
+
+对照实测（`DeepSeek-V4-Flash-0731`，纯 RAM 专家池 + `dspark` 投机解码），此前虽然已落地 EST2（`FREQ` + `MRK1`）、`telemetry_ring`、NINE 边际估值逐出与 `RAM→VRAM` 晋升预取，但仍出现 `pref=0/0`、`SSD stall 63%`、`有效带宽 1.03–1.22 GB/s`。根因有四：(1) 预取仅做 `RAM→VRAM` 晋升、从未发 `SSD→RAM/VRAM` 预读；(2) `if (hdr.n_t == 1)` 硬开关把投机验证（`n_t=2..8`）与 prefill 全部排除出预取与 Markov 更新；(3) `req/dio/done_tsc` 与 `TELEMETRY_LAYER_TIMING` 未回流到任何决策；(4) `worker_loop` 空闲 `sleep_for(1ms)` 在 Windows 默认时钟粒度下可能引入数 ms 唤醒抖动。
+
+Phase 1 按以下五条统一闭环：
+
+1. **去掉 `n_t == 1` 硬开关，`B = hdr.n_t` 统一驱动滞后模型与概率**：
+   - 层耗时在线建模：`T_layer(B) = F_layer + V_layer · B`（从 `TELEMETRY_LAYER_TIMING` 按 `n_t` 在线递推更新，冷启动退回最近实测值）。
+   - 任意 batch 大小 `B` 均参与预取：对候选专家算 `p_use(e) = 1 − (1 − p_token(e))^B`。`B=1` 退化为单 token 概率，`B=2..8`（投机验证）自然放宽命中估计，大 `B`（prefill）自然趋近 1.0 退化为下一层流式预读。
+   - **任意 `B` 均更新跨层 Markov（零跨 token 噪声）**：在 `exec_moe_closure` 已有每 token 的精确路由 `ids_compact` 时，对每个 token（大 prefill 可限流采样如前 64 个 token）保留上一层该 token 的 top-k，到达本层时只对**同一个 token** 的 `(e_prev, e_cur)` 计入 `MRK1`，既让 prefill / 投机验证快速热身 Markov，又不引入跨 token 笛卡尔积噪声。
+2. **开放 `SSD → RAM/VRAM` 跨层异步预读（与 `RAM → VRAM` 同构）**：
+   - 按链路独立算视界：`D_ssd = clamp(ceil(T_ssd_cur / T_layer(B)), 1, D_cap)`，`D_dma = clamp(ceil(T_dma_cur / T_layer(B)), 1, D_cap)`。
+   - 预取扫描未来 `d = 1..D_ssd` 层：若目标池缺席且下层有副本 → 走 `promote_expert_nine`（`RAM→VRAM`）；若全池缺席（只在磁盘）→ 走 `start_async_load`（标记 `is_prefetch = true`，发到目标池或 LLC），与刚性加载共用同一条 `drain_completions` / `settle_loaded` 管道。
+   - 打分策略：`d = 1` 且 `n_t <= 8` 时用 Markov + EST1/EMA 融合打分；`d >= 2` 或大 `B` 时平滑退回 `p_use(e)`（EST1 + EMA）。
+3. **BBR 式 Lag 拐点机会性并发控制（逼近 NVMe 带宽墙）**：
+   - 在 `drain_completions` / `settle_loaded` 消费现成 `req_tsc / dio_tsc / done_tsc`，分链路维护：
+     - `T_io_base`：低队列深度（`in_flight <= 2`）观测到的空载基线延迟（慢衰减低位）；
+     - `T_io_cur`：当前实时延迟（快 EMA）；
+     - `BW_cur`：滑动窗口内实测吞吐（完成字节 / 时间）。
+   - 控制律：
+     - **激进探测（`T_io_cur < 1.35 · T_io_base`）**：带宽仍有余量，逐步上调 `pf_inflight_cap` 与单层预取预算，把 NVMe 队列吃满；
+     - **拐点甜点保持（`1.35 · T_io_base <= T_io_cur <= 1.80 · T_io_base`）**：已踩到带宽平台边缘、lag 略微抬升但吞吐最大化，锁定 `pf_inflight_cap`；
+     - **刚性优先与拥塞退让（`active_present_` 或 `T_io_cur > 1.80 · T_io_base`）**：当前层存在刚性 miss 时立即暂停新预读，持续过载则回调 `pf_inflight_cap`。
+4. **收益密度准入护栏（防激进预读洗池）**：
+   - 预读调用 `alloc_or_evict` 申请替换 slot 时，必须传入候选价值 `cand_val = p_use(e) · miss_cost / (1 + 0.05 · d)`；只有当 `cand_val > best_victim_val · margin`（默认 `margin = 1.15`）且不驱逐保护域内的层时，才允许驱逐并启动预读；否则放弃该次投机，绝不用低概率远层预读踢掉常驻热专家。
+5. **`worker_loop` 事件驱动唤醒（仅无推理任务时休眠）**：
+   - 生产者（`pin_layer` 提交请求、`publish_layer_ids` / `publish_layer_timing` 推送遥测、`move_worker` 完成）递增 `wake_epoch_` 并调用 `WakeByAddressSingle` / `futex_wake`。
+   - `worker_loop` 策略：有在途 DIO 时走 `dio->wait_events(..., timeout_ms=1)` 让 IOCP/io_uring 微秒级唤醒；有活跃推理（最近有请求/遥测或 `active_present_` / `moves_in_flight_ > 0`）时短自旋/让出 CPU，不调用 `sleep_for(1ms)`；仅在连续无任何推理与 IO 活动超过空闲窗口（如 20–50ms）后，才挂起在 `WaitOnAddress` / `futex`，实现推理期零抖动、空闲期 0% CPU。
+
 ## 4. 我的理解与看法
 
 ### 4.1 我理解你真正想要的是什么
@@ -1087,4 +1125,4 @@ commit/push 一条龙（先单独 commit Phase 1，再 commit Phase 2）。DMA �
 - **pre-gating**：用第 L 层的 hidden 跑第 L+d 层 router，预测那几层的路由（§3.10，待测）。
 
 ---
-*草稿结束（2026-12-03 13:30 修订版；定案前只中文、只 commit 不 push）。下一步等你定剩余小问题，或直接说“先接 ids arena”/“先测 pre-gating”。*
+*草稿结束（2026-12-08 修订版：同步已落地底座并定案 Phase 1 全面动态 Profile + 机会性激进预读规范；定案前只中文、只 commit 不 push）。*
