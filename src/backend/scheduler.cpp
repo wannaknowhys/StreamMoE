@@ -1053,6 +1053,9 @@ void expert_scheduler::active_finish() {
     // done already == target (bumped once per settled B item). Wake exec once.
     if (active_batch_ready_) slot_wake_all(active_batch_ready_);
     active_clear_state();
+    last_pf_tel_tsc_ = tsc_now();
+    last_pf_refill_tsc_ = 0;
+    refill_prefetch();
 }
 
 void expert_scheduler::active_clear_state() {
@@ -1542,9 +1545,9 @@ void expert_scheduler::update_prefetch_guardrail() {
         prefetch_budget_.store(b + 1, std::memory_order_relaxed);
     }
     if (waste_rate > 0.50) {
-        ssd_pf_min_prob_ = std::min(0.70, ssd_pf_min_prob_ + 0.05);
-    } else if (waste_rate < 0.28) {
-        ssd_pf_min_prob_ = std::max(0.08, ssd_pf_min_prob_ - 0.03);
+        ssd_pf_min_prob_ = std::min(0.75, ssd_pf_min_prob_ + 0.05);
+    } else if (waste_rate < 0.25) {
+        ssd_pf_min_prob_ = std::max(0.15, ssd_pf_min_prob_ - 0.03);
     }
     prefetch_win_hits_ = 0;
     prefetch_win_wasted_ = 0;
@@ -1770,17 +1773,15 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
         const uint32_t dst_pool = group_tiers_[gidx].back();
         const double dist_denom = 1.0 + 0.05 * static_cast<double>(d);
 
-        // Low eviction pressure (free slots available) or low SSD load -> lower confidence floor
+        // Low eviction pressure (free slots available) or low SSD load -> gently lower floor
         const bool has_free = pool_has_free_slot(gidx, dst_pool);
         double eff_min_prob = ssd_pf_min_prob_;
-        if (has_free && ssd_ratio < 1.55) {
-            eff_min_prob = std::min(eff_min_prob, 0.05);
-        } else if (ssd_ratio < 1.35) {
-            eff_min_prob = std::min(eff_min_prob, 0.10);
+        if (has_free && ssd_ratio < 1.35) {
+            eff_min_prob = std::min(eff_min_prob, 0.15);
         }
         if (B >= 16 && d == 1) {
-            // Large-batch prefill streams nearly the entire next layer: allow aggressive streaming
-            eff_min_prob = std::min(eff_min_prob, 0.05);
+            // Large-batch prefill streams nearly the entire next layer
+            eff_min_prob = 0.05;
         }
 
         // Normalize raw Markov co-occurrence counts into proper per-token probabilities [0, 1]
@@ -1867,16 +1868,19 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
 
 void expert_scheduler::refill_prefetch() {
     if (!has_last_pf_ctx_ || active_present_) return;
+    if (last_pf_nt_ < 16) return; // continuous streaming refill is for compute-bound prefill layers
     if (!prefetch_enabled_.load(std::memory_order_relaxed)) return;
     const uint32_t pf_cap = ssd_pf_cap_.load(std::memory_order_relaxed);
     if (dio_prefetch_in_flight_ > pf_cap / 2u) return;
     const uint64_t now = tsc_now();
-    if (now < last_pf_tel_tsc_ || tsc_delta_ns(now - last_pf_tel_tsc_) > 500'000'000ULL) {
+    const uint64_t win_ns = std::max<uint64_t>(2'000'000'000ULL,
+        static_cast<uint64_t>(3.0 * estimate_layer_ns(last_pf_nt_)));
+    if (now < last_pf_tel_tsc_ || tsc_delta_ns(now - last_pf_tel_tsc_) > win_ns) {
         return; // inference idle; do not speculate between requests
     }
     if (last_pf_refill_tsc_ > 0 && now >= last_pf_refill_tsc_ &&
         tsc_delta_ns(now - last_pf_refill_tsc_) < 2'000'000ULL) {
-        return; // 2ms cooldown avoids hot spin when no candidates pass guardrail
+        return; // 2ms cooldown avoids hot spin when next layer is already resident
     }
     last_pf_refill_tsc_ = now;
     maybe_prefetch_ahead(last_pf_layer_, last_pf_nt_,
