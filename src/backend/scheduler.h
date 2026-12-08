@@ -634,6 +634,7 @@ private:
     uint64_t                ssd_win_bytes_ = 0;
     uint32_t                ssd_win_done_ = 0;
     uint32_t                ssd_knee_samples_ = 0;
+    double                  ssd_pf_min_prob_ = 0.25;
 
     expert_stats_tracker    stats_;
 };

@@ -1525,6 +1525,11 @@ void expert_scheduler::update_prefetch_guardrail() {
     } else if (waste_rate < 0.25 && b < prefetch_max_budget_) {
         prefetch_budget_.store(b + 1, std::memory_order_relaxed);
     }
+    if (waste_rate > 0.50) {
+        ssd_pf_min_prob_ = std::min(0.75, ssd_pf_min_prob_ + 0.05);
+    } else if (waste_rate < 0.25) {
+        ssd_pf_min_prob_ = std::max(0.15, ssd_pf_min_prob_ - 0.03);
+    }
     prefetch_win_hits_ = 0;
     prefetch_win_wasted_ = 0;
 }
@@ -1735,12 +1740,27 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
     ssd_cand_t cands[MAX_SSD_CAND];
     uint32_t n_cands = 0;
 
+    const double k_used = static_cast<double>(std::max<uint32_t>(1u, topo_->n_expert_used));
     for (uint32_t d = 1; d <= D_ssd; ++d) {
         const uint32_t L = (cur_layer + d) % topo_->n_layer;
         const uint32_t gidx = group_of(L);
         if (gidx >= group_tiers_.size() || group_tiers_[gidx].empty()) continue;
         const uint32_t dst_pool = group_tiers_[gidx].back();
         const double dist_denom = 1.0 + 0.05 * static_cast<double>(d);
+
+        // Normalize raw Markov co-occurrence counts into proper per-token probabilities [0, 1]
+        // for d=1 when B <= 8, with Bayesian shrinkage toward EST1+EMA when counts are sparse.
+        double mk_sum = 0.0;
+        const bool use_mk = (d == 1 && B <= 8 && n_cur > 0 && topo_->n_expert <= 1024);
+        double mk_raw[1024];
+        if (use_mk) {
+            for (uint32_t e = 0; e < topo_->n_expert; ++e) {
+                const double s = stats_.score_next_layer_markov(L, cur_experts, n_cur, e);
+                mk_raw[e] = s;
+                mk_sum += s;
+            }
+        }
+        const double w_mk = use_mk ? (mk_sum / (mk_sum + 4.0 * k_used)) : 0.0;
 
         for (uint32_t e = 0; e < topo_->n_expert; ++e) {
             bool present_anywhere = false;
@@ -1753,19 +1773,21 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
             }
             if (present_anywhere) continue;
 
-            double p_tok = 0.0;
-            if (d == 1 && B <= 8 && n_cur > 0) {
-                p_tok = stats_.score_next_layer_markov(L, cur_experts, n_cur, e);
-            } else {
-                p_tok = stats_.get_combined_prob(L, e);
+            const double p_base = stats_.get_combined_prob(L, e);
+            double p_tok = p_base;
+            if (use_mk && mk_sum > 0.0) {
+                const double p_mk = std::min(1.0, k_used * mk_raw[e] / mk_sum);
+                p_tok = w_mk * p_mk + (1.0 - w_mk) * p_base;
             }
-            if (p_tok <= 0.0 && B >= 4) {
-                p_tok = uniform_p;
+            if (p_tok <= 0.0 && B >= 16) {
+                p_tok = uniform_p; // cold-start streaming prior only for true prefill batches
             }
             if (p_tok <= 0.0) continue;
 
             const double p_use = (B == 1) ? std::min(p_tok, 1.0)
                 : (1.0 - std::pow(1.0 - std::min(p_tok, 0.999), static_cast<double>(B)));
+            // Precision floor: skip low-confidence SSD reads that steal bandwidth from demand misses
+            if (p_use < ssd_pf_min_prob_) continue;
             const double val = (p_use * 4.0) / dist_denom;
 
             if (n_cands < k_max) {
