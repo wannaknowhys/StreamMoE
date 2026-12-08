@@ -383,29 +383,34 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
 
         pool->overrides[0] = { ".*_exps\\.weight", pool->buft };
         int oi = 1;
-        if (pool->topo->incomplete) {
-            // v2-chunk: dense tensors are strip-scattered - route them to a real
-            // dense buft so llama.cpp skips its tensor_info read and route_b
-            // fills them from dense.srcs after load.
+        ggml_backend_buffer_type_t c1 = nullptr;
+        ggml_backend_buffer_type_t c2 = nullptr;
+        if (dense_placement && *dense_placement) {
+            // Take over ALL dense tensors (docs/DEVICE_DENSE_CLOSURE.md SS3.5):
+            // C1 ("blk.*") and C2 (everything else) go to their --dense-placement
+            // device's buft, so every weight is exactly where the plan says.
+            // Applies to both single-file and v2/v3-chunk (route_b_fill_dense
+            // reads strip segments via DIO and uploads via ggml_backend_tensor_set).
+            auto dev_buft = [](const char * dn) -> ggml_backend_buffer_type_t {
+                if (!dn || !*dn || std::strcmp(dn, "CPU") == 0) return nullptr;
+                ggml_backend_dev_t d = ggml_backend_dev_by_name(dn);
+                return d ? ggml_backend_dev_buffer_type(d) : nullptr;
+            };
+            c1 = dev_buft(route_b_dense_device(dense_placement, 0, 1));
+            c2 = dev_buft(route_b_dense_device(dense_placement, 1, 1));
+            if (c1) pool->overrides[oi++] = { "^blk\\.", c1 };
+            if (c2) pool->overrides[oi++] = { "^(?!blk\\.)", c2 };
+        }
+        if (pool->topo->incomplete && (!c1 || !c2)) {
+            // v2/v3-chunk fallback for dense tensors remaining on host/RAM:
+            // route them to dense_buft so llama.cpp skips its tensor_info read
+            // and route_b fills them from dense.srcs after load.
             pool->dense_buft = stream_moe_create_dense_buft();
             if (!pool->dense_buft) {
                 std::fprintf(stderr, "route B: dense buft unavailable\n");
                 return nullptr;
             }
             pool->overrides[oi++] = { "^(?!.*_exps\\.weight)", pool->dense_buft };
-        } else if (dense_placement && *dense_placement) {
-            // Take over ALL dense tensors (docs/DEVICE_DENSE_CLOSURE.md SS3.5):
-            // C1 ("blk.*") and C2 (everything else) go to their --dense-placement
-            // device's buft, so every weight is exactly where the plan says.
-            auto dev_buft = [](const char * dn) -> ggml_backend_buffer_type_t {
-                if (!dn || !*dn || std::strcmp(dn, "CPU") == 0) return nullptr;
-                ggml_backend_dev_t d = ggml_backend_dev_by_name(dn);
-                return d ? ggml_backend_dev_buffer_type(d) : nullptr;
-            };
-            ggml_backend_buffer_type_t c1 = dev_buft(route_b_dense_device(dense_placement, 0, 1));
-            ggml_backend_buffer_type_t c2 = dev_buft(route_b_dense_device(dense_placement, 1, 1));
-            if (c1) pool->overrides[oi++] = { "^blk\\.", c1 };
-            if (c2) pool->overrides[oi++] = { "^(?!blk\\.)", c2 };
         }
 
         std::fprintf(stderr, "route B: expert pool active (model '%s'), %.1f GB cap, %u slots%s\n",
