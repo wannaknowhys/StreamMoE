@@ -1894,9 +1894,9 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                            / static_cast<double>(std::max<uint32_t>(1u, topo_->n_expert));
 
     // Path A: hardware-profiled load-balanced RAM -> VRAM promotion across d = 1..D_dma.
-    // Dual-priority async move_worker ensures demand moves preempt speculative promotions,
-    // so Path A can safely overlap PCIe H2D with SSD stalls during active_present_.
-    {
+    // Keep Path A out of active_present_ SSD demand bursts so host memcpy + PCIe H2D
+    // never contend with NVMe DIO for DDR4/PCIe root-complex bandwidth.
+    if (!active_present_) {
         const uint32_t next_layer_1 = (cur_layer + 1) % topo_->n_layer;
         const uint32_t gidx_1 = group_of(next_layer_1);
         if (gidx_1 < group_tiers_.size() && group_tiers_[gidx_1].size() >= 2) {
