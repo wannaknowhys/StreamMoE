@@ -851,6 +851,15 @@ Phase 1 按以下五条统一闭环：
    - 低频（如每 32 层 1 次）用后端 event 精确采集 GPU kernel 耗时，填补 `CUDA0` / `Vulkan0` 的 `compute_ns_per_tok_mb`，使多卡 + CPU 负载均衡比例精确收敛。
 4. **Decode 投机草稿协同（`dspark` 上 `Vulkan0` + Draft 路由前瞻）**：
    - 将草稿模型迁至 `Vulkan0` 释放 CPU，并在 draft 生成完成后提前向调度器注入前瞻预取信号。
+   - **待测假设（2026-12-08）**：实测 `dspark` 在 `Vulkan0`（RX 590）上反比 5950X CPU 慢（Turn 2 `1.68 t/s` vs `2.13 t/s`），且主模型 `Vulkan0` MoE 实测 `bw_ns_per_mb` 高达 ~285 µs/MB。需排查是否为 **ggml 建图 / 提交开销拖累**，验证**节点直接执行模式（direct node dispatch / 绕过全图构建与调度开销）**在 Vulkan 上是否能显著提速。
+
+### 3.17 v3 单文件与多文件分片软 RAID0（`v3chunk`）端到端验证计划（2026-12-08）
+
+在 Phase 1–4 调度器与 `hw_profile` 闭环完成后，当前 DeepSeek 2728-tok Prefill 仍受限于单盘 NVMe 吞吐（`ssd ≈ 1.09 GB/s`，`stall ≈ 101s`）。下一步验证 v3 格式与跨盘软 RAID0 提速效果：
+
+1. **流程跑通与正确性验证（OLMoE 先行）**：使用 `stream_moe_convert.exe` 将 `olmoe-1b-7b-0924-instruct-q4_k_m.gguf` 分别转为 v3 单文件与 `v3chunk` 多文件分片（含跨盘 `D:` + `N:`），在 `llama-server.exe` 中以确定性采样（`temperature=0`）对比原始 GGUF 输出，确认逐字一致且无损坏。
+2. **中规模异构模型验证（Gemma-4-26B-A4B）**：复验 v3 单文件与 `v3chunk` 在 Gemma（含 C4 `ffn_down_exps.scale` 与异构层）上的转换、加载与输出正确性。
+3. **大规模双盘软 RAID0 实测（DeepSeek-V4-Flash-0731）**：将 ~140 GB 专家按比例拆分至 **D 盘（约一半或略大半）+ N 盘（剩余一半）**，验证双 NVMe 并发异步 DIO 能否突破单盘 `1.09 GB/s` 瓶颈，降低 Prefill / Decode `stall` 并保持输出完全一致。
 
 ## 4. 我的理解与看法
 
