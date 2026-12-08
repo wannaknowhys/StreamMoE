@@ -3057,6 +3057,27 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
 #endif
     }
 
+    // Phase 2 hardware profiling: accumulate per-pool token-expert work and submit timestamps.
+    double hw_cpu_tok_hits = 0.0;
+    double hw_total_tok_hits = 0.0;
+    std::unordered_map<uint32_t, double> hw_dev_tok_hits;
+    std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> hw_dev_submit_t0;
+    for (uint32_t ri = 0; ri < n_rounds; ++ri) {
+        const mix_round_t & r = rounds[ri];
+        if (r.width == 0 || r.n_active == 0) continue;
+        const double hits = static_cast<double>(r.width) * static_cast<double>(r.n_active);
+        hw_total_tok_hits += hits;
+        if (r.pool != 0 && dev_targets.count(r.pool)) {
+            hw_dev_tok_hits[r.pool] += hits;
+        } else {
+            hw_cpu_tok_hits += hits;
+        }
+    }
+    const uint32_t hw_n_exp_total = (c.sched && c.sched->n_experts_total() > 0)
+        ? c.sched->n_experts_total() : 128u;
+    const uint32_t hw_layer_active_exp = std::max<uint32_t>(
+        1u, std::min<uint32_t>(hw_n_exp_total, static_cast<uint32_t>(hw_total_tok_hits)));
+
     // Submit device graphs async (overlap with the CPU graph), run the CPU
     // graph on the calling thread, then converge: sync devices, read each acc_d
     // back via DMA, and fold every target's partial sum into moe_out.
@@ -3091,6 +3112,11 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             if (v > 0) submit_n = v;
         }
 #endif
+        if (c.sched && t.be) {
+            const char * bname = ggml_backend_name(t.be);
+            if (bname && bname[0] != '\0') c.sched->register_pool_device_name(t.pool, bname);
+        }
+        hw_dev_submit_t0[t.pool] = std::chrono::steady_clock::now();
         for (int si = 0; si < submit_n; ++si) {
             if (ggml_backend_graph_compute_async(t.be, t.gf) != GGML_STATUS_SUCCESS) {
                 LOG_ERROR("stream_moe: device graph submit failed pool " << t.pool);
@@ -3113,10 +3139,19 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     static tmr_acc_t g_tsync{ "tail_sync" }, g_tread{ "tail_read" }, g_tfold{ "tail_fold" };
     auto _tt0 = std::chrono::steady_clock::now();
 #endif
-    if (gf_cpu->n_nodes > 0 &&
-        ggml_backend_graph_compute(cpu, gf_cpu) != GGML_STATUS_SUCCESS) {
-        LOG_ERROR("stream_moe: CPU chain graph compute failed L" << layer);
-        return GGML_STATUS_FAILED;
+    if (gf_cpu->n_nodes > 0) {
+        const auto hw_cpu_t0 = std::chrono::steady_clock::now();
+        if (ggml_backend_graph_compute(cpu, gf_cpu) != GGML_STATUS_SUCCESS) {
+            LOG_ERROR("stream_moe: CPU chain graph compute failed L" << layer);
+            return GGML_STATUS_FAILED;
+        }
+        if (c.sched && hw_cpu_tok_hits > 0.0 && hw_total_tok_hits > 0.0) {
+            const double cpu_ns = std::chrono::duration<double, std::nano>(
+                std::chrono::steady_clock::now() - hw_cpu_t0).count();
+            const uint32_t cpu_n_exp = std::max<uint32_t>(1u, static_cast<uint32_t>(
+                std::round(static_cast<double>(hw_layer_active_exp) * (hw_cpu_tok_hits / hw_total_tok_hits))));
+            c.sched->record_compute_sample(0, cpu_ns, cpu_n_exp, hw_cpu_tok_hits, layer, false);
+        }
     }
     if (cpu_result && !moe_out_host && moe_out) {
         tensor_write_host(moe_out, cpu_result->data, 0, (size_t)(c.d_out * c.n_t) * sizeof(float));
@@ -3139,7 +3174,21 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         }
         _tt0 = std::chrono::steady_clock::now();
 #endif
+        const auto hw_sync_t0 = std::chrono::steady_clock::now();
         ggml_backend_synchronize(t.be);
+        if (c.sched && hw_total_tok_hits > 0.0) {
+            const auto hw_sync_t1 = std::chrono::steady_clock::now();
+            auto it_sub = hw_dev_submit_t0.find(t.pool);
+            auto it_hit = hw_dev_tok_hits.find(t.pool);
+            if (it_sub != hw_dev_submit_t0.end() && it_hit != hw_dev_tok_hits.end() && it_hit->second > 0.0) {
+                const double sync_wait_ns = std::chrono::duration<double, std::nano>(hw_sync_t1 - hw_sync_t0).count();
+                const double dev_wall_ns  = std::chrono::duration<double, std::nano>(hw_sync_t1 - it_sub->second).count();
+                const bool exact_sample   = (gf_cpu->n_nodes == 0) || (sync_wait_ns >= 200'000.0);
+                const uint32_t dev_n_exp  = std::max<uint32_t>(1u, static_cast<uint32_t>(
+                    std::round(static_cast<double>(hw_layer_active_exp) * (it_hit->second / hw_total_tok_hits))));
+                c.sched->record_compute_sample(t.pool, dev_wall_ns, dev_n_exp, it_hit->second, layer, !exact_sample);
+            }
+        }
 #ifdef STREAM_MOE_TEMP
         { g_tsync.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _tt0).count(); g_tsync.n++; _tt0 = std::chrono::steady_clock::now(); }
 #endif

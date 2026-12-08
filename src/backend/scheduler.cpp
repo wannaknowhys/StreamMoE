@@ -587,6 +587,11 @@ void expert_scheduler::drain_moves() {
                 const double prev_dma = dma_lat_ema_ns_.load(std::memory_order_relaxed);
                 dma_lat_ema_ns_.store(prev_dma == 0.0 ? m_ns : (prev_dma * 0.85 + m_ns * 0.15),
                                       std::memory_order_relaxed);
+                if (t.dst_pool != 0) {
+                    const uint32_t mg = group_of(t.layer);
+                    const double exp_mb = (mg != static_cast<uint32_t>(-1)) ? group_expert_mb(mg) : 12.0;
+                    hw_profile_store::instance().record_dma_h2d(pool_device_name(t.dst_pool), m_ns, exp_mb);
+                }
             }
             // dst slot: IO_INFLIGHT (reserved at submit) -> READY; dir entry lands.
             slots_[t.dst_slot].mark_ready();
@@ -616,6 +621,7 @@ void expert_scheduler::start() {
         move_stop_.store(false, std::memory_order_relaxed);
         move_thread_ = std::thread(&expert_scheduler::move_worker_main, this);
     }
+    hw_profile_store::instance().load_once();
     global_expert_scheduler::instance().register_scheduler(this);
 }
 
@@ -652,6 +658,7 @@ void expert_scheduler::stop() {
     }
     drain_telemetry();
     stats_.flush();
+    hw_profile_store::instance().flush();
 }
 
 void expert_scheduler::clear_directory(uint32_t layer, uint32_t expert) {
@@ -671,6 +678,50 @@ bool expert_scheduler::pool_has_free_slot(uint32_t gidx, uint32_t pool) const {
         }
     }
     return false;
+}
+
+uint32_t expert_scheduler::pool_slot_count(uint32_t gidx, uint32_t pool) const {
+    uint32_t total = 0;
+    for (const auto& sp : subpools_) {
+        if (sp.group == gidx && sp.pool == pool) total += sp.n_slots;
+    }
+    return total;
+}
+
+double expert_scheduler::group_expert_mb(uint32_t gidx) const {
+    for (const auto& sp : subpools_) {
+        if (sp.group == gidx && sp.expert_size > 0) {
+            return static_cast<double>(sp.expert_size) / (1024.0 * 1024.0);
+        }
+    }
+    return 12.0;
+}
+
+void expert_scheduler::register_pool_device_name(uint32_t pool, const std::string& dev_name) {
+    if (dev_name.empty()) return;
+    std::lock_guard<std::mutex> lk(pool_names_mtx_);
+    auto it = pool_dev_names_.find(pool);
+    if (it == pool_dev_names_.end() || it->second != dev_name) {
+        pool_dev_names_[pool] = dev_name;
+    }
+}
+
+std::string expert_scheduler::pool_device_name(uint32_t pool) const {
+    if (pool == 0) return "CPU";
+    std::lock_guard<std::mutex> lk(pool_names_mtx_);
+    auto it = pool_dev_names_.find(pool);
+    if (it != pool_dev_names_.end() && !it->second.empty()) return it->second;
+    return "DEV" + std::to_string(pool);
+}
+
+void expert_scheduler::record_compute_sample(uint32_t pool, double time_ns,
+                                             uint32_t n_experts, double total_tok_hits,
+                                             uint32_t layer, bool upper_bound_only) {
+    if (time_ns <= 1000.0 || n_experts == 0) return;
+    const uint32_t gidx = group_of(layer);
+    const double exp_mb = (gidx != static_cast<uint32_t>(-1)) ? group_expert_mb(gidx) : 12.0;
+    hw_profile_store::instance().record_compute(
+        pool_device_name(pool), time_ns, exp_mb, n_experts, total_tok_hits, upper_bound_only);
 }
 
 int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool,
@@ -1755,12 +1806,6 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
     const uint32_t pf_cap_base = ssd_pf_cap_.load(std::memory_order_relaxed);
     const uint32_t prefill_cap_max = std::max<uint32_t>(32u, std::min<uint32_t>(64u, max_in_flight_ / 4u));
     const uint32_t pf_cap = (B >= 16) ? std::max<uint32_t>(pf_cap_base, prefill_cap_max) : pf_cap_base;
-    // Demand misses preempt speculative prefetch, EXCEPT during large-batch prefill's
-    // tail-wait phase when all demand misses are already in flight and QD has drained.
-    const bool tail_mode = active_present_ && (B >= 16) &&
-                           !active_has_unsubmitted_absent() && (total_dio_if_pre < pf_cap);
-    if (active_present_ && !tail_mode) return;
-
     const double t_layer_ns = std::max(100'000.0, estimate_layer_ns(B));
     const double t_ssd_raw  = ssd_lat_ema_ns_.load(std::memory_order_relaxed);
     const double t_ssd_ns   = (t_ssd_raw > 0.0) ? t_ssd_raw : 10'000'000.0;
@@ -1772,69 +1817,137 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
     const double uniform_p = static_cast<double>(std::max<uint32_t>(1u, topo_->n_expert_used))
                            / static_cast<double>(std::max<uint32_t>(1u, topo_->n_expert));
 
-    // Path A: fast inter-device promotion (RAM -> VRAM, d = 1; skip during active tail)
-    if (!active_present_) {
-        const uint32_t next_layer = (cur_layer + 1) % topo_->n_layer;
-        const uint32_t gidx = group_of(next_layer);
-        if (gidx < group_tiers_.size() && group_tiers_[gidx].size() >= 2) {
-            const uint32_t dst_pool = group_tiers_[gidx][0];
+    // Path A: hardware-profiled load-balanced RAM -> VRAM promotion across d = 1..D_dma.
+    // Runs both when idle and during active_present_ SSD stalls (PCIe H2D does not contend with NVMe DIO).
+    {
+        const uint32_t next_layer_1 = (cur_layer + 1) % topo_->n_layer;
+        const uint32_t gidx_1 = group_of(next_layer_1);
+        if (gidx_1 < group_tiers_.size() && group_tiers_[gidx_1].size() >= 2) {
+            const uint32_t dst_pool_1 = group_tiers_[gidx_1][0];
+            const uint32_t vram_slots = pool_slot_count(gidx_1, dst_pool_1);
+            const double   exp_mb     = group_expert_mb(gidx_1);
+            const uint32_t n_exp_used = std::max<uint32_t>(1u, topo_->n_expert_used);
+            const uint32_t expected_active = std::min<uint32_t>(topo_->n_expert, B * n_exp_used);
+            const double   avg_tok_per_exp = std::max(1.0,
+                static_cast<double>(B * n_exp_used) / static_cast<double>(std::max<uint32_t>(1u, expected_active)));
+
+            const std::string dev_name = pool_device_name(dst_pool_1);
+            const double r_gpu = hw_profile_store::instance().optimal_dev_work_share(
+                dev_name, exp_mb, avg_tok_per_exp);
+            const uint32_t target_gpu_exp = std::max<uint32_t>(1u, std::min<uint32_t>(
+                vram_slots, static_cast<uint32_t>(std::ceil(r_gpu * static_cast<double>(expected_active)))));
+
+            const double t_dma_raw = dma_lat_ema_ns_.load(std::memory_order_relaxed);
+            const double t_dma_ns  = (t_dma_raw > 0.0) ? t_dma_raw
+                : hw_profile_store::instance().predict_dma_ns(dev_name, exp_mb);
+            const uint32_t d_dma_time = static_cast<uint32_t>(
+                std::ceil((static_cast<double>(target_gpu_exp) * t_dma_ns * 0.5) / t_layer_ns));
+            const uint32_t d_dma_cap  = std::max<uint32_t>(1u, std::min<uint32_t>(
+                4u, vram_slots / std::max<uint32_t>(1u, target_gpu_exp)));
+            const uint32_t D_dma = std::max<uint32_t>(1u, std::min<uint32_t>(d_dma_time, d_dma_cap));
+
             const uint32_t budget = prefetch_budget_.load(std::memory_order_relaxed);
-            const uint32_t max_move_if = std::max<uint32_t>(4u, prefetch_max_budget_);
+            const uint32_t prefill_move_if = std::min<uint32_t>(32u, std::max<uint32_t>(8u, vram_slots / 4u));
+            const uint32_t max_move_if = (B >= 16)
+                ? std::max<uint32_t>(prefetch_max_budget_, prefill_move_if)
+                : std::max<uint32_t>(4u, prefetch_max_budget_);
+
             if (budget > 0 && moves_in_flight_.load(std::memory_order_relaxed) < max_move_if) {
-                static constexpr uint32_t MAX_PF_BATCH = 32;
-                const uint32_t k = std::min<uint32_t>(budget, MAX_PF_BATCH);
-                uint32_t top_e[MAX_PF_BATCH];
-                double   top_s[MAX_PF_BATCH];
-                uint32_t n_cand = 0;
+                static constexpr uint32_t MAX_PF_BATCH = 64;
+                const uint32_t k_lim = (B >= 16)
+                    ? std::min<uint32_t>(MAX_PF_BATCH, std::max<uint32_t>(budget, prefill_move_if))
+                    : std::min<uint32_t>(budget, 32u);
 
-                for (uint32_t e = 0; e < topo_->n_expert; ++e) {
-                    const expert_state dst_st = dir_->state(next_layer, e, dst_pool);
-                    if (dst_st == EXPERT_READY || dst_st == EXPERT_LOADING || dst_st == EXPERT_MOVING_IN) continue;
-                    bool in_lower = false;
-                    for (uint32_t lp = next_tier_pool(gidx, dst_pool); lp != UINT32_MAX; lp = next_tier_pool(gidx, lp)) {
-                        if (dir_->find(next_layer, e, lp) != SLOT_UNASSIGNED) { in_lower = true; break; }
-                    }
-                    if (!in_lower) continue;
-
-                    double p_tok = (B <= 8 && n_cur > 0)
-                        ? stats_.score_next_layer_markov(next_layer, cur_experts, n_cur, e)
-                        : stats_.get_combined_prob(next_layer, e);
-                    if (p_tok <= 0.0 && B >= 8) p_tok = uniform_p;
-                    if (p_tok <= 0.0) continue;
-                    const double p_use = (B == 1) ? p_tok
-                        : (1.0 - std::pow(1.0 - std::min(p_tok, 0.999), static_cast<double>(B)));
-
-                    if (n_cand < k) {
-                        uint32_t pos = n_cand++;
-                        while (pos > 0 && p_use > top_s[pos - 1]) {
-                            top_s[pos] = top_s[pos - 1];
-                            top_e[pos] = top_e[pos - 1];
-                            --pos;
-                        }
-                        top_s[pos] = p_use;
-                        top_e[pos] = e;
-                    } else if (p_use > top_s[k - 1]) {
-                        uint32_t pos = k - 1;
-                        while (pos > 0 && p_use > top_s[pos - 1]) {
-                            top_s[pos] = top_s[pos - 1];
-                            top_e[pos] = top_e[pos - 1];
-                            --pos;
-                        }
-                        top_s[pos] = p_use;
-                        top_e[pos] = e;
-                    }
-                }
-                for (uint32_t i = 0; i < n_cand; ++i) {
+                for (uint32_t d = 1; d <= D_dma; ++d) {
                     if (moves_in_flight_.load(std::memory_order_relaxed) >= max_move_if) break;
-                    const double cand_val = (top_s[i] * 1.0) / 1.05;
-                    if (!promote_expert_nine(next_layer, top_e[i], dst_pool,
-                                             /*protect_layer=*/next_layer, cand_val)) {
-                        break;
+                    const uint32_t L = (cur_layer + d) % topo_->n_layer;
+                    const uint32_t gidx = group_of(L);
+                    if (gidx >= group_tiers_.size() || group_tiers_[gidx].size() < 2) continue;
+                    const uint32_t dst_pool = group_tiers_[gidx][0];
+                    const double dist_denom = 1.0 + 0.05 * static_cast<double>(d);
+
+                    uint32_t top_e[MAX_PF_BATCH];
+                    double   top_w[MAX_PF_BATCH];
+                    double   top_p[MAX_PF_BATCH];
+                    uint32_t n_cand = 0;
+
+                    double total_work = 0.0;
+                    double gpu_work   = 0.0;
+
+                    for (uint32_t e = 0; e < topo_->n_expert; ++e) {
+                        double p_tok = (B <= 8 && d == 1 && n_cur > 0)
+                            ? stats_.score_next_layer_markov(L, cur_experts, n_cur, e)
+                            : stats_.get_combined_prob(L, e);
+                        if (p_tok <= 0.0 && B >= 8) p_tok = uniform_p;
+                        if (p_tok <= 0.0) continue;
+
+                        const double p_use = (B == 1) ? p_tok
+                            : (1.0 - std::pow(1.0 - std::min(p_tok, 0.999), static_cast<double>(B)));
+                        // For large batches, rank by expected token hits (B * p_tok) to avoid
+                        // p_use saturation at 1.0 and offload the heaviest experts to GPU.
+                        const double w_e = (B >= 16) ? (static_cast<double>(B) * p_tok) : p_use;
+                        total_work += w_e;
+
+                        const expert_state dst_st = dir_->state(L, e, dst_pool);
+                        if (dst_st == EXPERT_READY || dst_st == EXPERT_LOADING || dst_st == EXPERT_MOVING_IN) {
+                            gpu_work += w_e;
+                            continue;
+                        }
+                        bool in_lower = false;
+                        for (uint32_t lp = next_tier_pool(gidx, dst_pool); lp != UINT32_MAX; lp = next_tier_pool(gidx, lp)) {
+                            if (dir_->find(L, e, lp) != SLOT_UNASSIGNED) { in_lower = true; break; }
+                        }
+                        if (!in_lower) continue;
+
+                        if (n_cand < k_lim) {
+                            uint32_t pos = n_cand++;
+                            while (pos > 0 && w_e > top_w[pos - 1]) {
+                                top_w[pos] = top_w[pos - 1];
+                                top_p[pos] = top_p[pos - 1];
+                                top_e[pos] = top_e[pos - 1];
+                                --pos;
+                            }
+                            top_w[pos] = w_e;
+                            top_p[pos] = p_use;
+                            top_e[pos] = e;
+                        } else if (w_e > top_w[k_lim - 1]) {
+                            uint32_t pos = k_lim - 1;
+                            while (pos > 0 && w_e > top_w[pos - 1]) {
+                                top_w[pos] = top_w[pos - 1];
+                                top_p[pos] = top_p[pos - 1];
+                                top_e[pos] = top_e[pos - 1];
+                                --pos;
+                            }
+                            top_w[pos] = w_e;
+                            top_p[pos] = p_use;
+                            top_e[pos] = e;
+                        }
+                    }
+
+                    if (total_work <= 0.0) continue;
+                    const double target_gpu_work = r_gpu * total_work;
+                    if (gpu_work >= target_gpu_work) continue; // layer already load-balanced
+
+                    const uint32_t protect_L = (d == 1) ? L : next_layer_1;
+                    for (uint32_t i = 0; i < n_cand; ++i) {
+                        if (gpu_work >= target_gpu_work) break;
+                        if (moves_in_flight_.load(std::memory_order_relaxed) >= max_move_if) break;
+                        const double cand_val = (top_p[i] * 1.0) / dist_denom;
+                        if (!promote_expert_nine(L, top_e[i], dst_pool, protect_L, cand_val)) {
+                            break;
+                        }
+                        gpu_work += top_w[i];
                     }
                 }
             }
         }
     }
+
+    // Demand misses preempt speculative SSD prefetch, EXCEPT during large-batch prefill's
+    // tail-wait phase when all demand misses are already in flight and QD has drained.
+    const bool tail_mode = active_present_ && (B >= 16) &&
+                           !active_has_unsubmitted_absent() && (total_dio_if_pre < pf_cap);
+    if (active_present_ && !tail_mode) return;
 
     // Path B: SSD -> LLC async DIO prefetch across d = 1..D_ssd
     if (dio_prefetch_in_flight_ >= pf_cap) return;

@@ -1,0 +1,294 @@
+#pragma once
+
+// Machine-level hardware capability profile (CPU/GPU compute throughput & H2D DMA).
+// Persisted under ~/.stream_moe/hw_profile.json (model-agnostic, shared across models).
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+
+namespace stream_moe {
+
+struct hw_dev_profile_t {
+    // Two-regime roofline EMA metrics:
+    //  - bw_ns_per_mb:         small-batch / bandwidth-bound ns per MB of expert weights
+    //  - compute_ns_per_tok_mb: large-batch / compute-bound ns per (token_hit * expert_MB)
+    //  - dma_h2d_ns_per_mb:    RAM -> device H2D transfer ns per MB
+    double   bw_ns_per_mb          = 0.0;
+    double   compute_ns_per_tok_mb = 0.0;
+    double   dma_h2d_ns_per_mb     = 0.0;
+    uint64_t samples_bw            = 0;
+    uint64_t samples_compute       = 0;
+    uint64_t samples_dma           = 0;
+};
+
+class hw_profile_store {
+public:
+    static hw_profile_store& instance() {
+        static hw_profile_store s;
+        return s;
+    }
+
+    std::string profile_path() const {
+        if (const char* env_p = std::getenv("STREAM_MOE_HW_PROFILE")) {
+            if (env_p[0] != '\0') return std::string(env_p);
+        }
+        std::string home;
+#ifdef _WIN32
+        if (const char* up = std::getenv("USERPROFILE")) {
+            home = up;
+        } else {
+            const char* hd = std::getenv("HOMEDRIVE");
+            const char* hp = std::getenv("HOMEPATH");
+            if (hd && hp) home = std::string(hd) + std::string(hp);
+        }
+#else
+        if (const char* h = std::getenv("HOME")) home = h;
+#endif
+        if (home.empty()) return "hw_profile.json";
+        std::filesystem::path dir = std::filesystem::path(home) / ".stream_moe";
+        return (dir / "hw_profile.json").string();
+    }
+
+    void load_once() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (loaded_) return;
+        loaded_ = true;
+        path_ = profile_path();
+        load_unlocked();
+    }
+
+    void flush() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!dirty_) return;
+        if (path_.empty()) path_ = profile_path();
+        save_unlocked();
+        dirty_ = false;
+    }
+
+    // Record a compute execution sample for a backend ("CPU", "CUDA0", "Vulkan0", ...).
+    // If upper_bound_only is true (e.g., async GPU finished before CPU sync), only nudge
+    // the profile faster when current estimate exceeds observed wall time.
+    void record_compute(const std::string& dev, double time_ns,
+                        double expert_mb, uint32_t n_experts, double total_tok_hits,
+                        bool upper_bound_only = false) {
+        if (dev.empty() || time_ns <= 1000.0 || expert_mb <= 0.01 || n_experts == 0) return;
+        const double total_weight_mb = expert_mb * static_cast<double>(n_experts);
+        const double avg_tok = (total_tok_hits > 0.0)
+            ? (total_tok_hits / static_cast<double>(n_experts))
+            : 1.0;
+        const bool is_compute_regime = (total_tok_hits >= 16.0 && avg_tok > 4.0);
+
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!loaded_) { loaded_ = true; path_ = profile_path(); load_unlocked(); }
+        auto& p = devs_[dev];
+
+        constexpr double alpha_fast = 0.20;
+        constexpr double alpha_steady = 0.10;
+
+        if (is_compute_regime) {
+            const double obs = time_ns / (total_tok_hits * expert_mb);
+            if (obs <= 0.1 || obs > 1e8) return;
+            if (upper_bound_only) {
+                const double cur = (p.samples_compute > 0) ? p.compute_ns_per_tok_mb : default_compute_ns(dev);
+                if (cur > obs * 0.90) {
+                    const double target = obs * 0.75;
+                    p.compute_ns_per_tok_mb = (p.samples_compute == 0) ? target : (cur * 0.85 + target * 0.15);
+                    p.samples_compute++;
+                    mark_dirty_unlocked();
+                }
+            } else {
+                const double a = (p.samples_compute < 16) ? alpha_fast : alpha_steady;
+                p.compute_ns_per_tok_mb = (p.samples_compute == 0)
+                    ? obs : (p.compute_ns_per_tok_mb * (1.0 - a) + obs * a);
+                p.samples_compute++;
+                mark_dirty_unlocked();
+            }
+        } else {
+            const double obs = time_ns / total_weight_mb;
+            if (obs <= 10.0 || obs > 1e9) return;
+            if (upper_bound_only) {
+                const double cur = (p.samples_bw > 0) ? p.bw_ns_per_mb : default_bw_ns(dev);
+                if (cur > obs * 0.90) {
+                    const double target = obs * 0.75;
+                    p.bw_ns_per_mb = (p.samples_bw == 0) ? target : (cur * 0.85 + target * 0.15);
+                    p.samples_bw++;
+                    mark_dirty_unlocked();
+                }
+            } else {
+                const double a = (p.samples_bw < 16) ? alpha_fast : alpha_steady;
+                p.bw_ns_per_mb = (p.samples_bw == 0)
+                    ? obs : (p.bw_ns_per_mb * (1.0 - a) + obs * a);
+                p.samples_bw++;
+                mark_dirty_unlocked();
+            }
+        }
+    }
+
+    void record_dma_h2d(const std::string& dev, double time_ns, double bytes_mb) {
+        if (dev.empty() || time_ns <= 1000.0 || bytes_mb <= 0.01) return;
+        const double obs = time_ns / bytes_mb;
+        if (obs <= 50.0 || obs > 1e9) return;
+
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!loaded_) { loaded_ = true; path_ = profile_path(); load_unlocked(); }
+        auto& p = devs_[dev];
+        const double a = (p.samples_dma < 16) ? 0.20 : 0.10;
+        p.dma_h2d_ns_per_mb = (p.samples_dma == 0)
+            ? obs : (p.dma_h2d_ns_per_mb * (1.0 - a) + obs * a);
+        p.samples_dma++;
+        mark_dirty_unlocked();
+    }
+
+    double predict_expert_ns(const std::string& dev, double expert_mb, double tok_hits) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return predict_expert_ns_unlocked(dev, expert_mb, tok_hits);
+    }
+
+    double predict_dma_ns(const std::string& dev, double expert_mb) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = devs_.find(dev);
+        const double rate = (it != devs_.end() && it->second.samples_dma > 0)
+            ? it->second.dma_h2d_ns_per_mb : 120'000.0; // default ~8.3 GB/s PCIe 3.0
+        return std::max(50'000.0, rate * std::max(0.1, expert_mb));
+    }
+
+    // Optimal fraction of layer work that should run on `dev` (vs CPU) so T_dev == T_cpu.
+    double optimal_dev_work_share(const std::string& dev, double expert_mb, double avg_tok_per_exp) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        const double t_dev = predict_expert_ns_unlocked(dev, expert_mb, avg_tok_per_exp);
+        const double t_cpu = predict_expert_ns_unlocked("CPU", expert_mb, avg_tok_per_exp);
+        if (t_dev <= 0.0 || t_cpu <= 0.0) return 0.50;
+        const double share = t_cpu / (t_dev + t_cpu);
+        return std::max(0.15, std::min(0.88, share));
+    }
+
+private:
+    hw_profile_store() = default;
+
+    static bool is_cpu_name(const std::string& dev) {
+        return dev == "CPU" || dev == "RAM" || dev.rfind("CPU", 0) == 0;
+    }
+
+    static double default_bw_ns(const std::string& dev) {
+        // CPU DDR4 ~35 GB/s -> 28,500 ns/MB; GPU HBM/GDDR ~350 GB/s -> 2,850 ns/MB
+        return is_cpu_name(dev) ? 28'500.0 : 2'850.0;
+    }
+
+    static double default_compute_ns(const std::string& dev) {
+        // Conservative roofline defaults before first live samples arrive
+        return is_cpu_name(dev) ? 4'500.0 : 600.0;
+    }
+
+    double predict_expert_ns_unlocked(const std::string& dev, double expert_mb, double tok_hits) const {
+        const double mb = std::max(0.1, expert_mb);
+        const double tk = std::max(1.0, tok_hits);
+        double bw = default_bw_ns(dev);
+        double cp = default_compute_ns(dev);
+        auto it = devs_.find(dev);
+        if (it != devs_.end()) {
+            if (it->second.samples_bw > 0) bw = it->second.bw_ns_per_mb;
+            if (it->second.samples_compute > 0) cp = it->second.compute_ns_per_tok_mb;
+        }
+        return std::max(bw * mb, cp * mb * tk);
+    }
+
+    void mark_dirty_unlocked() {
+        dirty_ = true;
+        updates_since_flush_++;
+        if (updates_since_flush_ >= 128) {
+            updates_since_flush_ = 0;
+            if (path_.empty()) path_ = profile_path();
+            save_unlocked();
+            dirty_ = false;
+        }
+    }
+
+    void load_unlocked() {
+        std::ifstream ifs(path_);
+        if (!ifs.is_open()) return;
+        std::string line;
+        std::string cur_dev;
+        while (std::getline(ifs, line)) {
+            // Simple line-based parser for our own formatted JSON:
+            //   "DEV_NAME": {
+            //     "bw_ns_per_mb": 1234.5,
+            //     ...
+            //   }
+            auto q1 = line.find('"');
+            if (q1 == std::string::npos) continue;
+            auto q2 = line.find('"', q1 + 1);
+            if (q2 == std::string::npos) continue;
+            std::string key = line.substr(q1 + 1, q2 - q1 - 1);
+            if (line.find('{', q2) != std::string::npos) {
+                if (key != "devices") cur_dev = key;
+                continue;
+            }
+            if (cur_dev.empty()) continue;
+            auto colon = line.find(':', q2);
+            if (colon == std::string::npos) continue;
+            std::string val_str = line.substr(colon + 1);
+            double val = std::strtod(val_str.c_str(), nullptr);
+            auto& p = devs_[cur_dev];
+            if (key == "bw_ns_per_mb") p.bw_ns_per_mb = val;
+            else if (key == "compute_ns_per_tok_mb") p.compute_ns_per_tok_mb = val;
+            else if (key == "dma_h2d_ns_per_mb") p.dma_h2d_ns_per_mb = val;
+            else if (key == "samples_bw") p.samples_bw = static_cast<uint64_t>(std::max(0.0, val));
+            else if (key == "samples_compute") p.samples_compute = static_cast<uint64_t>(std::max(0.0, val));
+            else if (key == "samples_dma") p.samples_dma = static_cast<uint64_t>(std::max(0.0, val));
+        }
+    }
+
+    void save_unlocked() const {
+        try {
+            std::filesystem::path p(path_);
+            if (p.has_parent_path()) {
+                std::error_code ec;
+                std::filesystem::create_directories(p.parent_path(), ec);
+            }
+            std::string tmp_path = path_ + ".tmp";
+            std::ofstream ofs(tmp_path, std::ios::trunc);
+            if (!ofs.is_open()) return;
+            ofs << "{\n  \"version\": 1,\n  \"devices\": {\n";
+            size_t idx = 0;
+            for (const auto& kv : devs_) {
+                const auto& d = kv.second;
+                ofs << "    \"" << kv.first << "\": {\n";
+                ofs << "      \"bw_ns_per_mb\": " << d.bw_ns_per_mb << ",\n";
+                ofs << "      \"compute_ns_per_tok_mb\": " << d.compute_ns_per_tok_mb << ",\n";
+                ofs << "      \"dma_h2d_ns_per_mb\": " << d.dma_h2d_ns_per_mb << ",\n";
+                ofs << "      \"samples_bw\": " << d.samples_bw << ",\n";
+                ofs << "      \"samples_compute\": " << d.samples_compute << ",\n";
+                ofs << "      \"samples_dma\": " << d.samples_dma << "\n";
+                ofs << "    }" << (++idx < devs_.size() ? "," : "") << "\n";
+            }
+            ofs << "  }\n}\n";
+            ofs.close();
+            std::error_code ec;
+            std::filesystem::rename(tmp_path, path_, ec);
+            if (ec) {
+                std::filesystem::remove(path_, ec);
+                std::filesystem::rename(tmp_path, path_, ec);
+            }
+        } catch (...) {
+            // Best-effort persistence; never fail inference on I/O error
+        }
+    }
+
+    mutable std::mutex mtx_;
+    bool loaded_ = false;
+    bool dirty_ = false;
+    uint32_t updates_since_flush_ = 0;
+    std::string path_;
+    std::unordered_map<std::string, hw_dev_profile_t> devs_;
+};
+
+} // namespace stream_moe

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "backend/hw_profile.h"
+
 // Route B expert scheduler (docs/Backend.md §5, docs/LLAMA_MOE_NO_MMAP_RESEARCH.md §4).
 // Owns the bounded expert pool, streams expert slices from GGUF shards via DIO
 // on a background thread, and exposes a blocking "pin" API consumed by the
@@ -393,6 +395,14 @@ public:
     uint32_t prefetch_budget()        const { return prefetch_budget_.load(std::memory_order_relaxed); }
     uint64_t telemetry_drops()        const { return telemetry_.drops(); }
     uint64_t telemetry_events()       const { return n_telemetry_events_.load(std::memory_order_relaxed); }
+
+    // Machine-level hardware capability profile hooks (Phase 2)
+    uint32_t    n_experts_total() const { return topo_ ? topo_->n_expert : 0u; }
+    void        register_pool_device_name(uint32_t pool, const std::string& dev_name);
+    std::string pool_device_name(uint32_t pool) const;
+    void        record_compute_sample(uint32_t pool, double time_ns,
+                                      uint32_t n_experts, double total_tok_hits,
+                                      uint32_t layer, bool upper_bound_only = false);
     double   decode_compute_ema_ns()  const { return decode_compute_ema_ns_.load(std::memory_order_relaxed); }
     double   decode_pin_wait_ema_ns() const { return decode_pin_wait_ema_ns_.load(std::memory_order_relaxed); }
     double   prefill_compute_ema_ns() const { return prefill_compute_ema_ns_.load(std::memory_order_relaxed); }
@@ -415,7 +425,9 @@ public:
 
 private:
     uint32_t next_tier_pool(uint32_t group, uint32_t pool) const;
-    bool pool_has_free_slot(uint32_t gidx, uint32_t pool) const;
+    bool     pool_has_free_slot(uint32_t gidx, uint32_t pool) const;
+    uint32_t pool_slot_count(uint32_t gidx, uint32_t pool) const;
+    double   group_expert_mb(uint32_t gidx) const;
     int32_t alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool,
                            uint32_t protect_layer = UINT32_MAX,
                            double min_cand_val = -1.0,
@@ -636,6 +648,8 @@ private:
     std::atomic<double>     ssd_lat_base_ns_{0.0};
     std::atomic<double>     ssd_lat_ema_ns_{0.0};
     std::atomic<double>     dma_lat_ema_ns_{0.0};
+    mutable std::mutex      pool_names_mtx_;
+    std::unordered_map<uint32_t, std::string> pool_dev_names_;
     std::atomic<double>     ssd_bw_gbps_{0.0};
     std::atomic<uint32_t>   ssd_pf_cap_{8};
     uint32_t                ssd_pf_max_cap_ = 32;

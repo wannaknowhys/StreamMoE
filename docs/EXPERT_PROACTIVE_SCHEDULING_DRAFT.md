@@ -801,6 +801,21 @@ Phase 1 按以下五条统一闭环：
 5. **Prefill 大 Batch 机会性 P100 + CPU 异构计算拆分（后续规划）**：
    - 当 Prefill `stall` 被进一步压低后，超过一半耗时来自纯 CPU MoE 矩阵乘（`dev=0`），而 P100 在 Attention 结束后空闲。后续可针对大 batch（如 `B >= 128`）利用 VRAM 剩余显存，将高 token 数专家机会性异步 HtoD 到 P100 并行计算、CPU 分担剩余专家，直接压缩计算侧耗时。
 
+### 3.14 Phase 2：整机硬件能力画像（`hw_profile`）+ 动态 `D_dma` + 异构负载均衡搬运（2026-12-08）
+
+针对 `C1:CUDA0,C2:RAM` + `CUDA0:1536` 实测（Prefill `13.02 t/s`，计算时间降 21.6s 但仅 24.1% 专家命中 P100、Path A 仍为静态 `d=1` 且大 batch 下 `p_use` 饱和成 `1.0`），本阶段将整机硬件动态画像与 Path A 搬运打通，实现 **GPU/CPU 异构负载均衡**：
+
+1. **整机硬件能力画像持久化（`src/backend/hw_profile.h` → `~/.stream_moe/hw_profile.json`）**：
+   - 按机器与设备名（如 `CPU`、`CUDA0`、`Vulkan0`）而非模型维度持久化，跨模型复用、冷启动免预热。
+   - 每个后端采用两段式 Roofline EMA 模型：`bw_ns_per_mb`（小 batch 带宽受限区，`avg_tok_per_exp <= 4`）与 `compute_ns_per_tok_mb`（大 batch 算力受限区，`avg_tok_per_exp > 4`），外加链路 `dma_h2d_ns_per_mb`。
+   - 预测单专家耗时 `T_backend(mb, tok_hits) = max(bw_ns_per_mb * mb, compute_ns_per_tok_mb * mb * tok_hits)`，进而得出最优设备计算占比 `r_dev* = clamp(T_cpu / (T_dev + T_cpu), 0.15, 0.88)`，使同层并发执行时 `T_dev ≈ T_cpu`。
+2. **零同步开销的闭环算力采样（`minigraph_exec.cpp` → `scheduler`）**：
+   - CPU 桶由 `steady_clock` 精确计时；GPU 桶在 `ggml_backend_graph_compute_async` 与 `ggml_backend_synchronize` 之间按闭环策略更新：当 GPU 晚于 CPU 完成（`t_sync_wait >= 0.2ms`）或独跑时，直接用精确 GPU 墙钟更新 EMA；当 GPU 早于 CPU 完成（说明 GPU 吃不饱）且预测耗时偏高时，温和下调 GPU 耗时 EMA 以提高 `r_dev*`，零额外同步停顿。
+3. **修复 Path A 大 batch 评分饱和 + 动态 `D_dma` + 负载均衡搬运（`scheduler.cpp`）**：
+   - **按场景打分**：小 batch（`B <= 8`）继续按 `p_use` 排序；大 batch（`B >= 16`）改为按**期望命中 token 数 `E[hits] = B * p_tok`** 排序，优先把计算最重的专家搬上 P100，最大化单位 PCIe 搬运收益。
+   - **动态 `D_dma` + 容量钳制**：`D_dma = clamp(ceil(target_gpu_experts * T_dma * 0.5 / T_layer), 1, max(1, min(4, vram_slots / max(1, target_gpu_experts))))`，既能提前隐藏 PCIe 搬运延迟，又防止小显存池（如 120 槽）跨层抖动驱逐 `L+1`。
+   - **每层推进联动重规划 + Stall 期间后台 DMA**：每层进入时计算 `L+1..L+D_dma` 当前 VRAM 工作量占比，达到 `r_dev*` 即停止往该层搬运并顺延至下一层，保护 `L` / `L+1` 不被驱逐；同时允许在 `active_present_`（SSD stall 等待期）后台执行 `RAM -> VRAM` 异步搬运，重叠 PCIe H2D 与 SSD I/O。
+
 ## 4. 我的理解与看法
 
 ### 4.1 我理解你真正想要的是什么
