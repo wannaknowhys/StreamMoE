@@ -122,7 +122,9 @@ struct async_load_t {
     int pending = 0;
     bool failed = false;
     bool direct = false;      // v2: reqs read straight into the slot
+    bool is_prefetch = false; // true when issued speculatively by proactive prefetcher
     uint8_t staging_mask = 0; // per-slice (bit s) 1 = this slice went to staging
+    uint32_t read_bytes = 0;  // total file bytes read across all slices
                                // (plan.direct but the destination was not 4K
                                // aligned -> runtime fallback; drain memcpys it)
     uint8_t* staging = nullptr;
@@ -172,6 +174,10 @@ public:
     bool drain_telemetry();
     void update_alpha();
     bool is_running() const { return running_.load(std::memory_order_relaxed); }
+    bool has_inflight_dio() const { return dio_in_flight_.load(std::memory_order_relaxed) > 0; }
+    bool has_active_work() const {
+        return active_present_ || moves_in_flight_.load(std::memory_order_relaxed) > 0 || !htod_pending_.empty();
+    }
     // The DIO engine this pool submits loads to. Pools share one engine in
     // production (route_b_inject); tests use their own. The global worker polls
     // each pool's engine and dispatches completions by owner (async_load_t::sched).
@@ -191,7 +197,8 @@ public:
     // Non-blocking telemetry publishers (compute thread -> scheduler thread).
     // Preallocated ring: zero runtime heap allocation, drops on overflow.
     void publish_layer_ids(uint32_t layer, uint32_t batch_seq, uint32_t n_t, uint64_t tsc_ids,
-                           const uint16_t* experts, const uint16_t* counts, uint16_t n_active);
+                           const uint16_t* experts, const uint16_t* counts, uint16_t n_active,
+                           const uint16_t* tok_ids = nullptr, uint16_t markov_n_tok = 0, uint8_t markov_k = 0);
     void publish_layer_timing(uint32_t layer, uint32_t batch_seq, uint32_t n_t,
                               uint64_t tsc_pin_start, uint64_t tsc_pin_done, uint64_t tsc_exec_done,
                               uint32_t n_hit, uint32_t n_miss);
@@ -389,6 +396,11 @@ public:
     double   decode_pin_wait_ema_ns() const { return decode_pin_wait_ema_ns_.load(std::memory_order_relaxed); }
     double   prefill_compute_ema_ns() const { return prefill_compute_ema_ns_.load(std::memory_order_relaxed); }
     double   telemetry_lag_ema_ns()   const { return telemetry_lag_ema_ns_.load(std::memory_order_relaxed); }
+    double   ssd_lat_base_ns()        const { return ssd_lat_base_ns_.load(std::memory_order_relaxed); }
+    double   ssd_lat_cur_ns()         const { return ssd_lat_ema_ns_.load(std::memory_order_relaxed); }
+    double   ssd_bw_gbps()            const { return ssd_bw_gbps_.load(std::memory_order_relaxed); }
+    uint32_t ssd_pf_cap()             const { return ssd_pf_cap_.load(std::memory_order_relaxed); }
+    uint32_t ssd_pf_horizon()         const { return ssd_pf_horizon_.load(std::memory_order_relaxed); }
 
     size_t   pool_bytes() const { return pool_bytes_; }
     uint32_t num_slots() const { return num_slots_; }
@@ -403,14 +415,22 @@ public:
 private:
     uint32_t next_tier_pool(uint32_t group, uint32_t pool) const;
     int32_t alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool,
-                           uint32_t protect_layer = UINT32_MAX);
+                           uint32_t protect_layer = UINT32_MAX,
+                           double min_cand_val = -1.0);
     // NINE background promotion (scheduler thread only): copy a READY lower-tier
     // replica into `dst_pool` with keep_src=true without blocking demand work.
     bool promote_expert_nine(uint32_t layer, uint32_t expert, uint32_t dst_pool,
-                             uint32_t protect_layer);
-    void maybe_prefetch_next_layer(uint32_t cur_layer, const uint16_t* cur_experts, uint16_t n_cur);
+                             uint32_t protect_layer, double min_cand_val = -1.0);
+    // Proactive cross-layer prefetch (RAM->VRAM promotion + SSD->LLC async DIO)
+    // driven by dynamic layer lag T_layer(B) and BBR-style SSD lag-knee control.
+    void maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
+                              const uint16_t* cur_experts, uint16_t n_cur);
     void update_prefetch_guardrail();
-    async_load_t* start_async_load(int32_t slot, uint32_t layer, uint32_t expert);
+    void record_ssd_completion(uint64_t dio_ns, uint32_t bytes);
+    void update_ssd_prefetch_cap();
+    double estimate_layer_ns(uint32_t n_t) const;
+    async_load_t* start_async_load(int32_t slot, uint32_t layer, uint32_t expert,
+                                   bool is_prefetch = false);
     void clear_directory(uint32_t layer, uint32_t expert);
     // Settle a load whose DIO reads all completed (pending == 0): mark the
     // slot READY (or FAILED) + dir entry + M5 active accounting, then free
@@ -580,6 +600,10 @@ private:
     std::vector<uint16_t>   drain_exp_buf_;
     std::vector<uint16_t>   drain_cnt_buf_;
     std::vector<uint16_t>   prev_layer_exp_buf_;
+    uint16_t                drain_tok_buf_[TELEMETRY_MARKOV_SLAB_ELEMS]{};
+    uint16_t                prev_tok_buf_[TELEMETRY_MARKOV_SLAB_ELEMS]{};
+    uint16_t                prev_markov_n_tok_ = 0;
+    uint8_t                 prev_markov_k_ = 0;
     bool                    prev_layer_valid_ = false;
     uint32_t                prev_layer_ = 0;
     uint32_t                prev_batch_seq_ = 0;
@@ -591,6 +615,25 @@ private:
     std::atomic<double>     decode_pin_wait_ema_ns_{0.0};
     std::atomic<double>     prefill_compute_ema_ns_{0.0};
     std::atomic<double>     telemetry_lag_ema_ns_{0.0};
+
+    // Unified online T_layer(B) = F_1 + V * (B - 1) compute lag model (scheduler thread)
+    double                  t_layer_f1_ns_ = 0.0;
+    double                  t_layer_v_ns_  = 0.0;
+    double                  t_layer_last_ns_ = 0.0;
+
+    // Dynamic SSD IO profile + BBR-style lag-knee opportunistic concurrency control
+    std::atomic<uint32_t>   dio_in_flight_{0};
+    uint32_t                dio_prefetch_in_flight_ = 0;
+    std::atomic<double>     ssd_lat_base_ns_{0.0};
+    std::atomic<double>     ssd_lat_ema_ns_{0.0};
+    std::atomic<double>     ssd_bw_gbps_{0.0};
+    std::atomic<uint32_t>   ssd_pf_cap_{8};
+    uint32_t                ssd_pf_max_cap_ = 32;
+    std::atomic<uint32_t>   ssd_pf_horizon_{1};
+    uint64_t                ssd_win_start_tsc_ = 0;
+    uint64_t                ssd_win_bytes_ = 0;
+    uint32_t                ssd_win_done_ = 0;
+    uint32_t                ssd_knee_samples_ = 0;
 
     expert_stats_tracker    stats_;
 };
@@ -608,6 +651,11 @@ public:
 
     void register_scheduler(expert_scheduler* s);
     void unregister_scheduler(expert_scheduler* s);
+    // Wake the global worker immediately when new work arrives (lock-free).
+    void notify_work() {
+        wake_epoch_.fetch_add(1, std::memory_order_release);
+        slot_wake_all(&wake_epoch_);
+    }
 
 private:
     global_expert_scheduler() = default;
@@ -616,7 +664,8 @@ private:
     std::mutex mtx_;
     std::vector<expert_scheduler*> schedulers_;
     std::thread worker_;
-    bool running_ = false;
+    std::atomic<bool> running_{false};
+    std::atomic<uint32_t> wake_epoch_{0};
 };
 
 } // namespace stream_moe

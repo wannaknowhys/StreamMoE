@@ -446,18 +446,22 @@ enum telemetry_kind : uint8_t {
     TELEMETRY_LAYER_TIMING = 2,
 };
 
+static constexpr uint32_t TELEMETRY_MARKOV_SLAB_ELEMS = 128;
+
 struct telemetry_hdr_t {
-    uint8_t  kind     = 0;
-    uint8_t  pad0_[1] = { 0 };
-    uint16_t n_active = 0;   // active experts written to slab (0 for TIMING)
-    uint32_t layer    = 0;
-    uint32_t batch_seq = 0;  // monotonic ubatch id (groups layers of one pass)
-    uint32_t n_t      = 0;   // tokens in this ubatch
-    uint32_t n_hit    = 0;   // pin hits (TIMING)
-    uint32_t n_miss   = 0;   // pin misses (TIMING)
-    uint64_t tsc_a    = 0;   // IDS: ids_ready tsc; TIMING: pin_start tsc
-    uint64_t tsc_b    = 0;   // TIMING: pin_done tsc
-    uint64_t tsc_c    = 0;   // TIMING: exec_done tsc
+    uint8_t  kind         = 0;
+    uint8_t  markov_k     = 0;   // experts per token in markov_slab_
+    uint16_t n_active     = 0;   // active experts written to slab (0 for TIMING)
+    uint16_t markov_n_tok = 0;   // sampled per-token rows in markov_slab_
+    uint16_t pad0_        = 0;
+    uint32_t layer        = 0;
+    uint32_t batch_seq    = 0;   // monotonic ubatch id (groups layers of one pass)
+    uint32_t n_t          = 0;   // tokens in this ubatch
+    uint32_t n_hit        = 0;   // pin hits (TIMING)
+    uint32_t n_miss       = 0;   // pin misses (TIMING)
+    uint64_t tsc_a        = 0;   // IDS: ids_ready tsc; TIMING: pin_start tsc
+    uint64_t tsc_b        = 0;   // TIMING: pin_done tsc
+    uint64_t tsc_c        = 0;   // TIMING: exec_done tsc
 };
 
 class telemetry_ring {
@@ -473,32 +477,42 @@ public:
         headers_.assign(cap_, telemetry_hdr_t{});
         experts_slab_.assign(static_cast<size_t>(cap_) * stride_, 0);
         counts_slab_.assign(static_cast<size_t>(cap_) * stride_, 0);
+        markov_slab_.assign(static_cast<size_t>(cap_) * TELEMETRY_MARKOV_SLAB_ELEMS, 0);
         seqs_.reset(new std::atomic<uint32_t>[cap_]);
         for (uint32_t i = 0; i < cap_; ++i) seqs_[i].store(0, std::memory_order_relaxed);
     }
 
     bool try_push_ids(uint32_t layer, uint32_t batch_seq, uint32_t n_t, uint64_t tsc_ids,
-                      const uint16_t* experts, const uint16_t* counts, uint16_t n_active) {
+                      const uint16_t* experts, const uint16_t* counts, uint16_t n_active,
+                      const uint16_t* tok_ids = nullptr, uint16_t markov_n_tok = 0, uint8_t markov_k = 0) {
         if (cap_ == 0) return false;
         uint32_t tail = 0;
         if (!reserve_slot(tail)) return false;
         const uint32_t slot = tail % cap_;
         const uint16_t n = (n_active <= stride_) ? n_active : static_cast<uint16_t>(stride_);
+        const uint32_t mk_elems = static_cast<uint32_t>(markov_n_tok) * static_cast<uint32_t>(markov_k);
+        const bool has_mk = (tok_ids != nullptr && mk_elems > 0 && mk_elems <= TELEMETRY_MARKOV_SLAB_ELEMS);
         telemetry_hdr_t& h = headers_[slot];
-        h.kind      = TELEMETRY_LAYER_IDS;
-        h.n_active  = n;
-        h.layer     = layer;
-        h.batch_seq = batch_seq;
-        h.n_t       = n_t;
-        h.n_hit     = 0;
-        h.n_miss    = 0;
-        h.tsc_a     = tsc_ids;
-        h.tsc_b     = 0;
-        h.tsc_c     = 0;
+        h.kind         = TELEMETRY_LAYER_IDS;
+        h.markov_k     = has_mk ? markov_k : 0;
+        h.n_active     = n;
+        h.markov_n_tok = has_mk ? markov_n_tok : 0;
+        h.layer        = layer;
+        h.batch_seq    = batch_seq;
+        h.n_t          = n_t;
+        h.n_hit        = 0;
+        h.n_miss       = 0;
+        h.tsc_a        = tsc_ids;
+        h.tsc_b        = 0;
+        h.tsc_c        = 0;
         if (n > 0 && experts && counts) {
             const size_t base = static_cast<size_t>(slot) * stride_;
             std::memcpy(experts_slab_.data() + base, experts, static_cast<size_t>(n) * sizeof(uint16_t));
             std::memcpy(counts_slab_.data() + base, counts, static_cast<size_t>(n) * sizeof(uint16_t));
+        }
+        if (has_mk) {
+            const size_t mbase = static_cast<size_t>(slot) * TELEMETRY_MARKOV_SLAB_ELEMS;
+            std::memcpy(markov_slab_.data() + mbase, tok_ids, static_cast<size_t>(mk_elems) * sizeof(uint16_t));
         }
         seqs_[slot].store(tail + 1, std::memory_order_release);
         return true;
@@ -529,7 +543,8 @@ public:
     // Single-consumer pop (scheduler thread). Copies sparse (experts, counts)
     // into caller-owned preallocated buffers. Non-blocking if next slot is
     // still being written by a producer.
-    bool pop(telemetry_hdr_t& hdr_out, uint16_t* dst_experts, uint16_t* dst_counts, uint32_t dst_cap) {
+    bool pop(telemetry_hdr_t& hdr_out, uint16_t* dst_experts, uint16_t* dst_counts, uint32_t dst_cap,
+             uint16_t* dst_tok_ids = nullptr, uint32_t dst_tok_cap = 0) {
         if (cap_ == 0) return false;
         const uint32_t head = head_.load(std::memory_order_relaxed);
         const uint32_t tail = tail_.load(std::memory_order_acquire);
@@ -546,6 +561,14 @@ public:
             std::memcpy(dst_counts, counts_slab_.data() + base, static_cast<size_t>(n) * sizeof(uint16_t));
         }
         hdr_out.n_active = static_cast<uint16_t>(n);
+        const uint32_t mk_elems = static_cast<uint32_t>(hdr_out.markov_n_tok) * static_cast<uint32_t>(hdr_out.markov_k);
+        if (hdr_out.kind == TELEMETRY_LAYER_IDS && mk_elems > 0 && dst_tok_ids && mk_elems <= dst_tok_cap) {
+            const size_t mbase = static_cast<size_t>(slot) * TELEMETRY_MARKOV_SLAB_ELEMS;
+            std::memcpy(dst_tok_ids, markov_slab_.data() + mbase, static_cast<size_t>(mk_elems) * sizeof(uint16_t));
+        } else {
+            hdr_out.markov_n_tok = 0;
+            hdr_out.markov_k = 0;
+        }
         head_.store(head + 1, std::memory_order_release);
         return true;
     }
@@ -577,6 +600,7 @@ private:
     std::vector<telemetry_hdr_t>             headers_;
     std::vector<uint16_t>                    experts_slab_;
     std::vector<uint16_t>                    counts_slab_;
+    std::vector<uint16_t>                    markov_slab_;
     std::unique_ptr<std::atomic<uint32_t>[]> seqs_;
 };
 

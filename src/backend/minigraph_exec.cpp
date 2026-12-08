@@ -3965,9 +3965,30 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
     tl_last_layer = layer;
     const uint32_t batch_seq = tl_batch_seq;
 
+    // Pack exact per-token expert ids (up to TELEMETRY_MARKOV_SLAB_ELEMS / n_k evenly-spaced tokens)
+    // so online cross-layer Markov updates work cleanly for decode, speculative verify, and prefill.
+    uint16_t tel_tok_ids[TELEMETRY_MARKOV_SLAB_ELEMS];
+    uint16_t tel_mk_ntok = 0;
+    uint8_t  tel_mk_k = 0;
+    if (n_k > 0 && n_k <= TELEMETRY_MARKOV_SLAB_ELEMS && n_k <= 255) {
+        const uint32_t max_tok = TELEMETRY_MARKOV_SLAB_ELEMS / n_k;
+        const uint32_t s_tok = (n_t <= max_tok) ? n_t : max_tok;
+        tel_mk_ntok = static_cast<uint16_t>(s_tok);
+        tel_mk_k    = static_cast<uint8_t>(n_k);
+        for (uint32_t si = 0; si < s_tok; ++si) {
+            const uint32_t t_idx = (s_tok == n_t) ? si : ((si * n_t) / s_tok);
+            for (uint32_t k = 0; k < n_k; ++k) {
+                const int32_t e = ids_compact[(size_t) t_idx * n_k + k];
+                tel_tok_ids[si * n_k + k] = (e >= 0 && e < static_cast<int32_t>(topo.n_expert))
+                    ? static_cast<uint16_t>(e) : UINT16_MAX;
+            }
+        }
+    }
+
     const uint64_t tsc_pin_start = tsc_now();
     sched.publish_layer_ids(static_cast<uint32_t>(layer), batch_seq, n_t,
-                            tsc_pin_start, tel_experts, tel_counts, tel_n_active);
+                            tsc_pin_start, tel_experts, tel_counts, tel_n_active,
+                            tel_tok_ids, tel_mk_ntok, tel_mk_k);
 
     uint64_t needed[BITMAP_WORDS] = { 0 };
     for (const auto & k : keys) expert_scheduler::bit_set(needed, k.expert);

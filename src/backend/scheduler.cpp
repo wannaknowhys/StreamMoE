@@ -263,6 +263,9 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
     prefetch_budget_.store(std::max<uint32_t>(1u, prefetch_max_budget_ / 2u), std::memory_order_relaxed);
     prefetch_win_hits_ = 0;
     prefetch_win_wasted_ = 0;
+    ssd_pf_max_cap_ = std::min<uint32_t>(48u, std::max<uint32_t>(8u, max_in_flight_ / 2u));
+    ssd_pf_cap_.store(std::min<uint32_t>(8u, ssd_pf_max_cap_), std::memory_order_relaxed);
+    ssd_pf_horizon_.store(1u, std::memory_order_relaxed);
     moves_in_flight_.store(0, std::memory_order_relaxed);
     if (const char* no_pf = std::getenv("STREAM_MOE_NO_PREFETCH"); no_pf && *no_pf == '1') {
         prefetch_enabled_.store(false, std::memory_order_relaxed);
@@ -548,8 +551,7 @@ void expert_scheduler::move_worker_main() {
             std::lock_guard<std::mutex> lk(move_mtx_);
             move_done_.push_back(std::move(t));
         }
-        // wake the global worker via the shared DIO engine? No - drain_moves is
-        // polled by worker_loop each tick; no explicit wake needed (1ms poll).
+        global_expert_scheduler::instance().notify_work();
     }
 }
 
@@ -655,7 +657,7 @@ void expert_scheduler::clear_directory(uint32_t layer, uint32_t expert) {
 }
 
 int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool,
-                                         uint32_t protect_layer) {
+                                         uint32_t protect_layer, double min_cand_val) {
     uint32_t gidx = group_of(layer);
     if (gidx == static_cast<uint32_t>(-1)) return -1;
     std::vector<const subpool_t*> pool_sps;
@@ -746,7 +748,9 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
         return false;
     };
 
-    for (int pass = 0; pass < 2 && victim < 0; ++pass) {
+    double victim_val = std::numeric_limits<double>::infinity();
+    const int max_pass = (min_cand_val >= 0.0) ? 1 : 2;
+    for (int pass = 0; pass < max_pass && victim < 0; ++pass) {
         const bool allow_fresh = (pass == 1);
         double best_val = std::numeric_limits<double>::infinity();
         for (uint32_t u_pos = 0; u_pos < n_g_layers; ++u_pos) {
@@ -778,9 +782,13 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
                     victim = static_cast<int32_t>(s);
                     v_layer = L_u;
                     v_expert = e;
+                    victim_val = val;
                 }
             }
         }
+    }
+    if (victim >= 0 && min_cand_val >= 0.0 && min_cand_val <= victim_val * 1.15) {
+        return -1; // value-density admission guardrail
     }
     if (victim < 0) {
         SCHED_DIAG("sched: alloc L" << layer << " E" << expert << " pool " << pool
@@ -878,7 +886,8 @@ const expert_scheduler::subpool_t* expert_scheduler::subpool_of_slot(int32_t slo
     return nullptr;
 }
 
-async_load_t* expert_scheduler::start_async_load(int32_t slot, uint32_t layer, uint32_t expert) {
+async_load_t* expert_scheduler::start_async_load(int32_t slot, uint32_t layer, uint32_t expert,
+                                                 bool is_prefetch) {
     if (load_free_.empty()) return nullptr;   // pool full: keep draining completions
     const uint32_t idx = load_free_.back();
     load_free_.pop_back();
@@ -894,6 +903,11 @@ async_load_t* expert_scheduler::start_async_load(int32_t slot, uint32_t layer, u
     t->plan = info.read_plan;
     t->failed = false;
     t->direct = false;   // per-slice direct now; staging when any slice is not direct
+    t->is_prefetch = is_prefetch;
+    t->read_bytes = 0;
+    for (uint32_t s = 0; s < t->plan.num_tensors; ++s) {
+        t->read_bytes += static_cast<uint32_t>(t->plan.slices[s].file_read_len);
+    }
     const size_t header_sz = align_ceil(sizeof(async_load_t), DIO_SECTOR_SIZE);
     t->staging = load_pool_ + static_cast<size_t>(idx) * load_stride_ + header_sz;
     t->pending = 0;
@@ -947,6 +961,8 @@ async_load_t* expert_scheduler::start_async_load(int32_t slot, uint32_t layer, u
         load_in_use_[idx] = 0;
         return nullptr;
     }
+    dio_in_flight_.fetch_add(1, std::memory_order_relaxed);
+    if (is_prefetch) ++dio_prefetch_in_flight_;
     return t;
 }
 
@@ -1045,12 +1061,17 @@ void expert_scheduler::settle_loaded(async_load_t* t) {
     if (!t->failed) {
         slots_[t->slot].mark_ready();
         dir_->set(t->layer, t->expert, t->pool, t->slot);
-        n_misses_.fetch_add(1, std::memory_order_relaxed);
+        if (!t->is_prefetch) {
+            n_misses_.fetch_add(1, std::memory_order_relaxed);
+        }
         SCHED_DIAG("sched: loaded L" << t->layer << " E" << t->expert
                   << " -> pool " << t->pool << " slot " << t->slot
                   << " (staging_mask=" << (unsigned)t->staging_mask << ")"
                   << " dio=" << (t->dio_tsc > t->req_tsc ? tsc_delta_ns(t->dio_tsc - t->req_tsc) / 1000 : 0) << "us");
     } else {
+        if (t->is_prefetch && t->slot < prefetched_slot_.size()) {
+            prefetched_slot_[t->slot] = 0;
+        }
         slots_[t->slot].mark_failed();
         // Revert LOADING -> ABSENT so a later retry can reload the
         // expert (an ABSENT dir entry is what triggers a new load). A
@@ -1205,6 +1226,12 @@ void expert_scheduler::drain_completions(aio_req_t** done, uint32_t n) {
         --t->pending;
         if (t->pending == 0) {
             t->dio_tsc = tsc_now();   // [TMR] all sub-tensor DIO reads complete
+            const uint32_t prev_if = dio_in_flight_.load(std::memory_order_relaxed);
+            if (prev_if > 0) dio_in_flight_.store(prev_if - 1, std::memory_order_relaxed);
+            if (t->is_prefetch && dio_prefetch_in_flight_ > 0) --dio_prefetch_in_flight_;
+            if (!t->failed && t->dio_tsc > t->req_tsc) {
+                record_ssd_completion(tsc_delta_ns(t->dio_tsc - t->req_tsc), t->read_bytes);
+            }
             const subpool_t* osp = subpool_of_slot(static_cast<int32_t>(t->slot));
             if (!t->failed && osp && !osp->host_mapped) {
                 // The bytes are all in staging; the slot is a device address.
@@ -1362,8 +1389,11 @@ void expert_scheduler::update_alpha() {
 
 void expert_scheduler::publish_layer_ids(uint32_t layer, uint32_t batch_seq, uint32_t n_t,
                                          uint64_t tsc_ids, const uint16_t* experts,
-                                         const uint16_t* counts, uint16_t n_active) {
-    telemetry_.try_push_ids(layer, batch_seq, n_t, tsc_ids, experts, counts, n_active);
+                                         const uint16_t* counts, uint16_t n_active,
+                                         const uint16_t* tok_ids, uint16_t markov_n_tok, uint8_t markov_k) {
+    telemetry_.try_push_ids(layer, batch_seq, n_t, tsc_ids, experts, counts, n_active,
+                            tok_ids, markov_n_tok, markov_k);
+    global_expert_scheduler::instance().notify_work();
 }
 
 void expert_scheduler::publish_layer_timing(uint32_t layer, uint32_t batch_seq, uint32_t n_t,
@@ -1371,13 +1401,15 @@ void expert_scheduler::publish_layer_timing(uint32_t layer, uint32_t batch_seq, 
                                             uint64_t tsc_exec_done, uint32_t n_hit, uint32_t n_miss) {
     telemetry_.try_push_timing(layer, batch_seq, n_t, tsc_pin_start, tsc_pin_done,
                                tsc_exec_done, n_hit, n_miss);
+    global_expert_scheduler::instance().notify_work();
 }
 
 bool expert_scheduler::drain_telemetry() {
     bool drained_any = false;
     telemetry_hdr_t hdr{};
     const uint32_t buf_cap = static_cast<uint32_t>(drain_exp_buf_.size());
-    while (telemetry_.pop(hdr, drain_exp_buf_.data(), drain_cnt_buf_.data(), buf_cap)) {
+    while (telemetry_.pop(hdr, drain_exp_buf_.data(), drain_cnt_buf_.data(), buf_cap,
+                          drain_tok_buf_, TELEMETRY_MARKOV_SLAB_ELEMS)) {
         drained_any = true;
         n_telemetry_events_.fetch_add(1, std::memory_order_relaxed);
         const uint64_t now = tsc_now();
@@ -1398,58 +1430,84 @@ bool expert_scheduler::drain_telemetry() {
                 last_token_batch_seq_ = hdr.batch_seq;
                 stats_.notify_tokens_generated(hdr.n_t);
             }
-            // Account prefetch hits on the fastest tier for this layer's active experts
+            // Account prefetch hits across all tiers of this layer's group (VRAM + RAM/LLC)
             const uint32_t cur_gidx = group_of(hdr.layer);
-            if (cur_gidx < group_tiers_.size() && !group_tiers_[cur_gidx].empty()) {
-                const uint32_t top_pool = group_tiers_[cur_gidx][0];
-                for (uint16_t i = 0; i < hdr.n_active; ++i) {
-                    const uint32_t s = dir_->find(hdr.layer, drain_exp_buf_[i], top_pool);
-                    if (s != SLOT_UNASSIGNED && s < prefetched_slot_.size() && prefetched_slot_[s]) {
-                        prefetched_slot_[s] = 0;
-                        n_prefetch_hits_.fetch_add(1, std::memory_order_relaxed);
-                        ++prefetch_win_hits_;
-                        update_prefetch_guardrail();
+            if (cur_gidx < group_tiers_.size()) {
+                for (uint32_t pool_id : group_tiers_[cur_gidx]) {
+                    for (uint16_t i = 0; i < hdr.n_active; ++i) {
+                        const uint32_t s = dir_->find(hdr.layer, drain_exp_buf_[i], pool_id);
+                        if (s != SLOT_UNASSIGNED && s < prefetched_slot_.size() && prefetched_slot_[s]) {
+                            prefetched_slot_[s] = 0;
+                            n_prefetch_hits_.fetch_add(1, std::memory_order_relaxed);
+                            ++prefetch_win_hits_;
+                            update_prefetch_guardrail();
+                        }
                     }
                 }
             }
-            // Online cross-layer Markov update + background d=1 prefetch for decode steps
-            if (hdr.n_t == 1) {
-                if (prev_layer_valid_ && prev_batch_seq_ == hdr.batch_seq &&
-                    hdr.layer == prev_layer_ + 1) {
+            // Online per-token cross-layer Markov update for ANY batch size (decode, verify, prefill)
+            if (prev_layer_valid_ && prev_batch_seq_ == hdr.batch_seq &&
+                hdr.layer == prev_layer_ + 1) {
+                if (hdr.markov_n_tok > 0 && hdr.markov_k > 0 &&
+                    hdr.markov_n_tok == prev_markov_n_tok_ && hdr.markov_k == prev_markov_k_) {
+                    const uint32_t mk_k = hdr.markov_k;
+                    for (uint16_t ti = 0; ti < hdr.markov_n_tok; ++ti) {
+                        stats_.record_cross_layer(hdr.layer,
+                                                  prev_tok_buf_ + static_cast<size_t>(ti) * mk_k, mk_k,
+                                                  drain_tok_buf_ + static_cast<size_t>(ti) * mk_k, mk_k);
+                    }
+                } else if (hdr.n_t == 1) {
                     stats_.record_cross_layer(hdr.layer,
                                               prev_layer_exp_buf_.data(), prev_layer_n_active_,
                                               drain_exp_buf_.data(), hdr.n_active);
                 }
-                const uint16_t n_copy = (hdr.n_active <= buf_cap)
-                    ? hdr.n_active : static_cast<uint16_t>(buf_cap);
-                if (n_copy > 0) {
-                    std::memcpy(prev_layer_exp_buf_.data(), drain_exp_buf_.data(),
-                                static_cast<size_t>(n_copy) * sizeof(uint16_t));
-                }
-                prev_layer_n_active_ = n_copy;
-                prev_layer_ = hdr.layer;
-                prev_batch_seq_ = hdr.batch_seq;
-                prev_layer_valid_ = true;
-
-                maybe_prefetch_next_layer(hdr.layer, drain_exp_buf_.data(), n_copy);
-            } else {
-                prev_layer_valid_ = false;
             }
+            const uint16_t n_copy = (hdr.n_active <= buf_cap)
+                ? hdr.n_active : static_cast<uint16_t>(buf_cap);
+            if (n_copy > 0) {
+                std::memcpy(prev_layer_exp_buf_.data(), drain_exp_buf_.data(),
+                            static_cast<size_t>(n_copy) * sizeof(uint16_t));
+            }
+            prev_layer_n_active_ = n_copy;
+            const uint32_t mk_elems = static_cast<uint32_t>(hdr.markov_n_tok) * static_cast<uint32_t>(hdr.markov_k);
+            if (mk_elems > 0 && mk_elems <= TELEMETRY_MARKOV_SLAB_ELEMS) {
+                std::memcpy(prev_tok_buf_, drain_tok_buf_, static_cast<size_t>(mk_elems) * sizeof(uint16_t));
+                prev_markov_n_tok_ = hdr.markov_n_tok;
+                prev_markov_k_ = hdr.markov_k;
+            } else {
+                prev_markov_n_tok_ = 0;
+                prev_markov_k_ = 0;
+            }
+            prev_layer_ = hdr.layer;
+            prev_batch_seq_ = hdr.batch_seq;
+            prev_layer_valid_ = true;
+
+            // Proactive cross-layer prefetch for ANY batch size B = hdr.n_t
+            maybe_prefetch_ahead(hdr.layer, hdr.n_t, drain_exp_buf_.data(), n_copy);
         } else if (hdr.kind == TELEMETRY_LAYER_TIMING) {
             if (hdr.tsc_b >= hdr.tsc_a && hdr.tsc_c >= hdr.tsc_b) {
                 const double pin_ns = static_cast<double>(tsc_delta_ns(hdr.tsc_b - hdr.tsc_a));
                 const double cmp_ns = static_cast<double>(tsc_delta_ns(hdr.tsc_c - hdr.tsc_b));
-                if (hdr.n_t == 1) {
+                t_layer_last_ns_ = (t_layer_last_ns_ == 0.0) ? cmp_ns : (t_layer_last_ns_ * 0.8 + cmp_ns * 0.2);
+                if (hdr.n_t <= 1) {
                     const double p_cmp = decode_compute_ema_ns_.load(std::memory_order_relaxed);
                     decode_compute_ema_ns_.store(p_cmp == 0.0 ? cmp_ns : (p_cmp * 0.9 + cmp_ns * 0.1),
                                                  std::memory_order_relaxed);
                     const double p_wait = decode_pin_wait_ema_ns_.load(std::memory_order_relaxed);
                     decode_pin_wait_ema_ns_.store(p_wait == 0.0 ? pin_ns : (p_wait * 0.9 + pin_ns * 0.1),
                                                   std::memory_order_relaxed);
+                    t_layer_f1_ns_ = (t_layer_f1_ns_ == 0.0) ? cmp_ns : (t_layer_f1_ns_ * 0.85 + cmp_ns * 0.15);
                 } else {
                     const double p_pre = prefill_compute_ema_ns_.load(std::memory_order_relaxed);
                     prefill_compute_ema_ns_.store(p_pre == 0.0 ? cmp_ns : (p_pre * 0.9 + cmp_ns * 0.1),
                                                   std::memory_order_relaxed);
+                    if (t_layer_f1_ns_ > 0.0) {
+                        const double v_samp = std::max(0.0, (cmp_ns - t_layer_f1_ns_) / static_cast<double>(hdr.n_t - 1));
+                        t_layer_v_ns_ = (t_layer_v_ns_ == 0.0) ? v_samp : (t_layer_v_ns_ * 0.85 + v_samp * 0.15);
+                    } else {
+                        const double v_samp = cmp_ns / static_cast<double>(hdr.n_t);
+                        t_layer_v_ns_ = (t_layer_v_ns_ == 0.0) ? v_samp : (t_layer_v_ns_ * 0.85 + v_samp * 0.15);
+                    }
                 }
             }
         }
@@ -1471,8 +1529,74 @@ void expert_scheduler::update_prefetch_guardrail() {
     prefetch_win_wasted_ = 0;
 }
 
+double expert_scheduler::estimate_layer_ns(uint32_t n_t) const {
+    const double b = static_cast<double>(std::max<uint32_t>(1u, n_t));
+    if (t_layer_f1_ns_ > 0.0) {
+        return t_layer_f1_ns_ + t_layer_v_ns_ * (b - 1.0);
+    }
+    if (t_layer_last_ns_ > 0.0) return t_layer_last_ns_;
+    return 5'000'000.0;
+}
+
+void expert_scheduler::record_ssd_completion(uint64_t dio_ns, uint32_t bytes) {
+    const double lat = static_cast<double>(dio_ns);
+    const double prev_ema = ssd_lat_ema_ns_.load(std::memory_order_relaxed);
+    const double new_ema = (prev_ema == 0.0) ? lat : (prev_ema * 0.85 + lat * 0.15);
+    ssd_lat_ema_ns_.store(new_ema, std::memory_order_relaxed);
+
+    const uint32_t inflight = dio_in_flight_.load(std::memory_order_relaxed);
+    double base = ssd_lat_base_ns_.load(std::memory_order_relaxed);
+    if (base == 0.0) {
+        base = lat;
+    } else if (lat < base) {
+        base = base * 0.8 + lat * 0.2;
+    } else if (inflight <= 2) {
+        base = base * 0.95 + lat * 0.05;
+    } else {
+        base = std::min(new_ema, base * 1.001);
+    }
+    ssd_lat_base_ns_.store(base, std::memory_order_relaxed);
+
+    const uint64_t now = tsc_now();
+    if (ssd_win_start_tsc_ == 0) ssd_win_start_tsc_ = now;
+    ssd_win_bytes_ += bytes;
+    ++ssd_win_done_;
+    const uint64_t dt_ns = (now > ssd_win_start_tsc_) ? tsc_delta_ns(now - ssd_win_start_tsc_) : 0;
+    if (ssd_win_done_ >= 24 || dt_ns >= 50'000'000ULL) {
+        if (dt_ns > 0 && ssd_win_bytes_ > 0) {
+            const double gbps = static_cast<double>(ssd_win_bytes_) / static_cast<double>(dt_ns);
+            const double prev_bw = ssd_bw_gbps_.load(std::memory_order_relaxed);
+            ssd_bw_gbps_.store(prev_bw == 0.0 ? gbps : (prev_bw * 0.7 + gbps * 0.3),
+                               std::memory_order_relaxed);
+        }
+        ssd_win_start_tsc_ = now;
+        ssd_win_bytes_ = 0;
+        ssd_win_done_ = 0;
+    }
+
+    ++ssd_knee_samples_;
+    if (ssd_knee_samples_ >= 16) {
+        ssd_knee_samples_ = 0;
+        update_ssd_prefetch_cap();
+    }
+}
+
+void expert_scheduler::update_ssd_prefetch_cap() {
+    const double base = ssd_lat_base_ns_.load(std::memory_order_relaxed);
+    const double cur  = ssd_lat_ema_ns_.load(std::memory_order_relaxed);
+    if (base <= 0.0 || cur <= 0.0) return;
+    const double ratio = cur / base;
+    uint32_t cap = ssd_pf_cap_.load(std::memory_order_relaxed);
+    if (ratio < 1.35) {
+        cap = std::min<uint32_t>(ssd_pf_max_cap_, cap + 2u);
+    } else if (ratio > 1.80) {
+        cap = (cap > 4u) ? (cap - 2u) : 2u;
+    }
+    ssd_pf_cap_.store(cap, std::memory_order_relaxed);
+}
+
 bool expert_scheduler::promote_expert_nine(uint32_t layer, uint32_t expert, uint32_t dst_pool,
-                                           uint32_t protect_layer) {
+                                           uint32_t protect_layer, double min_cand_val) {
     const uint32_t gidx = group_of(layer);
     if (gidx == static_cast<uint32_t>(-1)) return false;
     const expert_state dst_st = dir_->state(layer, expert, dst_pool);
@@ -1492,7 +1616,7 @@ bool expert_scheduler::promote_expert_nine(uint32_t layer, uint32_t expert, uint
     }
     if (src_slot == SLOT_UNASSIGNED) return false;
 
-    const int32_t dst_slot = alloc_or_evict(layer, expert, dst_pool, protect_layer);
+    const int32_t dst_slot = alloc_or_evict(layer, expert, dst_pool, protect_layer, min_cand_val);
     if (dst_slot < 0) return false;
 
     if (submit_move(layer, expert, src_pool, src_slot, dst_pool, static_cast<uint32_t>(dst_slot),
@@ -1511,67 +1635,175 @@ bool expert_scheduler::promote_expert_nine(uint32_t layer, uint32_t expert, uint
     return false;
 }
 
-void expert_scheduler::maybe_prefetch_next_layer(uint32_t cur_layer, const uint16_t* cur_experts,
-                                                 uint16_t n_cur) {
+void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
+                                            const uint16_t* cur_experts, uint16_t n_cur) {
     if (!prefetch_enabled_.load(std::memory_order_relaxed)) return;
-    if (active_present_) return; // never starve demand loads
+    if (active_present_) return; // demand misses strictly preempt speculative prefetch
     if (!topo_ || topo_->n_layer < 2) return;
 
-    const uint32_t next_layer = (cur_layer + 1) % topo_->n_layer;
-    const uint32_t gidx = group_of(next_layer);
-    if (gidx >= group_tiers_.size() || group_tiers_[gidx].size() < 2) return;
+    const uint32_t B = std::max<uint32_t>(1u, n_t);
+    const double t_layer_ns = std::max(100'000.0, estimate_layer_ns(B));
+    const double t_ssd_raw  = ssd_lat_ema_ns_.load(std::memory_order_relaxed);
+    const double t_ssd_ns   = (t_ssd_raw > 0.0) ? t_ssd_raw : 10'000'000.0;
+    const uint32_t d_max_cap = std::max<uint32_t>(1u, std::min<uint32_t>(6u, topo_->n_layer / 4u));
+    const uint32_t d_time    = static_cast<uint32_t>(std::ceil(t_ssd_ns / t_layer_ns));
+    const uint32_t D_ssd     = std::max<uint32_t>(1u, std::min<uint32_t>(d_time, d_max_cap));
+    ssd_pf_horizon_.store(D_ssd, std::memory_order_relaxed);
 
-    const uint32_t dst_pool = group_tiers_[gidx][0];
-    const uint32_t budget = prefetch_budget_.load(std::memory_order_relaxed);
-    if (budget == 0) return;
+    const double uniform_p = static_cast<double>(std::max<uint32_t>(1u, topo_->n_expert_used))
+                           / static_cast<double>(std::max<uint32_t>(1u, topo_->n_expert));
 
-    const uint32_t max_inflight = std::max<uint32_t>(4u, prefetch_max_budget_);
-    if (moves_in_flight_.load(std::memory_order_relaxed) >= max_inflight) return;
+    // Path A: fast inter-device promotion (RAM -> VRAM, d = 1)
+    {
+        const uint32_t next_layer = (cur_layer + 1) % topo_->n_layer;
+        const uint32_t gidx = group_of(next_layer);
+        if (gidx < group_tiers_.size() && group_tiers_[gidx].size() >= 2) {
+            const uint32_t dst_pool = group_tiers_[gidx][0];
+            const uint32_t budget = prefetch_budget_.load(std::memory_order_relaxed);
+            const uint32_t max_move_if = std::max<uint32_t>(4u, prefetch_max_budget_);
+            if (budget > 0 && moves_in_flight_.load(std::memory_order_relaxed) < max_move_if) {
+                static constexpr uint32_t MAX_PF_BATCH = 32;
+                const uint32_t k = std::min<uint32_t>(budget, MAX_PF_BATCH);
+                uint32_t top_e[MAX_PF_BATCH];
+                double   top_s[MAX_PF_BATCH];
+                uint32_t n_cand = 0;
 
-    // Zero-alloc fixed top-K scan over experts missing in dst_pool but READY in a lower tier
-    static constexpr uint32_t MAX_PF_BATCH = 32;
-    const uint32_t k = std::min<uint32_t>(budget, MAX_PF_BATCH);
-    uint32_t top_e[MAX_PF_BATCH];
-    double   top_s[MAX_PF_BATCH];
-    uint32_t n_cand = 0;
+                for (uint32_t e = 0; e < topo_->n_expert; ++e) {
+                    const expert_state dst_st = dir_->state(next_layer, e, dst_pool);
+                    if (dst_st == EXPERT_READY || dst_st == EXPERT_LOADING || dst_st == EXPERT_MOVING_IN) continue;
+                    bool in_lower = false;
+                    for (uint32_t lp = next_tier_pool(gidx, dst_pool); lp != UINT32_MAX; lp = next_tier_pool(gidx, lp)) {
+                        if (dir_->find(next_layer, e, lp) != SLOT_UNASSIGNED) { in_lower = true; break; }
+                    }
+                    if (!in_lower) continue;
 
-    for (uint32_t e = 0; e < topo_->n_expert; ++e) {
-        const expert_state dst_st = dir_->state(next_layer, e, dst_pool);
-        if (dst_st == EXPERT_READY || dst_st == EXPERT_LOADING || dst_st == EXPERT_MOVING_IN) continue;
-        bool in_lower = false;
-        for (uint32_t lp = next_tier_pool(gidx, dst_pool); lp != UINT32_MAX; lp = next_tier_pool(gidx, lp)) {
-            if (dir_->find(next_layer, e, lp) != SLOT_UNASSIGNED) { in_lower = true; break; }
-        }
-        if (!in_lower) continue;
+                    double p_tok = (B <= 8 && n_cur > 0)
+                        ? stats_.score_next_layer_markov(next_layer, cur_experts, n_cur, e)
+                        : stats_.get_combined_prob(next_layer, e);
+                    if (p_tok <= 0.0 && B >= 8) p_tok = uniform_p;
+                    if (p_tok <= 0.0) continue;
+                    const double p_use = (B == 1) ? p_tok
+                        : (1.0 - std::pow(1.0 - std::min(p_tok, 0.999), static_cast<double>(B)));
 
-        const double sc = stats_.score_next_layer_markov(next_layer, cur_experts, n_cur, e);
-        if (sc <= 0.0) continue;
-
-        if (n_cand < k) {
-            uint32_t pos = n_cand++;
-            while (pos > 0 && sc > top_s[pos - 1]) {
-                top_s[pos] = top_s[pos - 1];
-                top_e[pos] = top_e[pos - 1];
-                --pos;
+                    if (n_cand < k) {
+                        uint32_t pos = n_cand++;
+                        while (pos > 0 && p_use > top_s[pos - 1]) {
+                            top_s[pos] = top_s[pos - 1];
+                            top_e[pos] = top_e[pos - 1];
+                            --pos;
+                        }
+                        top_s[pos] = p_use;
+                        top_e[pos] = e;
+                    } else if (p_use > top_s[k - 1]) {
+                        uint32_t pos = k - 1;
+                        while (pos > 0 && p_use > top_s[pos - 1]) {
+                            top_s[pos] = top_s[pos - 1];
+                            top_e[pos] = top_e[pos - 1];
+                            --pos;
+                        }
+                        top_s[pos] = p_use;
+                        top_e[pos] = e;
+                    }
+                }
+                for (uint32_t i = 0; i < n_cand; ++i) {
+                    if (moves_in_flight_.load(std::memory_order_relaxed) >= max_move_if) break;
+                    const double cand_val = (top_s[i] * 1.0) / 1.05;
+                    if (!promote_expert_nine(next_layer, top_e[i], dst_pool,
+                                             /*protect_layer=*/next_layer, cand_val)) {
+                        break;
+                    }
+                }
             }
-            top_s[pos] = sc;
-            top_e[pos] = e;
-        } else if (sc > top_s[k - 1]) {
-            uint32_t pos = k - 1;
-            while (pos > 0 && sc > top_s[pos - 1]) {
-                top_s[pos] = top_s[pos - 1];
-                top_e[pos] = top_e[pos - 1];
-                --pos;
-            }
-            top_s[pos] = sc;
-            top_e[pos] = e;
         }
     }
 
-    for (uint32_t i = 0; i < n_cand; ++i) {
-        if (moves_in_flight_.load(std::memory_order_relaxed) >= max_inflight) break;
-        if (!promote_expert_nine(next_layer, top_e[i], dst_pool, /*protect_layer=*/next_layer)) {
-            break; // dst_pool saturated or demote in flight; stop for this tick
+    // Path B: SSD -> LLC async DIO prefetch across d = 1..D_ssd
+    const uint32_t pf_cap = ssd_pf_cap_.load(std::memory_order_relaxed);
+    if (dio_prefetch_in_flight_ >= pf_cap) return;
+    if (load_free_.size() <= 8) return; // keep headroom for demand misses
+    const double base_ns = ssd_lat_base_ns_.load(std::memory_order_relaxed);
+    if (base_ns > 0.0 && t_ssd_raw > base_ns * 1.80) return;
+
+    const uint32_t avail_slots = std::min<uint32_t>(
+        pf_cap - dio_prefetch_in_flight_,
+        static_cast<uint32_t>(load_free_.size() - 8));
+    if (avail_slots == 0) return;
+
+    static constexpr uint32_t MAX_SSD_CAND = 48;
+    const uint32_t k_max = std::min<uint32_t>(avail_slots, MAX_SSD_CAND);
+    struct ssd_cand_t { uint32_t layer; uint32_t expert; uint32_t pool; double val; };
+    ssd_cand_t cands[MAX_SSD_CAND];
+    uint32_t n_cands = 0;
+
+    for (uint32_t d = 1; d <= D_ssd; ++d) {
+        const uint32_t L = (cur_layer + d) % topo_->n_layer;
+        const uint32_t gidx = group_of(L);
+        if (gidx >= group_tiers_.size() || group_tiers_[gidx].empty()) continue;
+        const uint32_t dst_pool = group_tiers_[gidx].back();
+        const double dist_denom = 1.0 + 0.05 * static_cast<double>(d);
+
+        for (uint32_t e = 0; e < topo_->n_expert; ++e) {
+            bool present_anywhere = false;
+            for (uint32_t tp : group_tiers_[gidx]) {
+                const expert_state st = dir_->state(L, e, tp);
+                if (st == EXPERT_READY || st == EXPERT_LOADING || st == EXPERT_MOVING_IN) {
+                    present_anywhere = true;
+                    break;
+                }
+            }
+            if (present_anywhere) continue;
+
+            double p_tok = 0.0;
+            if (d == 1 && B <= 8 && n_cur > 0) {
+                p_tok = stats_.score_next_layer_markov(L, cur_experts, n_cur, e);
+            } else {
+                p_tok = stats_.get_combined_prob(L, e);
+            }
+            if (p_tok <= 0.0 && B >= 4) {
+                p_tok = uniform_p;
+            }
+            if (p_tok <= 0.0) continue;
+
+            const double p_use = (B == 1) ? std::min(p_tok, 1.0)
+                : (1.0 - std::pow(1.0 - std::min(p_tok, 0.999), static_cast<double>(B)));
+            const double val = (p_use * 4.0) / dist_denom;
+
+            if (n_cands < k_max) {
+                uint32_t pos = n_cands++;
+                while (pos > 0 && val > cands[pos - 1].val) {
+                    cands[pos] = cands[pos - 1];
+                    --pos;
+                }
+                cands[pos] = { L, e, dst_pool, val };
+            } else if (val > cands[k_max - 1].val) {
+                uint32_t pos = k_max - 1;
+                while (pos > 0 && val > cands[pos - 1].val) {
+                    cands[pos] = cands[pos - 1];
+                    --pos;
+                }
+                cands[pos] = { L, e, dst_pool, val };
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < n_cands; ++i) {
+        if (dio_prefetch_in_flight_ >= pf_cap || load_free_.size() <= 8) break;
+        const auto& c = cands[i];
+        const int32_t dst_slot = alloc_or_evict(c.layer, c.expert, c.pool,
+                                                /*protect_layer=*/cur_layer, c.val);
+        if (dst_slot < 0) continue;
+        dir_->transition(c.layer, c.expert, c.pool, EXPERT_LOADING, static_cast<uint32_t>(dst_slot));
+        if (start_async_load(dst_slot, c.layer, c.expert, /*is_prefetch=*/true)) {
+            if (static_cast<size_t>(dst_slot) < prefetched_slot_.size()) {
+                prefetched_slot_[dst_slot] = 1;
+            }
+            n_prefetch_issued_.fetch_add(1, std::memory_order_relaxed);
+            SCHED_DIAG("expert_scheduler: SSD prefetch L" << c.layer << " E" << c.expert
+                      << " -> pool " << c.pool << " slot " << dst_slot);
+        } else {
+            dir_->transition(c.layer, c.expert, c.pool, EXPERT_ABSENT, SLOT_UNASSIGNED);
+            slots_[dst_slot].release_to_empty();
+            break;
         }
     }
 }
@@ -1657,6 +1889,7 @@ int32_t expert_scheduler::pin_layer(uint32_t layer, const uint64_t* needed, batc
 
     const auto stall_t0 = std::chrono::steady_clock::now();
     requests_.push(req);                 // MPSC batch submit (blocking if full)
+    global_expert_scheduler::instance().notify_work();
     await.wait();                        // wake-once: done == target, or failed
     const uint64_t stall_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - stall_t0).count());
     n_pin_stalls_.fetch_add(1, std::memory_order_relaxed);
@@ -1704,7 +1937,8 @@ global_expert_scheduler& global_expert_scheduler::instance() {
 }
 
 global_expert_scheduler::~global_expert_scheduler() {
-    { std::lock_guard<std::mutex> lk(mtx_); running_ = false; }
+    { std::lock_guard<std::mutex> lk(mtx_); running_.store(false, std::memory_order_release); }
+    notify_work();
     if (worker_.joinable()) worker_.join();
 }
 
@@ -1715,9 +1949,10 @@ void global_expert_scheduler::register_scheduler(expert_scheduler* s) {
     // never torn down per-pool (a pool unregistering while others remain, or
     // re-registering later, must not restart/race the thread).
     if (!worker_.joinable()) {
-        running_ = true;
+        running_.store(true, std::memory_order_release);
         worker_ = std::thread(&global_expert_scheduler::worker_loop, this);
     }
+    notify_work();
 }
 
 void global_expert_scheduler::unregister_scheduler(expert_scheduler* s) {
@@ -1786,20 +2021,26 @@ void expert_scheduler::debug_dump_exit_slots() const {
 }
 
 void global_expert_scheduler::worker_loop() {
+    uint64_t last_activity_tsc = tsc_now();
     for (;;) {
+        // Snapshot wake epoch BEFORE polling so no producer wake is ever lost.
+        const uint32_t ep = wake_epoch_.load(std::memory_order_acquire);
         std::vector<expert_scheduler*> snap;
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            if (!running_) break;
+            if (!running_.load(std::memory_order_acquire)) break;
             snap = schedulers_;
         }
         bool any = false;
-        // 1. drain each pool's DIO completions (shared engine in production -
-        //    a completion may belong to another pool; dispatch by owner).
+        bool any_inflight_dio = false;
+        bool any_active_work = false;
+        async_dio_engine* primary_dio = nullptr;
+
         for (auto* s : snap) {
             if (!s->is_running()) continue;
             async_dio_engine* dio = s->dio_engine();
             if (!dio) continue;
+            if (!primary_dio) primary_dio = dio;
             aio_req_t* done[64];
             const uint32_t n = dio->wait_events(done, 64, 0, 0);
             if (n) any = true;
@@ -1810,30 +2051,47 @@ void global_expert_scheduler::worker_loop() {
                 }
             }
         }
-        // 1b. settle HtoD-pending loads (Phase 2): a load that targeted a
-        // non-host-mapped slot finishes here, once its staging -> device
-        // copies complete (polled, never blocking the scheduler thread).
         for (auto* s : snap) {
             if (s->is_running() && s->drain_htod()) any = true;
         }
-        // 2. accept alloc requests from every registered pool.
         for (auto* s : snap) {
             if (s->is_running() && s->accept_requests()) any = true;
         }
-        // 2b. finish async cross-pool moves (dst READY + dir, src released).
         for (auto* s : snap) {
             if (s->is_running()) s->drain_moves();
         }
-        // 2c. drain full-layer routing ids & timing telemetry (updates EST1/EMA/Markov).
         for (auto* s : snap) {
             if (s->is_running() && s->drain_telemetry()) any = true;
         }
-        // 3. adapt eviction alpha (overall hit-rate EMA, scheduler-thread owned).
         for (auto* s : snap) {
-            if (s->is_running()) s->update_alpha();
+            if (!s->is_running()) continue;
+            s->update_alpha();
+            if (s->has_inflight_dio()) any_inflight_dio = true;
+            if (s->has_active_work())  any_active_work = true;
         }
-        if (!any) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (any) {
+            last_activity_tsc = tsc_now();
+            continue;
+        }
+        // Event-driven wait: zero sleep_for(1ms) during active inference or in-flight IO.
+        if (any_inflight_dio && primary_dio) {
+            aio_req_t* done[64];
+            const uint32_t n = primary_dio->wait_events(done, 64, 1, 1);
+            if (n) {
+                last_activity_tsc = tsc_now();
+                for (uint32_t i = 0; i < n; ++i) {
+                    async_load_t* t = static_cast<async_load_t*>(done[i]->user_data);
+                    if (t->sched && t->sched->is_running()) {
+                        t->sched->drain_completions(&done[i], 1);
+                    }
+                }
+            }
+        } else if (any_active_work || tsc_delta_ns(tsc_now() - last_activity_tsc) < 20'000'000ULL) {
+            std::this_thread::yield();
+        } else if (running_.load(std::memory_order_acquire) &&
+                   wake_epoch_.load(std::memory_order_acquire) == ep) {
+            // Truly idle (no inference/IO for >20ms): park on WaitOnAddress/futex.
+            slot_wait_addr(&wake_epoch_, &ep, sizeof(ep));
         }
     }
 }

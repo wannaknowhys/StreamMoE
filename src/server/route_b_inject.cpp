@@ -565,6 +565,9 @@ size_t route_b_format_perf_delta(char* buf, size_t buf_sz) {
     std::string pool_names[8];
     pool_names[0] = "RAM";
 
+    uint64_t pref_waste = 0;
+    double ssd_base_ms = 0.0, ssd_cur_ms = 0.0, ssd_bw = 0.0;
+    uint32_t ssd_cap = 0, ssd_hor = 0;
     for (const auto& mp : g_pools) {
         if (!mp->sched) continue;
         const auto& sc = *mp->sched;
@@ -573,8 +576,16 @@ size_t route_b_format_perf_delta(char* buf, size_t buf_sz) {
         misses    += sc.disk_misses();
         pref_iss  += sc.prefetch_issued();
         pref_hits += sc.prefetch_hits();
+        pref_waste += sc.prefetch_wasted();
         stalls    += sc.pin_stalls();
         stall_ns  += sc.pin_stall_ns();
+        if (sc.ssd_lat_cur_ns() > 0.0 && ssd_cur_ms == 0.0) {
+            ssd_base_ms = sc.ssd_lat_base_ns() / 1e6;
+            ssd_cur_ms  = sc.ssd_lat_cur_ns() / 1e6;
+            ssd_bw      = sc.ssd_bw_gbps();
+            ssd_cap     = sc.ssd_pf_cap();
+            ssd_hor     = sc.ssd_pf_horizon();
+        }
         uint32_t np = std::min<uint32_t>(sc.n_pools(), 8);
         if (np > max_pools) max_pools = np;
         for (uint32_t p = 0; p < np; ++p) {
@@ -636,7 +647,7 @@ size_t route_b_format_perf_delta(char* buf, size_t buf_sz) {
 
     int w = std::snprintf(
         buf, buf_sz,
-        "stream_moe: pin=%llu/%llu (%.1f%%) [%s] miss=%llu pref=%llu/%llu (%.1f%%) stall=%llu (%.1f ms) rounds=%llu/%llu (%.2f/L, dev=%llu cpu=%llu)",
+        "stream_moe: pin=%llu/%llu (%.1f%%) [%s] miss=%llu pref=%llu/%llu (%.1f%%, waste=%llu) stall=%llu (%.1f ms) ssd=%.1f/%.1fms(%.2fGB/s,cap=%u,D=%u) rounds=%llu/%llu (%.2f/L, dev=%llu cpu=%llu)",
         static_cast<unsigned long long>(d_hit),
         static_cast<unsigned long long>(d_look),
         hit_pct,
@@ -645,8 +656,14 @@ size_t route_b_format_perf_delta(char* buf, size_t buf_sz) {
         static_cast<unsigned long long>(d_phit),
         static_cast<unsigned long long>(d_piss),
         pref_pct,
+        static_cast<unsigned long long>(pref_waste),
         static_cast<unsigned long long>(d_stl),
         stall_ms,
+        ssd_base_ms,
+        ssd_cur_ms,
+        ssd_bw,
+        ssd_cap,
+        ssd_hor,
         static_cast<unsigned long long>(d_rnd),
         static_cast<unsigned long long>(d_lay),
         r_per_l,
