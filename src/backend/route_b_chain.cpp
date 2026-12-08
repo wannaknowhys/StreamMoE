@@ -58,6 +58,7 @@ struct route_b_chain_state_t {
     std::unordered_map<const ggml_tensor*, std::string> node_dev;
     std::unordered_map<const ggml_tensor*, ggml_backend_dev_t> node_physical;
     std::vector<route_b_relay_t> relays;
+    std::vector<ggml_tensor*> relay_views;
     ggml_context * relay_ctx = nullptr;
 #if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
     std::vector<const ggml_tensor*> export_retained;
@@ -91,6 +92,7 @@ static route_b_chain_state_t & st() {
 #define g_node_dev           (st().node_dev)
 #define g_node_physical      (st().node_physical)
 #define g_relays             (st().relays)
+#define g_relay_views        (st().relay_views)
 #define g_relay_ctx          (st().relay_ctx)
 #define g_export_retained    (st().export_retained)
 #define g_layer_exec         (st().layer_exec)
@@ -465,6 +467,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     // (numerics unchanged). Covers cross-layer carry, `cur` (before the closure)
     // and `moe_out` (before the tail) uniformly.
     g_relays.clear();
+    g_relay_views.clear();
     if (g_relay_ctx) { ggml_free(g_relay_ctx); g_relay_ctx = nullptr; }
     {
         ggml_init_params ip = { 2u * 1024u * 1024u, nullptr, /*no_alloc=*/true };
@@ -475,15 +478,21 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     std::vector<ggml_tensor*> shell_dsts;
     std::vector<int>          shell_layers;
     auto shell_for = [&](const ggml_tensor * p, const std::string & dev, int stage,
-                         int layer) -> ggml_tensor * {
+                         int layer, bool & is_new) -> ggml_tensor * {
         for (size_t i = 0; i < shell_keys.size(); ++i)
             if (shell_keys[i].p == p && shell_keys[i].dev == dev && shell_keys[i].stage == stage &&
-                shell_layers[i] == layer)
+                shell_layers[i] == layer) {
+                is_new = false;
                 return shell_dsts[i];
+            }
         ggml_tensor * dst = g_relay_ctx
             ? ggml_new_tensor_4d(g_relay_ctx, p->type, p->ne[0], p->ne[1], p->ne[2], p->ne[3])
             : nullptr;
-        if (!dst) return nullptr;
+        if (!dst) {
+            is_new = false;
+            return nullptr;
+        }
+        is_new = true;
         shell_keys.push_back({ p, dev, stage });
         shell_dsts.push_back(dst);
         shell_layers.push_back(layer);
@@ -512,25 +521,52 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             const std::string cdev = cit != dev_of.end() ? cit->second : std::string();
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
                 ggml_tensor * p = c->src[s];
-                if (!p || p->view_src) continue;          // views follow their root
+                if (!p) continue;
                 // src[0] of a routed mm is the expert weight table: it lives in
                 // the pool shell, never transferred.
                 if (c->op == GGML_OP_MUL_MAT_ID && s == 0) continue;
+                // Walk view_src chain so cross-device views/reshapes/permutes
+                // relay their root tensor onto the consumer device and re-alias it.
+                ggml_tensor * root = p;
+                int64_t view_off = 0;
+                while (root && root->view_src) {
+                    if (root->op == GGML_OP_VIEW) view_off += root->view_offs;
+                    root = root->view_src;
+                }
+                if (!root) continue;
                 std::string pdev;
-                auto pit = dev_of.find(p);
+                auto pit = dev_of.find(root);
                 if (pit != dev_of.end()) pdev = pit->second;            // captured node
-                else if (p->buffer && p->buffer->buft) {
-                    ggml_backend_dev_t d = ggml_backend_buft_get_device(p->buffer->buft);
+                else if (root->buffer && root->buffer->buft) {
+                    ggml_backend_dev_t d = ggml_backend_buft_get_device(root->buffer->buft);
                     if (d) pdev = dev_key(d);                           // leaf with a buffer
                 }                                                       // else: bufferless -> host
                 if (pdev == cdev) continue;                             // same device: no copy
                 int stage = ROUTE_B_XFER_LAYER_FRONT;
-                auto pl = nlayer.find(p);
+                auto pl = nlayer.find(root);
                 if (pl != nlayer.end() && pl->second == L) stage = consumer_stage(L, c);
-                ggml_tensor * dst = shell_for(p, cdev, stage, L);
+                bool is_new = false;
+                ggml_tensor * dst = shell_for(root, cdev, stage, L, is_new);
                 if (!dst) continue;
-                c->src[s] = dst;
-                g_relays.push_back({ p, dst, L, stage });
+                if (is_new) {
+                    g_relays.push_back({ root, dst, L, stage });
+                }
+                if (p == root) {
+                    c->src[s] = dst;
+                } else {
+                    ggml_tensor * v = g_relay_ctx ? ggml_dup_tensor(g_relay_ctx, p) : nullptr;
+                    if (!v) continue;
+                    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+                        v->nb[d] = p->nb[d];
+                    }
+                    v->op = p->op;
+                    std::memcpy(v->op_params, p->op_params, sizeof(v->op_params));
+                    v->view_src = dst;
+                    v->view_offs = view_off;
+                    dev_of[v] = cdev;
+                    g_relay_views.push_back(v);
+                    c->src[s] = v;
+                }
             }
         }
     }
@@ -812,6 +848,13 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         auto xi = plan.xfer_off.find(r.dst);
         if (xi != plan.xfer_off.end()) r.dst->data = rbase + plan.off_xfer + xi->second;
     }
+    for (ggml_tensor * v : g_relay_views) {
+        if (!v || !v->view_src) continue;
+        v->buffer = v->view_src->buffer;
+        if (v->view_src->data || v->view_src->buffer) {
+            v->data = static_cast<char*>(v->view_src->data) + v->view_offs;
+        }
+    }
     // ---- strict cross-device audit (docs/PER_DEVICE_ARENA.md SS8.3) ----------
     // Every captured node must run on a device where ALL its operands live, or
     // have a transfer for the ones that don't. The generic xfer above covers
@@ -843,10 +886,12 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                     if (!src) continue;
                     // expert weight operand (pool shell, not a normal buffer)
                     if (nd->op == GGML_OP_MUL_MAT_ID && s == 0) continue;
+                    const ggml_tensor * sroot = src;
+                    while (sroot->view_src) sroot = sroot->view_src;
                     std::string sdev;
-                    if (const std::string * sd = tensor_dev(src)) sdev = *sd;
-                    else if (src->buffer && src->buffer->buft) {
-                        ggml_backend_dev_t d = ggml_backend_buft_get_device(src->buffer->buft);
+                    if (const std::string * sd = tensor_dev(sroot)) sdev = *sd;
+                    else if (sroot->buffer && sroot->buffer->buft) {
+                        ggml_backend_dev_t d = ggml_backend_buft_get_device(sroot->buffer->buft);
                         if (d) sdev = dev_key(d);
                     }
                     // bufferless / unresolvable buft -> host memory (device "").
@@ -1398,8 +1443,8 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                                    ggml_backend_dev_name(physical), nd->name, ggml_op_name(nd->op));
                     }
                 }
-                if (!is_alias_op(nd)) ggml_backend_sched_set_tensor_backend(sched, nd, our_backend);
                 g_layer_nodes[kv.first].push_back(nd);
+                if (!is_alias_op(nd)) ggml_backend_sched_set_tensor_backend(sched, nd, our_backend);
             }
         }
         if (probe) return true;
@@ -1595,6 +1640,12 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     // data. Runs after the closure result layout so the packed closure size is
     // used. docs/PER_DEVICE_ARENA.md.
     layout_arena(our_backend, gf);
+    for (const auto & r : g_relays) {
+        if (r.dst) ggml_backend_sched_set_tensor_backend(sched, r.dst, our_backend);
+    }
+    for (auto * v : g_relay_views) {
+        if (v) ggml_backend_sched_set_tensor_backend(sched, v, our_backend);
+    }
 #ifdef STREAM_MOE_TEMP
     if (getenv("STREAM_MOE_CAP_DUMP")) {
         fprintf(stderr, "\n=== [cap-dump] result-buffer layout (interval, node-level) ===\n");

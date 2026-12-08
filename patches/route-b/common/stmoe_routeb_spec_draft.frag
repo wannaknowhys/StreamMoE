@@ -1,3 +1,4 @@
+        mparams.dense_placement = nullptr;
         if (params.expert_backend && !params.moe_draft_expert_pools.empty()) {
             const char * ddp = params.draft_dense_placement.c_str();
             if (!params.draft_dense_placement.empty() && !stream_moe::route_b_dense_placement_validate(ddp)) {

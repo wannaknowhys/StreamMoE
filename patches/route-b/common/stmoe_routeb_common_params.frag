@@ -21,6 +21,7 @@
     std::string draft_dense_placement;
 
     std::vector<std::string> route_b_placement_options;
+    std::vector<std::string> route_b_draft_placement_options;
     std::string route_b_fit_source;
 
     void route_b_track_option(const std::vector<const char *> & names, const std::string & source) {
@@ -28,6 +29,18 @@
             const std::string option(name);
             if (option == "--fit") {
                 route_b_fit_source = source;
+                return;
+            }
+            if (option == "--spec-draft-ngl" || option == "--spec-draft-device" ||
+                option == "--spec-draft-override-tensor" || option == "--spec-draft-cpu-moe" ||
+                option == "--spec-draft-n-cpu-moe") {
+                const std::string entry = option + " (" + source + ")";
+                for (const auto & recorded : route_b_draft_placement_options) {
+                    if (recorded == entry) {
+                        return;
+                    }
+                }
+                route_b_draft_placement_options.push_back(entry);
                 return;
             }
             if (option != "--gpu-layers" && option != "--device" &&
@@ -50,6 +63,9 @@
     }
 
     std::string route_b_placement_error() const {
+        if (!draft_dense_placement.empty() && (!expert_backend || moe_draft_expert_pools.empty())) {
+            return "--moe-draft-dense-placement requires --expert-backend and --moe-draft-expert-pools.";
+        }
         if (!expert_backend) {
             return {};
         }
@@ -59,6 +75,14 @@
                 options += ", ";
             }
             options += option;
+        }
+        if (!moe_draft_expert_pools.empty()) {
+            for (const auto & option : route_b_draft_placement_options) {
+                if (!options.empty()) {
+                    options += ", ";
+                }
+                options += option;
+            }
         }
         if (!route_b_fit_source.empty() && fit_params) {
             if (!options.empty()) {
@@ -70,5 +94,5 @@
             return {};
         }
         return "Route B does not support standard llama.cpp-style placement options with --expert-backend: " +
-               options + ". Use --dense-placement and --moe-expert-pools; KV cache placement follows C1.";
+               options + ". Use --dense-placement / --moe-draft-dense-placement and --moe-expert-pools / --moe-draft-expert-pools; KV cache placement follows C1.";
     }

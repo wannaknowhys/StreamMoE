@@ -4235,7 +4235,17 @@ enum ggml_status moe_exec_mul_mat_id(
     }
 
     const size_t n_layers = active_layers.size();
-    if (n_layers == 0) return GGML_STATUS_SUCCESS;
+    if (n_layers == 0) {
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor * nd = nodes[i];
+            if (nd && !is_alias_op(nd) && nd->op != GGML_OP_NONE) {
+                LOG_ERROR("stream_moe: uncaptured compute node '" << nd->name
+                          << "' (" << ggml_op_name(nd->op) << ") dispatched to stream_moe with 0 active layers");
+                return GGML_STATUS_FAILED;
+            }
+        }
+        return GGML_STATUS_SUCCESS;
+    }
 
     std::unordered_set<const route_b_relay_t *> executed_relays;
 

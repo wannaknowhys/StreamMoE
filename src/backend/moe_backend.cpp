@@ -325,6 +325,10 @@ bool moe_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         }
         return false;
     }
+    // Only claim non-expert ops that route_b_chain actually captured into a layer;
+    // otherwise uncaptured graphs (e.g. DFlash encoder with il=-1) get hijacked onto
+    // stream_moe and skipped when n_layers == 0.
+    if (moe_chain_layer_of_node(op) < 0) return false;
     if (auto * physical = route_b_op_physical(op)) {
         return physical != dev && ggml_backend_dev_supports_op(physical, op);
     }
