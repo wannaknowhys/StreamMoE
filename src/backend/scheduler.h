@@ -429,7 +429,7 @@ private:
     void maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                               const uint16_t* cur_experts, uint16_t n_cur);
     void update_prefetch_guardrail();
-    void record_ssd_completion(uint64_t dio_ns, uint32_t bytes);
+    void record_ssd_completion(uint64_t dio_ns, uint32_t bytes, bool is_prefetch);
     void update_ssd_prefetch_cap();
     double estimate_layer_ns(uint32_t n_t) const;
     async_load_t* start_async_load(int32_t slot, uint32_t layer, uint32_t expert,

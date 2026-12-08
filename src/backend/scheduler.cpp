@@ -724,7 +724,6 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
     int32_t victim = -1;
     uint32_t v_layer = 0, v_expert = 0;
     const uint64_t cur = token_.load(std::memory_order_relaxed);
-    const double a = alpha_.load(std::memory_order_relaxed);
     const std::vector<uint32_t>& g_layers = topo_->groups[gidx].layers;
     const uint32_t n_g_layers = static_cast<uint32_t>(g_layers.size());
     uint32_t pos = 0;
@@ -781,7 +780,7 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
                 const uint64_t recency = (cur > last) ? (cur - last) : 0;
                 const double p_rec = 1.0 / (1.0 + static_cast<double>(recency));
                 const double p_stat = stats_.get_combined_prob(L_u, e);
-                const double p = (p_stat > 0.0) ? (0.8 * p_stat + 0.2 * p_rec) : (a * p_rec);
+                const double p = (p_stat > 0.0) ? (0.8 * p_stat + 0.2 * p_rec) : p_rec;
                 double miss_cost = 4.0;
                 if (lower_tier_hint != UINT32_MAX) {
                     miss_cost = has_replica_in_lower(L_u, e) ? 1.0 : 4.0;
@@ -1023,6 +1022,8 @@ void expert_scheduler::active_settle(uint32_t layer, uint32_t expert, uint32_t s
     if (!active_present_ || layer != active_layer_ || !bit_test(active_still_need_, expert)) return;
     const int64_t g = slots_[slot].try_pin();
     if (g < 0) { active_fail("settle pin failed"); return; }
+    const uint64_t t = token_.fetch_add(1, std::memory_order_relaxed) + 1;
+    dir_->touch_last_used(layer, expert, t);
     bit_clear(active_still_need_, expert);
     active_pinned_slots_.push_back(slot);
     if (active_n_left_ == 0) { active_fail("settle n_left underflow"); return; }
@@ -1245,7 +1246,7 @@ void expert_scheduler::drain_completions(aio_req_t** done, uint32_t n) {
             if (prev_if > 0) dio_in_flight_.store(prev_if - 1, std::memory_order_relaxed);
             if (t->is_prefetch && dio_prefetch_in_flight_ > 0) --dio_prefetch_in_flight_;
             if (!t->failed && t->dio_tsc > t->req_tsc) {
-                record_ssd_completion(tsc_delta_ns(t->dio_tsc - t->req_tsc), t->read_bytes);
+                record_ssd_completion(tsc_delta_ns(t->dio_tsc - t->req_tsc), t->read_bytes, t->is_prefetch);
             }
             const subpool_t* osp = subpool_of_slot(static_cast<int32_t>(t->slot));
             if (!t->failed && osp && !osp->host_mapped) {
@@ -1562,13 +1563,19 @@ double expert_scheduler::estimate_layer_ns(uint32_t n_t) const {
     return 5'000'000.0;
 }
 
-void expert_scheduler::record_ssd_completion(uint64_t dio_ns, uint32_t bytes) {
+void expert_scheduler::record_ssd_completion(uint64_t dio_ns, uint32_t bytes, bool is_prefetch) {
     const double lat = static_cast<double>(dio_ns);
-    const double prev_ema = ssd_lat_ema_ns_.load(std::memory_order_relaxed);
-    const double new_ema = (prev_ema == 0.0) ? lat : (prev_ema * 0.85 + lat * 0.15);
-    ssd_lat_ema_ns_.store(new_ema, std::memory_order_relaxed);
-
     const uint32_t inflight = dio_in_flight_.load(std::memory_order_relaxed);
+    const uint32_t pf_cap_now = ssd_pf_cap_.load(std::memory_order_relaxed);
+    // Do not let giant demand-miss bursts (e.g. 100+ prefill misses queued at once)
+    // pollute the prefetch BBR latency EMA or collapse ssd_pf_cap_.
+    const bool demand_burst = (!is_prefetch && inflight > std::max<uint32_t>(pf_cap_now + 4u, 16u));
+    double new_ema = ssd_lat_ema_ns_.load(std::memory_order_relaxed);
+    if (!demand_burst) {
+        new_ema = (new_ema == 0.0) ? lat : (new_ema * 0.85 + lat * 0.15);
+        ssd_lat_ema_ns_.store(new_ema, std::memory_order_relaxed);
+    }
+
     double base = ssd_lat_base_ns_.load(std::memory_order_relaxed);
     if (base == 0.0) {
         base = lat;
@@ -1576,7 +1583,7 @@ void expert_scheduler::record_ssd_completion(uint64_t dio_ns, uint32_t bytes) {
         base = base * 0.8 + lat * 0.2;
     } else if (inflight <= 2) {
         base = base * 0.95 + lat * 0.05;
-    } else {
+    } else if (!demand_burst && new_ema > 0.0) {
         base = std::min(new_ema, base * 1.001);
     }
     ssd_lat_base_ns_.store(base, std::memory_order_relaxed);
@@ -1598,10 +1605,12 @@ void expert_scheduler::record_ssd_completion(uint64_t dio_ns, uint32_t bytes) {
         ssd_win_done_ = 0;
     }
 
-    ++ssd_knee_samples_;
-    if (ssd_knee_samples_ >= 16) {
-        ssd_knee_samples_ = 0;
-        update_ssd_prefetch_cap();
+    if (!demand_burst) {
+        ++ssd_knee_samples_;
+        if (ssd_knee_samples_ >= 16) {
+            ssd_knee_samples_ = 0;
+            update_ssd_prefetch_cap();
+        }
     }
 }
 
@@ -1745,14 +1754,18 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
     const uint32_t pf_cap = ssd_pf_cap_.load(std::memory_order_relaxed);
     if (dio_prefetch_in_flight_ >= pf_cap) return;
     if (load_free_.size() <= 8) return; // keep headroom for demand misses
+    const uint32_t total_dio_if = dio_in_flight_.load(std::memory_order_relaxed);
     const double base_ns = ssd_lat_base_ns_.load(std::memory_order_relaxed);
     const double ssd_ratio = (base_ns > 0.0 && t_ssd_raw > 0.0) ? (t_ssd_raw / base_ns) : 1.0;
-    if (ssd_ratio > 1.80) return;
+    // Only throttle on high ssd_ratio while DIO is actually busy; when the SSD queue
+    // is completely idle (total_dio_if == 0), allow probing so a stale EMA cannot deadlock.
+    if (total_dio_if > 0 && ssd_ratio > 1.80) return;
+    const double eff_ratio = (total_dio_if == 0) ? 1.0 : ssd_ratio;
 
     // Opportunistic aggressiveness: relax admission margin & probability floor when
     // SSD lag is low (ratio < 1.35) or the destination pool still has free slots.
-    const double admit_margin = (ssd_ratio < 1.35) ? 1.08
-                              : (ssd_ratio > 1.55) ? 1.25 : 1.15;
+    const double admit_margin = (eff_ratio < 1.35) ? 1.08
+                              : (eff_ratio > 1.55) ? 1.25 : 1.15;
 
     const uint32_t avail_slots = std::min<uint32_t>(
         pf_cap - dio_prefetch_in_flight_,
@@ -1776,7 +1789,7 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
         // Low eviction pressure (free slots available) or low SSD load -> gently lower floor
         const bool has_free = pool_has_free_slot(gidx, dst_pool);
         double eff_min_prob = ssd_pf_min_prob_;
-        if (has_free && ssd_ratio < 1.35) {
+        if (has_free && eff_ratio < 1.35) {
             eff_min_prob = std::min(eff_min_prob, 0.15);
         }
         if (B >= 16 && d == 1) {
