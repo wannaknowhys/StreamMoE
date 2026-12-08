@@ -584,13 +584,15 @@ void expert_scheduler::drain_moves() {
         } else {
             if ((t.src_pool > 0 || t.dst_pool > 0) && t.done_tsc > t.req_tsc) {
                 const double m_ns = static_cast<double>(tsc_delta_ns(t.done_tsc - t.req_tsc));
-                const double prev_dma = dma_lat_ema_ns_.load(std::memory_order_relaxed);
-                dma_lat_ema_ns_.store(prev_dma == 0.0 ? m_ns : (prev_dma * 0.85 + m_ns * 0.15),
-                                      std::memory_order_relaxed);
-                if (t.dst_pool != 0) {
-                    const uint32_t mg = group_of(t.layer);
-                    const double exp_mb = (mg != static_cast<uint32_t>(-1)) ? group_expert_mb(mg) : 12.0;
-                    hw_profile_store::instance().record_dma_h2d(pool_device_name(t.dst_pool), m_ns, exp_mb);
+                if (moves_in_flight_.load(std::memory_order_relaxed) <= 2) {
+                    const double prev_dma = dma_lat_ema_ns_.load(std::memory_order_relaxed);
+                    dma_lat_ema_ns_.store(prev_dma == 0.0 ? m_ns : (prev_dma * 0.85 + m_ns * 0.15),
+                                          std::memory_order_relaxed);
+                    if (t.dst_pool != 0) {
+                        const uint32_t mg = group_of(t.layer);
+                        const double exp_mb = (mg != static_cast<uint32_t>(-1)) ? group_expert_mb(mg) : 12.0;
+                        hw_profile_store::instance().record_dma_h2d(pool_device_name(t.dst_pool), m_ns, exp_mb);
+                    }
                 }
             }
             // dst slot: IO_INFLIGHT (reserved at submit) -> READY; dir entry lands.
@@ -1818,8 +1820,9 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                            / static_cast<double>(std::max<uint32_t>(1u, topo_->n_expert));
 
     // Path A: hardware-profiled load-balanced RAM -> VRAM promotion across d = 1..D_dma.
-    // Runs both when idle and during active_present_ SSD stalls (PCIe H2D does not contend with NVMe DIO).
-    {
+    // Keep gated on !active_present_ so Path A never backs up the single-threaded CUDA move_worker
+    // behind active-layer demand operations.
+    if (!active_present_) {
         const uint32_t next_layer_1 = (cur_layer + 1) % topo_->n_layer;
         const uint32_t gidx_1 = group_of(next_layer_1);
         if (gidx_1 < group_tiers_.size() && group_tiers_[gidx_1].size() >= 2) {
@@ -1847,16 +1850,14 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
             const uint32_t D_dma = std::max<uint32_t>(1u, std::min<uint32_t>(d_dma_time, d_dma_cap));
 
             const uint32_t budget = prefetch_budget_.load(std::memory_order_relaxed);
-            const uint32_t prefill_move_if = std::min<uint32_t>(32u, std::max<uint32_t>(8u, vram_slots / 4u));
-            const uint32_t max_move_if = (B >= 16)
-                ? std::max<uint32_t>(prefetch_max_budget_, prefill_move_if)
-                : std::max<uint32_t>(4u, prefetch_max_budget_);
+            const uint32_t max_move_if = std::min<uint32_t>(8u, std::max<uint32_t>(4u, prefetch_max_budget_));
+            const uint32_t pcie_budget = std::max<uint32_t>(2u, std::min<uint32_t>(
+                max_move_if, static_cast<uint32_t>(std::floor((0.35 * t_layer_ns) / std::max(100'000.0, t_dma_ns)))));
 
             if (budget > 0 && moves_in_flight_.load(std::memory_order_relaxed) < max_move_if) {
-                static constexpr uint32_t MAX_PF_BATCH = 64;
-                const uint32_t k_lim = (B >= 16)
-                    ? std::min<uint32_t>(MAX_PF_BATCH, std::max<uint32_t>(budget, prefill_move_if))
-                    : std::min<uint32_t>(budget, 32u);
+                static constexpr uint32_t MAX_PF_BATCH = 32;
+                const uint32_t k_lim = std::min<uint32_t>(
+                    MAX_PF_BATCH, std::min<uint32_t>(std::max<uint32_t>(budget, pcie_budget), max_move_if));
 
                 for (uint32_t d = 1; d <= D_dma; ++d) {
                     if (moves_in_flight_.load(std::memory_order_relaxed) >= max_move_if) break;
