@@ -664,6 +664,7 @@ private:
     uint32_t                ssd_knee_samples_ = 0;
     double                  ssd_pf_min_prob_ = 0.25;
     uint32_t                last_pf_layer_ = 0;
+    uint32_t                path_a_moves_this_layer_ = 0;
     uint32_t                last_pf_nt_ = 0;
     uint64_t                last_pf_tel_tsc_ = 0;
     uint64_t                last_pf_refill_tsc_ = 0;

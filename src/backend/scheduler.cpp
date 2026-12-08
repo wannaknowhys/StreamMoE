@@ -1707,6 +1707,7 @@ bool expert_scheduler::drain_telemetry() {
             last_pf_tel_tsc_ = now;
             has_last_pf_ctx_ = true;
             // Proactive cross-layer prefetch for ANY batch size B = hdr.n_t
+            path_a_moves_this_layer_ = 0;
             maybe_prefetch_ahead(hdr.layer, hdr.n_t, drain_exp_buf_.data(), n_copy);
         } else if (hdr.kind == TELEMETRY_LAYER_TIMING) {
             if (hdr.tsc_b >= hdr.tsc_a && hdr.tsc_c >= hdr.tsc_b) {
@@ -1894,8 +1895,13 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                            / static_cast<double>(std::max<uint32_t>(1u, topo_->n_expert));
 
     // Path A: hardware-profiled load-balanced RAM -> VRAM promotion across d = 1..D_dma.
-    // Keep Path A out of active_present_ SSD demand bursts so host memcpy + PCIe H2D
-    // never contend with NVMe DIO for DDR4/PCIe root-complex bandwidth.
+    // Path A: decoupled 3-knob control:
+    //  1) max_move_if (<= 8): instant in-flight queue depth for 64 MiB bounce ring.
+    //  2) layer_move_cap: cumulative per-layer move budget = min(time_cap, space_cap),
+    //     independent of max_move_if, allowing SSD->RAM->VRAM chaining across active_present_
+    //     and refill_prefetch() without DDR4/VRAM thrashing.
+    //  3) D_dma = 1 when vram_slots < 2 * layer_move_cap to protect L+1 from self-eviction.
+    // Keep gated on !active_present_ so Path A runs during compute, never on active stall critical path.
     if (!active_present_) {
         const uint32_t next_layer_1 = (cur_layer + 1) % topo_->n_layer;
         const uint32_t gidx_1 = group_of(next_layer_1);
@@ -1917,23 +1923,30 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
             const double t_dma_raw = dma_lat_ema_ns_.load(std::memory_order_relaxed);
             const double t_dma_ns  = (t_dma_raw > 0.0) ? t_dma_raw
                 : hw_profile_store::instance().predict_dma_ns(dev_name, exp_mb);
-            const uint32_t d_dma_time = static_cast<uint32_t>(
-                std::ceil((static_cast<double>(target_gpu_exp) * t_dma_ns * 0.5) / t_layer_ns));
-            const uint32_t d_dma_cap  = std::max<uint32_t>(1u, std::min<uint32_t>(
-                4u, vram_slots / std::max<uint32_t>(1u, target_gpu_exp)));
-            const uint32_t D_dma = std::max<uint32_t>(1u, std::min<uint32_t>(d_dma_time, d_dma_cap));
 
             const uint32_t budget = prefetch_budget_.load(std::memory_order_relaxed);
-            const uint32_t dyn_cap = std::min<uint32_t>(16u, std::max<uint32_t>(8u, vram_slots / 8u));
-            const uint32_t max_move_if = (B >= 16) ? std::max<uint32_t>(prefetch_max_budget_, dyn_cap)
-                                                   : std::max<uint32_t>(4u, prefetch_max_budget_);
-            const uint32_t pcie_budget = std::max<uint32_t>(2u, std::min<uint32_t>(
-                max_move_if, static_cast<uint32_t>(std::floor((0.50 * t_layer_ns) / std::max(100'000.0, t_dma_ns)))));
+            const uint32_t max_move_if = (B >= 16) ? 8u : std::max<uint32_t>(4u, std::min<uint32_t>(8u, prefetch_max_budget_));
+            const uint32_t time_cap  = static_cast<uint32_t>(
+                std::floor((0.45 * t_layer_ns) / std::max(100'000.0, t_dma_ns)));
+            const uint32_t space_cap = std::min<uint32_t>(
+                target_gpu_exp, std::max<uint32_t>(1u, (vram_slots * 2u) / 3u));
+            const uint32_t layer_move_cap = (B >= 16)
+                ? std::max<uint32_t>(4u, std::min<uint32_t>(time_cap, space_cap))
+                : std::min<uint32_t>(budget, space_cap);
 
-            if (budget > 0 && moves_in_flight_.load(std::memory_order_relaxed) < max_move_if) {
+            const uint32_t d_dma_time = static_cast<uint32_t>(
+                std::ceil((static_cast<double>(layer_move_cap) * t_dma_ns * 0.5) / t_layer_ns));
+            const uint32_t d_dma_cap  = (vram_slots < 2u * layer_move_cap)
+                ? 1u
+                : std::max<uint32_t>(1u, std::min<uint32_t>(4u, vram_slots / std::max<uint32_t>(1u, layer_move_cap)));
+            const uint32_t D_dma = std::max<uint32_t>(1u, std::min<uint32_t>(d_dma_time, d_dma_cap));
+
+            const uint32_t cur_if = moves_in_flight_.load(std::memory_order_relaxed);
+            if (budget > 0 && path_a_moves_this_layer_ < layer_move_cap && cur_if < max_move_if) {
                 static constexpr uint32_t MAX_PF_BATCH = 32;
-                const uint32_t k_lim = std::min<uint32_t>(
-                    MAX_PF_BATCH, std::min<uint32_t>(std::max<uint32_t>(budget, pcie_budget), max_move_if));
+                const uint32_t rem_layer = layer_move_cap - path_a_moves_this_layer_;
+                const uint32_t rem_if    = max_move_if - cur_if;
+                const uint32_t k_lim = std::min<uint32_t>(MAX_PF_BATCH, std::min<uint32_t>(rem_layer, rem_if));
 
                 for (uint32_t d = 1; d <= D_dma; ++d) {
                     if (moves_in_flight_.load(std::memory_order_relaxed) >= max_move_if) break;
@@ -2008,11 +2021,13 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                     const uint32_t protect_L = (d == 1) ? L : next_layer_1;
                     for (uint32_t i = 0; i < n_cand; ++i) {
                         if (gpu_work >= target_gpu_work) break;
+                        if (path_a_moves_this_layer_ >= layer_move_cap) break;
                         if (moves_in_flight_.load(std::memory_order_relaxed) >= max_move_if) break;
                         const double cand_val = (top_p[i] * 1.0) / dist_denom;
                         if (!promote_expert_nine(L, top_e[i], dst_pool, protect_L, cand_val)) {
                             break;
                         }
+                        ++path_a_moves_this_layer_;
                         gpu_work += top_w[i];
                     }
                 }

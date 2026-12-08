@@ -320,7 +320,7 @@ void * stmoe_cuda_dma_enqueue(void * buffer, size_t off, void * host_ptr, size_t
             return sync_copy();
         }
         stmoe_cuda_dma_token * front = pool.bounce_fifo.front();
-        if (front->dtoh_dst != nullptr) {
+        if (front->dtoh_dst != nullptr || !front->submitted) {
             tok->in_use = false;
             lk.unlock();
             return sync_copy();
@@ -359,11 +359,10 @@ void * stmoe_cuda_dma_enqueue(void * buffer, size_t off, void * host_ptr, size_t
         : cudaMemcpyAsync(dev_ptr, bounce_ptr, bytes, cudaMemcpyHostToDevice, dst->stream);
     if (err != cudaSuccess) {
         std::fprintf(stderr, "[stream_moe/cuda] DMA bounce cudaMemcpyAsync failed: %s\n", cudaGetErrorString(err));
-        pool.bounce_fifo.pop_back();
-        pool.ring_head = prev_head;
-        pool.ring_tail = prev_tail;
-        pool.ring_used = prev_used;
+        tok->bounce_freed = true;
+        tok->submitted = true;
         tok->in_use = false;
+        stmoe_cuda_advance_bounce_head_locked(pool);
         lk.unlock();
         return sync_copy();
     }
@@ -374,11 +373,10 @@ void * stmoe_cuda_dma_enqueue(void * buffer, size_t off, void * host_ptr, size_t
         if (dtoh) {
             std::memcpy(host_ptr, bounce_ptr, bytes);
         }
-        pool.bounce_fifo.pop_back();
-        pool.ring_head = prev_head;
-        pool.ring_tail = prev_tail;
-        pool.ring_used = prev_used;
+        tok->bounce_freed = true;
+        tok->submitted = true;
         tok->in_use = false;
+        stmoe_cuda_advance_bounce_head_locked(pool);
         return nullptr;
     }
     tok->submitted = true;

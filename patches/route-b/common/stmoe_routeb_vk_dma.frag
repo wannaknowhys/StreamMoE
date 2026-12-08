@@ -271,7 +271,7 @@ void * stmoe_vk_dma_enqueue(vk_buffer & dev_buf, size_t off, void * host_ptr, si
             return sync_fallback();
         }
         stmoe_vk_dma_token * front = st->ring_fifo.front();
-        if (front->dtoh_dst != nullptr) {
+        if (front->dtoh_dst != nullptr || !front->submitted) {
             tok->in_use = false;
             lk.unlock();
             return sync_fallback();
@@ -322,11 +322,10 @@ void * stmoe_vk_dma_enqueue(vk_buffer & dev_buf, size_t off, void * host_ptr, si
         return static_cast<void *>(tok);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "[stream_moe/vk] async DMA submit failed: %s\n", e.what());
-        st->ring_fifo.pop_back();
-        st->ring_head = prev_head;
-        st->ring_tail = prev_tail;
-        st->ring_used = prev_used;
+        tok->ring_freed = true;
+        tok->submitted = true;
         tok->in_use = false;
+        stmoe_vk_advance_ring_head_locked(st);
         lk.unlock();
         return sync_fallback();
     }
