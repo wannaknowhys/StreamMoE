@@ -25,9 +25,11 @@ struct hw_dev_profile_t {
     double   bw_ns_per_mb          = 0.0;
     double   compute_ns_per_tok_mb = 0.0;
     double   dma_h2d_ns_per_mb     = 0.0;
+    double   base_overhead_ns      = 0.0;
     uint64_t samples_bw            = 0;
     uint64_t samples_compute       = 0;
     uint64_t samples_dma           = 0;
+    uint64_t samples_base          = 0;
 };
 
 class hw_profile_store {
@@ -94,8 +96,24 @@ public:
         constexpr double alpha_fast = 0.20;
         constexpr double alpha_steady = 0.10;
 
+        // Track fixed per-layer launch/sync base overhead on tiny small-batch samples.
+        if (!upper_bound_only && !is_compute_regime && n_experts <= 2) {
+            const double est_bw_ns = ((p.samples_bw > 0) ? p.bw_ns_per_mb : default_bw_ns(dev)) * total_weight_mb;
+            const double obs_base = std::max(0.0, std::min(time_ns * 0.75, time_ns - est_bw_ns * 0.5));
+            if (p.samples_base == 0) {
+                p.base_overhead_ns = obs_base;
+            } else {
+                const double ab = (obs_base < p.base_overhead_ns) ? 0.25 : 0.08;
+                p.base_overhead_ns = p.base_overhead_ns * (1.0 - ab) + obs_base * ab;
+            }
+            p.samples_base++;
+        }
+
+        const double eff_base = (p.samples_base > 0) ? std::min(p.base_overhead_ns, time_ns * 0.5) : 0.0;
+        const double net_time_ns = std::max(1000.0, time_ns - eff_base);
+
         if (is_compute_regime) {
-            const double obs = time_ns / (total_tok_hits * expert_mb);
+            const double obs = net_time_ns / (total_tok_hits * expert_mb);
             if (obs <= 0.1 || obs > 1e8) return;
             if (upper_bound_only) {
                 const double cur = (p.samples_compute > 0) ? p.compute_ns_per_tok_mb : default_compute_ns(dev);
@@ -113,7 +131,7 @@ public:
                 mark_dirty_unlocked();
             }
         } else {
-            const double obs = time_ns / total_weight_mb;
+            const double obs = net_time_ns / total_weight_mb;
             if (obs <= 10.0 || obs > 1e9) return;
             if (upper_bound_only) {
                 const double cur = (p.samples_bw > 0) ? p.bw_ns_per_mb : default_bw_ns(dev);
@@ -171,6 +189,15 @@ public:
         return std::max(0.15, std::min(0.88, share));
     }
 
+    // Returns true when this device still needs initial exact calibration samples (< 16)
+    // for the given regime (bandwidth vs compute).
+    bool needs_calibration(const std::string& dev, bool is_compute_regime) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = devs_.find(dev);
+        if (it == devs_.end()) return true;
+        return is_compute_regime ? (it->second.samples_compute < 16) : (it->second.samples_bw < 16);
+    }
+
 private:
     hw_profile_store() = default;
 
@@ -193,12 +220,15 @@ private:
         const double tk = std::max(1.0, tok_hits);
         double bw = default_bw_ns(dev);
         double cp = default_compute_ns(dev);
+        double base = 0.0;
         auto it = devs_.find(dev);
         if (it != devs_.end()) {
             if (it->second.samples_bw > 0) bw = it->second.bw_ns_per_mb;
             if (it->second.samples_compute > 0) cp = it->second.compute_ns_per_tok_mb;
+            if (it->second.samples_base > 0) base = it->second.base_overhead_ns;
         }
-        return std::max(bw * mb, cp * mb * tk);
+        // Amortize fixed per-layer launch/sync overhead across active token hits.
+        return (base / std::max(1.0, tk)) + std::max(bw * mb, cp * mb * tk);
     }
 
     void mark_dirty_unlocked() {
@@ -244,6 +274,8 @@ private:
             else if (key == "samples_bw") p.samples_bw = static_cast<uint64_t>(std::max(0.0, val));
             else if (key == "samples_compute") p.samples_compute = static_cast<uint64_t>(std::max(0.0, val));
             else if (key == "samples_dma") p.samples_dma = static_cast<uint64_t>(std::max(0.0, val));
+            else if (key == "base_overhead_ns") p.base_overhead_ns = val;
+            else if (key == "samples_base") p.samples_base = static_cast<uint64_t>(std::max(0.0, val));
         }
     }
 
@@ -267,7 +299,9 @@ private:
                 ofs << "      \"dma_h2d_ns_per_mb\": " << d.dma_h2d_ns_per_mb << ",\n";
                 ofs << "      \"samples_bw\": " << d.samples_bw << ",\n";
                 ofs << "      \"samples_compute\": " << d.samples_compute << ",\n";
-                ofs << "      \"samples_dma\": " << d.samples_dma << "\n";
+                ofs << "      \"base_overhead_ns\": " << d.base_overhead_ns << ",\n";
+                ofs << "      \"samples_dma\": " << d.samples_dma << ",\n";
+                ofs << "      \"samples_base\": " << d.samples_base << "\n";
                 ofs << "    }" << (++idx < devs_.size() ? "," : "") << "\n";
             }
             ofs << "  }\n}\n";

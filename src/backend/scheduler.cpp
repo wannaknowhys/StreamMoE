@@ -790,6 +790,15 @@ std::string expert_scheduler::pool_device_name(uint32_t pool) const {
     return "DEV" + std::to_string(pool);
 }
 
+bool expert_scheduler::should_probe_device_compute(uint32_t pool, bool is_compute_regime) {
+    if (pool == 0) return false;
+    const uint64_t seq = hw_probe_counter_.fetch_add(1, std::memory_order_relaxed);
+    const bool cal = hw_profile_store::instance().needs_calibration(pool_device_name(pool), is_compute_regime);
+    // Probe 1-in-16 layers during initial calibration (<16 samples), then 1-in-128 for drift tracking.
+    const uint64_t stride = cal ? 16ull : 128ull;
+    return (seq % stride) == 0ull;
+}
+
 void expert_scheduler::record_compute_sample(uint32_t pool, double time_ns,
                                              uint32_t n_experts, double total_tok_hits,
                                              uint32_t layer, bool upper_bound_only) {

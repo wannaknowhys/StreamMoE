@@ -3062,6 +3062,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     double hw_total_tok_hits = 0.0;
     std::unordered_map<uint32_t, double> hw_dev_tok_hits;
     std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> hw_dev_submit_t0;
+    std::unordered_map<uint32_t, bool> hw_dev_probed;
     for (uint32_t ri = 0; ri < n_rounds; ++ri) {
         const mix_round_t & r = rounds[ri];
         if (r.width == 0 || r.n_active == 0) continue;
@@ -3123,6 +3124,25 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 return GGML_STATUS_FAILED;
             }
         }
+        // Low-frequency isolated GPU timing probe (1/16 during cold calibration, 1/128 steady):
+        // syncs this device once before CPU compute so hw_profile gets exact GPU compute_ns_per_tok_mb
+        // even when GPU finishes faster than CPU (<0.1% wall-time overhead).
+        if (c.sched && gf_cpu->n_nodes > 0 && hw_total_tok_hits > 0.0) {
+            auto it_hit = hw_dev_tok_hits.find(t.pool);
+            if (it_hit != hw_dev_tok_hits.end() && it_hit->second > 0.0) {
+                const uint32_t dev_n_exp = std::max<uint32_t>(1u, static_cast<uint32_t>(
+                    std::round(static_cast<double>(hw_layer_active_exp) * (it_hit->second / hw_total_tok_hits))));
+                const double avg_tok = it_hit->second / static_cast<double>(dev_n_exp);
+                const bool is_comp = (it_hit->second >= 16.0 && avg_tok > 4.0);
+                if (c.sched->should_probe_device_compute(t.pool, is_comp)) {
+                    ggml_backend_synchronize(t.be);
+                    const double exact_ns = std::chrono::duration<double, std::nano>(
+                        std::chrono::steady_clock::now() - hw_dev_submit_t0[t.pool]).count();
+                    c.sched->record_compute_sample(t.pool, exact_ns, dev_n_exp, it_hit->second, layer, false);
+                    hw_dev_probed[t.pool] = true;
+                }
+            }
+        }
         // Overlap: submit async and let the CPU graph run concurrently on the
         // calling thread. Verified stable: per-layer acc and final output are
         // IDENTICAL to the serialized variant (WIP O). STREAM_MOE_TMP_NO_OVERLAP
@@ -3176,7 +3196,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
 #endif
         const auto hw_sync_t0 = std::chrono::steady_clock::now();
         ggml_backend_synchronize(t.be);
-        if (c.sched && hw_total_tok_hits > 0.0) {
+        if (c.sched && hw_total_tok_hits > 0.0 && !hw_dev_probed[t.pool]) {
             const auto hw_sync_t1 = std::chrono::steady_clock::now();
             auto it_sub = hw_dev_submit_t0.find(t.pool);
             auto it_hit = hw_dev_tok_hits.find(t.pool);
