@@ -938,7 +938,9 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
                 }
                 double miss_cost = sole_cost;
                 if (lower_tier_hint != UINT32_MAX) {
-                    miss_cost = has_replica_in_lower(L_u, e) ? 1.0 : sole_cost;
+                    // Non-LLC (VRAM) eviction overwrites a replicated copy (0.5) or demotes
+                    // a sole copy to RAM via DMA (1.0), rather than incurring an SSD miss.
+                    miss_cost = has_replica_in_lower(L_u, e) ? 0.25 : 1.0;
                 } else if (has_replica_in_higher(L_u, e)) {
                     miss_cost = 0.5;
                 }
