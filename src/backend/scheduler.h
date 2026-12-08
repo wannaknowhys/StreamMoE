@@ -71,8 +71,10 @@ struct move_task_t {
     uint32_t layer = 0, expert = 0;
     uint32_t src_pool = 0, src_slot = 0;
     uint32_t dst_pool = 0, dst_slot = 0;
-    uint64_t req_tsc = 0;      // [TMR] submit time
-    uint64_t done_tsc = 0;     // [TMR] memcpy finished
+    uint64_t req_tsc = 0;        // [TMR] submit time
+    uint64_t exec_start_tsc = 0; // [TMR] actual DMA enqueue start
+    uint64_t done_tsc = 0;       // [TMR] DMA/memcpy finished
+    bool     high_priority = true; // demand/demote > speculative prefetch
     bool failed = false;       // set by the move worker when a column could
                                // not be copied (no DMA path / DMA error);
                                // drain_moves then fails the dst slot instead
@@ -217,7 +219,8 @@ public:
     bool submit_move(uint32_t layer, uint32_t expert,
                      uint32_t src_pool, uint32_t src_slot,
                      uint32_t dst_pool, uint32_t dst_slot,
-                     bool keep_src = false);
+                     bool keep_src = false,
+                     bool high_priority = true);
     // Control-plane tail for finished moves: called by the global worker loop
     // after the move worker reports completions. dst slot -> READY + dir READY;
     // src slot released for reuse. Single-threaded (global scheduler thread).
@@ -496,7 +499,8 @@ private:
     std::thread  move_thread_;
     std::mutex   move_mtx_;                    // guards both queues
     std::condition_variable move_cv_;          // submit queue not-empty
-    std::deque<move_task_t> move_submit_;      // scheduler -> worker
+    std::deque<move_task_t> move_submit_hi_;   // high-priority demand/demote queue
+    std::deque<move_task_t> move_submit_;      // low-priority speculative prefetch queue
     std::deque<move_task_t> move_done_;        // worker -> scheduler (drain_moves)
     std::atomic<bool> move_stop_{false};       // worker exit flag
 

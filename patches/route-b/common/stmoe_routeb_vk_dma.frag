@@ -44,6 +44,7 @@ struct stmoe_vk_dma_token {
     uint64_t               gen = 0;
     uint32_t               waiters = 0;
     bool                   in_use = false;
+    bool                   submitted = false;
     bool                   ring_freed = true;
     size_t                 ring_off = 0;
     size_t                 ring_alloc_bytes = 0;
@@ -157,7 +158,7 @@ void stmoe_vk_advance_ring_head_locked(stmoe_vk_async_state * st) {
     while (!st->ring_fifo.empty()) {
         stmoe_vk_dma_token * front = st->ring_fifo.front();
         if (!front->ring_freed) {
-            if (front->dtoh_dst == nullptr &&
+            if (front->submitted && front->dtoh_dst == nullptr &&
                 st->vk_dev.getFenceStatus(front->fence) == vk::Result::eSuccess) {
                 front->ring_freed = true;
             } else {
@@ -218,6 +219,7 @@ stmoe_vk_dma_token * stmoe_vk_acquire_token_locked(stmoe_vk_async_state * st) {
     for (auto & tok : st->tokens) {
         if (!tok.in_use && tok.waiters == 0) {
             tok.in_use = true;
+            tok.submitted = false;
             tok.gen = st->next_gen++;
             tok.ring_freed = true;
             tok.ring_off = 0;
@@ -295,7 +297,9 @@ void * stmoe_vk_dma_enqueue(vk_buffer & dev_buf, size_t off, void * host_ptr, si
     st->ring_fifo.push_back(tok);
 
     if (!dtoh) {
+        lk.unlock();
         std::memcpy(static_cast<uint8_t *>(st->ring_buf->ptr) + ring_off, host_ptr, bytes);
+        lk.lock();
     }
 
     try {
@@ -314,6 +318,7 @@ void * stmoe_vk_dma_enqueue(vk_buffer & dev_buf, size_t off, void * host_ptr, si
 
         vk::SubmitInfo si(0, nullptr, nullptr, 1, &tok->cmd, 0, nullptr);
         st->q->handle->submit(si, tok->fence);
+        tok->submitted = true;
         return static_cast<void *>(tok);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "[stream_moe/vk] async DMA submit failed: %s\n", e.what());

@@ -40,6 +40,7 @@ struct stmoe_cuda_dma_token {
     uint64_t    gen = 0;
     uint32_t    waiters = 0;
     bool        in_use = false;
+    bool        submitted = false;
     bool        uses_bounce = false;
     bool        bounce_freed = true;
     size_t      bounce_off = 0;
@@ -123,6 +124,7 @@ stmoe_cuda_dma_token * stmoe_cuda_acquire_token_locked(stmoe_cuda_dma_pool_state
                 }
             }
             tok.in_use = true;
+            tok.submitted = false;
             tok.gen = pool.next_gen++;
             tok.uses_bounce = false;
             tok.bounce_freed = true;
@@ -155,7 +157,7 @@ void stmoe_cuda_advance_bounce_head_locked(stmoe_cuda_dma_pool_state & pool) {
     while (!pool.bounce_fifo.empty()) {
         stmoe_cuda_dma_token * front = pool.bounce_fifo.front();
         if (!front->bounce_freed) {
-            if (front->dtoh_dst == nullptr && front->event &&
+            if (front->submitted && front->dtoh_dst == nullptr && front->event &&
                 cudaEventQuery(front->event) == cudaSuccess) {
                 front->bounce_freed = true;
             } else {
@@ -345,7 +347,11 @@ void * stmoe_cuda_dma_enqueue(void * buffer, size_t off, void * host_ptr, size_t
     pool.bounce_fifo.push_back(tok);
 
     if (!dtoh) {
+        // Release pool mutex during large host memcpy into our reserved bounce slice.
+        // tok->submitted is still false so advance_bounce_head_locked will not reclaim it.
+        lk.unlock();
         std::memcpy(bounce_ptr, host_ptr, bytes);
+        lk.lock();
     }
 
     const cudaError_t err = dtoh
@@ -375,6 +381,7 @@ void * stmoe_cuda_dma_enqueue(void * buffer, size_t off, void * host_ptr, size_t
         tok->in_use = false;
         return nullptr;
     }
+    tok->submitted = true;
     return static_cast<void *>(tok);
 }
 

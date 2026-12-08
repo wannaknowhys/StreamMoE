@@ -364,7 +364,7 @@ const expert_scheduler::subpool_t* expert_scheduler::ram_subpool(uint32_t group)
 bool expert_scheduler::submit_move(uint32_t layer, uint32_t expert,
                                    uint32_t src_pool, uint32_t src_slot,
                                    uint32_t dst_pool, uint32_t dst_slot,
-                                   bool keep_src) {
+                                   bool keep_src, bool high_priority) {
     const subpool_t* ssp = subpool_of_slot(static_cast<int32_t>(src_slot));
     const subpool_t* dsp = subpool_of_slot(static_cast<int32_t>(dst_slot));
     if (!ssp || !dsp) return false;
@@ -411,36 +411,129 @@ bool expert_scheduler::submit_move(uint32_t layer, uint32_t expert,
                      (size_t) ssp->cols.size() * (ssp->cols.empty() ? 0 : ssp->cols[0].stride));
 #endif
     moves_in_flight_.fetch_add(1, std::memory_order_relaxed);
+    t.high_priority = high_priority;
     {
         std::lock_guard<std::mutex> lk(move_mtx_);
-        move_submit_.push_back(std::move(t));
+        if (high_priority) {
+            move_submit_hi_.push_back(std::move(t));
+        } else {
+            move_submit_.push_back(std::move(t));
+        }
     }
     move_cv_.notify_one();
     return true;
 }
 
 void expert_scheduler::move_worker_main() {
+    struct pending_tok_t {
+        pool_dma_wait_fn wait = nullptr;
+        pool_dma_poll_fn poll = nullptr;
+        pool_dma_token_t tok  = nullptr;
+    };
+    struct inflight_move_t {
+        move_task_t task;
+        std::vector<pending_tok_t> toks;
+        bool failed = false;
+    };
+
+    // Up to 4 experts concurrently in flight (~48 MB <= 64 MB pinned bounce ring),
+    // overlapping expert N+1 host memcpy into bounce ring with expert N PCIe DMA.
+    static constexpr size_t MAX_ASYNC_INFLIGHT = 4;
+    std::vector<inflight_move_t> inflight;
+    inflight.reserve(MAX_ASYNC_INFLIGHT);
+
+    auto finish_task = [&](move_task_t&& t, bool failed) {
+        if (failed) {
+            LOG_ERROR("expert_scheduler: move L" << t.layer << " E" << t.expert
+                      << " pool " << t.src_pool << "->" << t.dst_pool
+                      << " completed with DMA errors (content may be stale)");
+        }
+        t.failed = failed;
+        t.done_tsc = tsc_now();
+        {
+            std::lock_guard<std::mutex> lk(move_mtx_);
+            move_done_.push_back(std::move(t));
+        }
+        global_expert_scheduler::instance().notify_work();
+    };
+
+    auto poll_inflight = [&]() -> bool {
+        bool any = false;
+        size_t i = 0;
+        while (i < inflight.size()) {
+            auto& im = inflight[i];
+            bool all_ready = true;
+            for (const auto& pt : im.toks) {
+                if (pt.poll && !pt.poll(pt.tok)) {
+                    all_ready = false;
+                    break;
+                }
+            }
+            if (all_ready) {
+                for (const auto& pt : im.toks) {
+                    if (pt.wait && !pt.wait(pt.tok)) im.failed = true;
+                }
+                finish_task(std::move(im.task), im.failed);
+                inflight.erase(inflight.begin() + static_cast<ptrdiff_t>(i));
+                any = true;
+            } else {
+                ++i;
+            }
+        }
+        return any;
+    };
+
+    auto wait_oldest_inflight = [&]() {
+        if (inflight.empty()) return;
+        inflight_move_t im = std::move(inflight.front());
+        inflight.erase(inflight.begin());
+        for (const auto& pt : im.toks) {
+            if (pt.wait && !pt.wait(pt.tok)) im.failed = true;
+        }
+        finish_task(std::move(im.task), im.failed);
+    };
+
     for (;;) {
+        poll_inflight();
+
         move_task_t t;
+        bool has_task = false;
+        bool should_stop = false;
         {
             std::unique_lock<std::mutex> lk(move_mtx_);
-            move_cv_.wait(lk, [&] { return move_stop_.load(std::memory_order_relaxed) || !move_submit_.empty(); });
-            if (move_submit_.empty()) {
-                if (move_stop_.load(std::memory_order_relaxed)) break;
+            if (inflight.empty()) {
+                move_cv_.wait(lk, [&] {
+                    return move_stop_.load(std::memory_order_relaxed) ||
+                           !move_submit_hi_.empty() || !move_submit_.empty();
+                });
+            }
+            if (inflight.size() < MAX_ASYNC_INFLIGHT) {
+                if (!move_submit_hi_.empty()) {
+                    t = std::move(move_submit_hi_.front());
+                    move_submit_hi_.pop_front();
+                    has_task = true;
+                } else if (!move_submit_.empty()) {
+                    t = std::move(move_submit_.front());
+                    move_submit_.pop_front();
+                    has_task = true;
+                }
+            }
+            if (!has_task && move_stop_.load(std::memory_order_relaxed) &&
+                move_submit_hi_.empty() && move_submit_.empty()) {
+                should_stop = true;
+            }
+        }
+
+        if (!has_task) {
+            if (!inflight.empty()) {
+                wait_oldest_inflight();
                 continue;
             }
-            t = std::move(move_submit_.front());
-            move_submit_.pop_front();
+            if (should_stop) break;
+            continue;
         }
-        // per-column copy. A device (vram) source goes through that pool's
-        // registered DMA reader (transfer queue / cuda DtoH); a device
-        // destination goes through that pool's DMA writer (cuda HtoD). RAM
-        // ends (and host-mapped device pools without a callback) are a plain
-        // memcpy of the host map. The DMA callbacks are async: enqueue every
-        // column first, then wait once for the whole move (one event wait per
-        // move, not one per column). Never touches the scheduler control plane.
-        const uint64_t cp0 = tsc_now();
-        uint64_t dma_ns = 0, mc_ns = 0;
+
+        t.exec_start_tsc = tsc_now();
         const pool_dma_read_fn dma_read =
             (t.src_pool > 0 && t.src_pool <= MAX_DEVICE_POOLS) ? pool_dma_read_[t.src_pool - 1] : nullptr;
         const pool_dma_write_fn dma_write =
@@ -449,12 +542,14 @@ void expert_scheduler::move_worker_main() {
             (t.src_pool > 0 && t.src_pool <= MAX_DEVICE_POOLS) ? pool_dma_wait_[t.src_pool - 1] : nullptr;
         const pool_dma_wait_fn dma_wait_dst =
             (t.dst_pool > 0 && t.dst_pool <= MAX_DEVICE_POOLS) ? pool_dma_wait_[t.dst_pool - 1] : nullptr;
-        // (wait fn, token) pairs for the columns enqueued above; waited once
-        // below, in submission order.
-        std::vector<std::pair<pool_dma_wait_fn, pool_dma_token_t>> pending;
+        const pool_dma_poll_fn dma_poll_src =
+            (t.src_pool > 0 && t.src_pool <= MAX_DEVICE_POOLS) ? pool_dma_poll_[t.src_pool - 1] : nullptr;
+        const pool_dma_poll_fn dma_poll_dst =
+            (t.dst_pool > 0 && t.dst_pool <= MAX_DEVICE_POOLS) ? pool_dma_poll_[t.dst_pool - 1] : nullptr;
+
         bool move_failed = false;
         if (t.src_pool != 0 && t.dst_pool != 0 && dma_read && dma_write) {
-            // Cross-device two-hop move: src device -> move_bounce_ -> dst device.
+            // Cross-device two-hop move uses shared move_bounce_; run synchronously.
             size_t total_col_bytes = 0;
             for (const auto& cp : t.cols) total_col_bytes += cp.bytes;
             if (!move_bounce_ || total_col_bytes > move_bounce_size_) {
@@ -468,90 +563,70 @@ void expert_scheduler::move_worker_main() {
                     col_boff[ci] = boff;
                     boff += t.cols[ci].bytes;
                 }
-                // Phase A: device src -> host bounce
+                std::vector<pending_tok_t> p1;
                 for (size_t ci = 0; ci < t.cols.size(); ++ci) {
                     const auto& cp = t.cols[ci];
-                    if (!cp.dev_buf) { move_failed = true; break; }
-                    const uint64_t d0 = tsc_now();
                     pool_dma_token_t tok = dma_read(cp.dev_buf, cp.dev_off, move_bounce_ + col_boff[ci], cp.bytes);
-                    dma_ns += tsc_now() - d0;
-                    if (tok) pending.emplace_back(dma_wait_src, tok);
+                    if (tok) p1.push_back({dma_wait_src, dma_poll_src, tok});
                 }
-                for (const auto& p : pending) {
-                    const uint64_t d0 = tsc_now();
-                    if (p.first && !p.first(p.second)) move_failed = true;
-                    dma_ns += tsc_now() - d0;
+                for (const auto& pt : p1) {
+                    if (pt.wait && !pt.wait(pt.tok)) move_failed = true;
                 }
-                pending.clear();
-                // Phase B: host bounce -> device dst
                 if (!move_failed) {
+                    std::vector<pending_tok_t> p2;
                     for (size_t ci = 0; ci < t.cols.size(); ++ci) {
                         const auto& cp = t.cols[ci];
-                        if (!cp.dst_dev_buf) { move_failed = true; break; }
-                        const uint64_t d0 = tsc_now();
                         pool_dma_token_t tok = dma_write(cp.dst_dev_buf, cp.dst_dev_off, move_bounce_ + col_boff[ci], cp.bytes);
-                        dma_ns += tsc_now() - d0;
-                        if (tok) pending.emplace_back(dma_wait_dst, tok);
+                        if (tok) p2.push_back({dma_wait_dst, dma_poll_dst, tok});
                     }
-                    for (const auto& p : pending) {
-                        const uint64_t d0 = tsc_now();
-                        if (p.first && !p.first(p.second)) move_failed = true;
-                        dma_ns += tsc_now() - d0;
+                    for (const auto& pt : p2) {
+                        if (pt.wait && !pt.wait(pt.tok)) move_failed = true;
                     }
-                    pending.clear();
                 }
             }
+            finish_task(std::move(t), move_failed);
+            continue;
+        }
+
+        // Single-hop move (RAM <-> VRAM or RAM <-> RAM): enqueue async DMA for all columns.
+        std::vector<pending_tok_t> toks;
+        bool can_async_poll = true;
+        for (const auto& cp : t.cols) {
+            if (cp.dev_buf && dma_read) {
+                pool_dma_token_t tok = dma_read(cp.dev_buf, cp.dev_off, cp.dst, cp.bytes);
+                if (tok) {
+                    toks.push_back({dma_wait_src, dma_poll_src, tok});
+                    if (!dma_poll_src) can_async_poll = false;
+                }
+            } else if (cp.dst_dev_buf && dma_write) {
+                pool_dma_token_t tok = dma_write(cp.dst_dev_buf, cp.dst_dev_off, cp.src, cp.bytes);
+                if (tok) {
+                    toks.push_back({dma_wait_dst, dma_poll_dst, tok});
+                    if (!dma_poll_dst) can_async_poll = false;
+                }
+            } else if (cp.dev_buf || cp.dst_dev_buf) {
+                LOG_ERROR("expert_scheduler: move L" << t.layer << " E" << t.expert
+                          << " has a device column with no DMA callback (pool "
+                          << t.src_pool << "->" << t.dst_pool << ") - column skipped");
+                move_failed = true;
+            } else {
+                std::memcpy(cp.dst, cp.src, cp.bytes);
+            }
+        }
+
+        if (toks.empty()) {
+            finish_task(std::move(t), move_failed);
+        } else if (can_async_poll) {
+            inflight.push_back({std::move(t), std::move(toks), move_failed});
         } else {
-            for (const auto& cp : t.cols) {
-                if (cp.dev_buf && dma_read) {
-                    const uint64_t d0 = tsc_now();
-                    pool_dma_token_t tok = dma_read(cp.dev_buf, cp.dev_off, cp.dst, cp.bytes);
-                    dma_ns += tsc_now() - d0;
-                    if (tok) pending.emplace_back(dma_wait_src, tok);
-                } else if (cp.dst_dev_buf && dma_write) {
-                    const uint64_t d0 = tsc_now();
-                    pool_dma_token_t tok = dma_write(cp.dst_dev_buf, cp.dst_dev_off, cp.src, cp.bytes);
-                    dma_ns += tsc_now() - d0;
-                    if (tok) pending.emplace_back(dma_wait_dst, tok);
-                } else if (cp.dev_buf || cp.dst_dev_buf) {
-                    // A device address with no DMA path: there is no host map to
-                    // fall back to, and memcpying a device address on the host
-                    // would crash. Log loudly and skip the column (setup bug:
-                    // the pool's callbacks were not registered).
-                    LOG_ERROR("expert_scheduler: move L" << t.layer << " E" << t.expert
-                              << " has a device column with no DMA callback (pool "
-                              << t.src_pool << "->" << t.dst_pool << ") - column skipped");
-                    move_failed = true;
-                } else {
-                    const uint64_t d0 = tsc_now();
-                    std::memcpy(cp.dst, cp.src, cp.bytes);
-                    mc_ns += tsc_now() - d0;
-                }
+            for (const auto& pt : toks) {
+                if (pt.wait && !pt.wait(pt.tok)) move_failed = true;
             }
-            // One wait for the whole move: the DMA work was enqueued for all
-            // columns first, so the copies overlap instead of serializing.
-            for (const auto& p : pending) {
-                const uint64_t d0 = tsc_now();
-                if (p.first && !p.first(p.second)) move_failed = true;
-                dma_ns += tsc_now() - d0;
-            }
+            finish_task(std::move(t), move_failed);
         }
-        if (move_failed) {
-            LOG_ERROR("expert_scheduler: move L" << t.layer << " E" << t.expert
-                      << " pool " << t.src_pool << "->" << t.dst_pool
-                      << " completed with DMA errors (content may be stale)");
-        }
-        t.failed = move_failed;
-        t.done_tsc = tsc_now();
-        SCHED_DIAG("sched: move L" << t.layer << " E" << t.expert
-                  << (dma_ns ? " dma=" + std::to_string(tsc_delta_ns(dma_ns) / 1000) + "us" : "")
-                  << " mc=" << (tsc_delta_ns(mc_ns) / 1000) << "us"
-                  << " (queued=" << (tsc_delta_ns(t.done_tsc - t.req_tsc) / 1000) << "us)");
-        {
-            std::lock_guard<std::mutex> lk(move_mtx_);
-            move_done_.push_back(std::move(t));
-        }
-        global_expert_scheduler::instance().notify_work();
+    }
+    while (!inflight.empty()) {
+        wait_oldest_inflight();
     }
 }
 
@@ -582,17 +657,16 @@ void expert_scheduler::drain_moves() {
                 active_fail("async move failed");
             }
         } else {
-            if ((t.src_pool > 0 || t.dst_pool > 0) && t.done_tsc > t.req_tsc) {
-                const double m_ns = static_cast<double>(tsc_delta_ns(t.done_tsc - t.req_tsc));
-                if (moves_in_flight_.load(std::memory_order_relaxed) <= 2) {
-                    const double prev_dma = dma_lat_ema_ns_.load(std::memory_order_relaxed);
-                    dma_lat_ema_ns_.store(prev_dma == 0.0 ? m_ns : (prev_dma * 0.85 + m_ns * 0.15),
-                                          std::memory_order_relaxed);
-                    if (t.dst_pool != 0) {
-                        const uint32_t mg = group_of(t.layer);
-                        const double exp_mb = (mg != static_cast<uint32_t>(-1)) ? group_expert_mb(mg) : 12.0;
-                        hw_profile_store::instance().record_dma_h2d(pool_device_name(t.dst_pool), m_ns, exp_mb);
-                    }
+            const uint64_t t_start = (t.exec_start_tsc > 0) ? t.exec_start_tsc : t.req_tsc;
+            if ((t.src_pool > 0 || t.dst_pool > 0) && t.done_tsc > t_start) {
+                const double m_ns = static_cast<double>(tsc_delta_ns(t.done_tsc - t_start));
+                const double prev_dma = dma_lat_ema_ns_.load(std::memory_order_relaxed);
+                dma_lat_ema_ns_.store(prev_dma == 0.0 ? m_ns : (prev_dma * 0.85 + m_ns * 0.15),
+                                      std::memory_order_relaxed);
+                if (t.dst_pool != 0) {
+                    const uint32_t mg = group_of(t.layer);
+                    const double exp_mb = (mg != static_cast<uint32_t>(-1)) ? group_expert_mb(mg) : 12.0;
+                    hw_profile_store::instance().record_dma_h2d(pool_device_name(t.dst_pool), m_ns, exp_mb);
                 }
             }
             // dst slot: IO_INFLIGHT (reserved at submit) -> READY; dir entry lands.
@@ -1783,7 +1857,7 @@ bool expert_scheduler::promote_expert_nine(uint32_t layer, uint32_t expert, uint
     if (dst_slot < 0) return false;
 
     if (submit_move(layer, expert, src_pool, src_slot, dst_pool, static_cast<uint32_t>(dst_slot),
-                    /*keep_src=*/true)) {
+                    /*keep_src=*/true, /*high_priority=*/false)) {
         dir_->transition(layer, expert, dst_pool, EXPERT_MOVING_IN, static_cast<uint32_t>(dst_slot));
         if (static_cast<size_t>(dst_slot) < prefetched_slot_.size()) {
             prefetched_slot_[dst_slot] = 1;
@@ -1820,9 +1894,9 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                            / static_cast<double>(std::max<uint32_t>(1u, topo_->n_expert));
 
     // Path A: hardware-profiled load-balanced RAM -> VRAM promotion across d = 1..D_dma.
-    // Keep gated on !active_present_ so Path A never backs up the single-threaded CUDA move_worker
-    // behind active-layer demand operations.
-    if (!active_present_) {
+    // Dual-priority async move_worker ensures demand moves preempt speculative promotions,
+    // so Path A can safely overlap PCIe H2D with SSD stalls during active_present_.
+    {
         const uint32_t next_layer_1 = (cur_layer + 1) % topo_->n_layer;
         const uint32_t gidx_1 = group_of(next_layer_1);
         if (gidx_1 < group_tiers_.size() && group_tiers_[gidx_1].size() >= 2) {
@@ -1850,9 +1924,11 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
             const uint32_t D_dma = std::max<uint32_t>(1u, std::min<uint32_t>(d_dma_time, d_dma_cap));
 
             const uint32_t budget = prefetch_budget_.load(std::memory_order_relaxed);
-            const uint32_t max_move_if = std::min<uint32_t>(8u, std::max<uint32_t>(4u, prefetch_max_budget_));
+            const uint32_t dyn_cap = std::min<uint32_t>(16u, std::max<uint32_t>(8u, vram_slots / 8u));
+            const uint32_t max_move_if = (B >= 16) ? std::max<uint32_t>(prefetch_max_budget_, dyn_cap)
+                                                   : std::max<uint32_t>(4u, prefetch_max_budget_);
             const uint32_t pcie_budget = std::max<uint32_t>(2u, std::min<uint32_t>(
-                max_move_if, static_cast<uint32_t>(std::floor((0.35 * t_layer_ns) / std::max(100'000.0, t_dma_ns)))));
+                max_move_if, static_cast<uint32_t>(std::floor((0.50 * t_layer_ns) / std::max(100'000.0, t_dma_ns)))));
 
             if (budget > 0 && moves_in_flight_.load(std::memory_order_relaxed) < max_move_if) {
                 static constexpr uint32_t MAX_PF_BATCH = 32;
