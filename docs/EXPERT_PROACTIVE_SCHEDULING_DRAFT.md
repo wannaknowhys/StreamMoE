@@ -835,6 +835,23 @@ Phase 1 按以下五条统一闭环：
    - 移除 Path A 的 `!active_present_` 禁令，允许在 SSD `stall` 等待期后台利用空闲 PCIe 通道预搬重专家；
    - 移除 `moves_in_flight_ <= 2` 采样过滤，改为精确记录单任务“开始提交 → `dma_poll` 就绪”的真实传输耗时写入 `hw_profile`。
 
+### 3.16 Phase 4 规划：三端异构扩展、Belady 价值密度抗扫描驱逐与精准画像（2026-12-08）
+
+基于 Phase 3（`fc73005`）实测，Prefill 瓶颈已拆解为 ~50% SSD `stall`（~104s）+ ~50% 计算（~109s），温池 Decode 瓶颈为 ~65% SSD `stall`。后续 4 个主攻方向：
+
+1. **三端同层并发（P100 + RX 590 `Vulkan0` + 5950X CPU）**：
+   - 将闲置的 RX 590（`Vulkan0:6144`，约 500 个 GPU 专家槽）纳入多级专家池（如 `C1:CUDA0,C2:RAM` + `CUDA0:1536,Vulkan0:6144,RAM:71680`），复用现有 `minigraph_exec` 多设备异步提交与 `hw_profile` 整机画像实现三端同层并行算 MoE。
+2. **统一 Belady 价值密度抗扫描驱逐（泛化适配任意池大小与任意 Batch）**：
+   - 现状 `alloc_or_evict()` 的两处短板：(a) 使用单 token 概率 `p_stat` 而非当前批次命中概率 $P_{	ext{next\_hit}}(B)$，导致大 batch Prefill 时误淘汰 `L+1/L+2` 必用专家；(b) `dist_denom = 1 + 0.05 * d_mod` 梯度过平（首尾仅 2.3x）且 `0.2 * p_rec` 反而保护刚算完的最远层 `L-1`，导致 70 GB 池扫 140 GB 模型时发生 LRU 循环颠簸。
+   - **统一价值密度公式**：
+     $$	ext{ValueDensity}(L_u, e \mid L_{	ext{cur}}, B_{	ext{eff}}) = rac{P_{	ext{next\_hit}}(L_u, e, B_{	ext{eff}}) 	imes 	ext{miss\_cost}(L_u, e)}{d_{	ext{mod}}^{\gamma}}$$
+     其中 $P_{	ext{next\_hit}} = 1 - (1 - p_{	ext{tok}})^{B_{	ext{eff}}}$，$d_{	ext{mod}} \in [1, N]$ 为前向循环层距（`L+1` 为 1，刚算完的 `L-1` 为 $N-1$），$\gamma \in [0.7, 1.0]$，仅在冷启动（`p_stat == 0`）时回退 `p_rec`。
+   - **泛化特性**：`B = 1`（Decode）自动退化为“热点频率优先 + 距离加权”；`B = 1024`（Prefill）下活跃专家 $P_{	ext{next\_hit}} 	o 1$，自动退化为 **Belady MIN / MRU**（优先淘汰刚算完的 `L-1`，保住前半程已驻留层跨 ubatch 零 SSD 复用）；中等 batch（投机解码 `B = 4..8`）平滑过渡，无硬编码分支。
+3. **GPU 大 Batch 精确算力采样（补齐 `hw_profile` 闭环）**：
+   - 低频（如每 32 层 1 次）用后端 event 精确采集 GPU kernel 耗时，填补 `CUDA0` / `Vulkan0` 的 `compute_ns_per_tok_mb`，使多卡 + CPU 负载均衡比例精确收敛。
+4. **Decode 投机草稿协同（`dspark` 上 `Vulkan0` + Draft 路由前瞻）**：
+   - 将草稿模型迁至 `Vulkan0` 释放 CPU，并在 draft 生成完成后提前向调度器注入前瞻预取信号。
+
 ## 4. 我的理解与看法
 
 ### 4.1 我理解你真正想要的是什么
