@@ -656,8 +656,20 @@ void expert_scheduler::clear_directory(uint32_t layer, uint32_t expert) {
     }
 }
 
+bool expert_scheduler::pool_has_free_slot(uint32_t gidx, uint32_t pool) const {
+    for (const auto& sp : subpools_) {
+        if (sp.group == gidx && sp.pool == pool) {
+            for (uint32_t s = sp.slot_begin; s < sp.slot_begin + sp.n_slots; ++s) {
+                if (slot_word_state(slots_[s].load()) == SLOT_EMPTY) return true;
+            }
+        }
+    }
+    return false;
+}
+
 int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool,
-                                         uint32_t protect_layer, double min_cand_val) {
+                                         uint32_t protect_layer, double min_cand_val,
+                                         double admit_margin) {
     uint32_t gidx = group_of(layer);
     if (gidx == static_cast<uint32_t>(-1)) return -1;
     std::vector<const subpool_t*> pool_sps;
@@ -787,7 +799,7 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
             }
         }
     }
-    if (victim >= 0 && min_cand_val >= 0.0 && min_cand_val <= victim_val * 1.15) {
+    if (victim >= 0 && min_cand_val >= 0.0 && min_cand_val <= victim_val * admit_margin) {
         return -1; // value-density admission guardrail
     }
     if (victim < 0) {
@@ -1482,6 +1494,10 @@ bool expert_scheduler::drain_telemetry() {
             prev_batch_seq_ = hdr.batch_seq;
             prev_layer_valid_ = true;
 
+            last_pf_layer_ = hdr.layer;
+            last_pf_nt_ = hdr.n_t;
+            last_pf_tel_tsc_ = now;
+            has_last_pf_ctx_ = true;
             // Proactive cross-layer prefetch for ANY batch size B = hdr.n_t
             maybe_prefetch_ahead(hdr.layer, hdr.n_t, drain_exp_buf_.data(), n_copy);
         } else if (hdr.kind == TELEMETRY_LAYER_TIMING) {
@@ -1526,9 +1542,9 @@ void expert_scheduler::update_prefetch_guardrail() {
         prefetch_budget_.store(b + 1, std::memory_order_relaxed);
     }
     if (waste_rate > 0.50) {
-        ssd_pf_min_prob_ = std::min(0.75, ssd_pf_min_prob_ + 0.05);
-    } else if (waste_rate < 0.25) {
-        ssd_pf_min_prob_ = std::max(0.15, ssd_pf_min_prob_ - 0.03);
+        ssd_pf_min_prob_ = std::min(0.70, ssd_pf_min_prob_ + 0.05);
+    } else if (waste_rate < 0.28) {
+        ssd_pf_min_prob_ = std::max(0.08, ssd_pf_min_prob_ - 0.03);
     }
     prefetch_win_hits_ = 0;
     prefetch_win_wasted_ = 0;
@@ -1727,7 +1743,13 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
     if (dio_prefetch_in_flight_ >= pf_cap) return;
     if (load_free_.size() <= 8) return; // keep headroom for demand misses
     const double base_ns = ssd_lat_base_ns_.load(std::memory_order_relaxed);
-    if (base_ns > 0.0 && t_ssd_raw > base_ns * 1.80) return;
+    const double ssd_ratio = (base_ns > 0.0 && t_ssd_raw > 0.0) ? (t_ssd_raw / base_ns) : 1.0;
+    if (ssd_ratio > 1.80) return;
+
+    // Opportunistic aggressiveness: relax admission margin & probability floor when
+    // SSD lag is low (ratio < 1.35) or the destination pool still has free slots.
+    const double admit_margin = (ssd_ratio < 1.35) ? 1.08
+                              : (ssd_ratio > 1.55) ? 1.25 : 1.15;
 
     const uint32_t avail_slots = std::min<uint32_t>(
         pf_cap - dio_prefetch_in_flight_,
@@ -1747,6 +1769,19 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
         if (gidx >= group_tiers_.size() || group_tiers_[gidx].empty()) continue;
         const uint32_t dst_pool = group_tiers_[gidx].back();
         const double dist_denom = 1.0 + 0.05 * static_cast<double>(d);
+
+        // Low eviction pressure (free slots available) or low SSD load -> lower confidence floor
+        const bool has_free = pool_has_free_slot(gidx, dst_pool);
+        double eff_min_prob = ssd_pf_min_prob_;
+        if (has_free && ssd_ratio < 1.55) {
+            eff_min_prob = std::min(eff_min_prob, 0.05);
+        } else if (ssd_ratio < 1.35) {
+            eff_min_prob = std::min(eff_min_prob, 0.10);
+        }
+        if (B >= 16 && d == 1) {
+            // Large-batch prefill streams nearly the entire next layer: allow aggressive streaming
+            eff_min_prob = std::min(eff_min_prob, 0.05);
+        }
 
         // Normalize raw Markov co-occurrence counts into proper per-token probabilities [0, 1]
         // for d=1 when B <= 8, with Bayesian shrinkage toward EST1+EMA when counts are sparse.
@@ -1780,14 +1815,13 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                 p_tok = w_mk * p_mk + (1.0 - w_mk) * p_base;
             }
             if (p_tok <= 0.0 && B >= 16) {
-                p_tok = uniform_p; // cold-start streaming prior only for true prefill batches
+                p_tok = uniform_p; // cold-start streaming prior for prefill batches
             }
             if (p_tok <= 0.0) continue;
 
             const double p_use = (B == 1) ? std::min(p_tok, 1.0)
                 : (1.0 - std::pow(1.0 - std::min(p_tok, 0.999), static_cast<double>(B)));
-            // Precision floor: skip low-confidence SSD reads that steal bandwidth from demand misses
-            if (p_use < ssd_pf_min_prob_) continue;
+            if (p_use < eff_min_prob) continue;
             const double val = (p_use * 4.0) / dist_denom;
 
             if (n_cands < k_max) {
@@ -1811,8 +1845,9 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
     for (uint32_t i = 0; i < n_cands; ++i) {
         if (dio_prefetch_in_flight_ >= pf_cap || load_free_.size() <= 8) break;
         const auto& c = cands[i];
+        const uint32_t prot_layer = (B >= 16) ? ((cur_layer + 1) % topo_->n_layer) : cur_layer;
         const int32_t dst_slot = alloc_or_evict(c.layer, c.expert, c.pool,
-                                                /*protect_layer=*/cur_layer, c.val);
+                                                prot_layer, c.val, admit_margin);
         if (dst_slot < 0) continue;
         dir_->transition(c.layer, c.expert, c.pool, EXPERT_LOADING, static_cast<uint32_t>(dst_slot));
         if (start_async_load(dst_slot, c.layer, c.expert, /*is_prefetch=*/true)) {
@@ -1828,6 +1863,24 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
             break;
         }
     }
+}
+
+void expert_scheduler::refill_prefetch() {
+    if (!has_last_pf_ctx_ || active_present_) return;
+    if (!prefetch_enabled_.load(std::memory_order_relaxed)) return;
+    const uint32_t pf_cap = ssd_pf_cap_.load(std::memory_order_relaxed);
+    if (dio_prefetch_in_flight_ > pf_cap / 2u) return;
+    const uint64_t now = tsc_now();
+    if (now < last_pf_tel_tsc_ || tsc_delta_ns(now - last_pf_tel_tsc_) > 500'000'000ULL) {
+        return; // inference idle; do not speculate between requests
+    }
+    if (last_pf_refill_tsc_ > 0 && now >= last_pf_refill_tsc_ &&
+        tsc_delta_ns(now - last_pf_refill_tsc_) < 2'000'000ULL) {
+        return; // 2ms cooldown avoids hot spin when no candidates pass guardrail
+    }
+    last_pf_refill_tsc_ = now;
+    maybe_prefetch_ahead(last_pf_layer_, last_pf_nt_,
+                         prev_layer_exp_buf_.data(), prev_layer_n_active_);
 }
 
 int32_t expert_scheduler::pin_layer(uint32_t layer, const uint64_t* needed, batch_await_t& await,
@@ -2084,6 +2137,10 @@ void global_expert_scheduler::worker_loop() {
         }
         for (auto* s : snap) {
             if (s->is_running() && s->drain_telemetry()) any = true;
+        }
+        // 2d. Continuously refill SSD prefetch pipeline during long compute layers (e.g. prefill)
+        for (auto* s : snap) {
+            if (s->is_running()) s->refill_prefetch();
         }
         for (auto* s : snap) {
             if (!s->is_running()) continue;

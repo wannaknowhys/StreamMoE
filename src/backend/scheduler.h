@@ -172,6 +172,7 @@ public:
     void drain_completions(aio_req_t** done, uint32_t n);
     bool accept_requests();
     bool drain_telemetry();
+    void refill_prefetch();
     void update_alpha();
     bool is_running() const { return running_.load(std::memory_order_relaxed); }
     bool has_inflight_dio() const { return dio_in_flight_.load(std::memory_order_relaxed) > 0; }
@@ -414,9 +415,11 @@ public:
 
 private:
     uint32_t next_tier_pool(uint32_t group, uint32_t pool) const;
+    bool pool_has_free_slot(uint32_t gidx, uint32_t pool) const;
     int32_t alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool,
                            uint32_t protect_layer = UINT32_MAX,
-                           double min_cand_val = -1.0);
+                           double min_cand_val = -1.0,
+                           double admit_margin = 1.15);
     // NINE background promotion (scheduler thread only): copy a READY lower-tier
     // replica into `dst_pool` with keep_src=true without blocking demand work.
     bool promote_expert_nine(uint32_t layer, uint32_t expert, uint32_t dst_pool,
@@ -634,7 +637,12 @@ private:
     uint64_t                ssd_win_bytes_ = 0;
     uint32_t                ssd_win_done_ = 0;
     uint32_t                ssd_knee_samples_ = 0;
-    double                  ssd_pf_min_prob_ = 0.25;
+    double                  ssd_pf_min_prob_ = 0.20;
+    uint32_t                last_pf_layer_ = 0;
+    uint32_t                last_pf_nt_ = 0;
+    uint64_t                last_pf_tel_tsc_ = 0;
+    uint64_t                last_pf_refill_tsc_ = 0;
+    bool                    has_last_pf_ctx_ = false;
 
     expert_stats_tracker    stats_;
 };
