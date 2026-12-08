@@ -816,6 +816,25 @@ Phase 1 按以下五条统一闭环：
    - **动态 `D_dma` + 容量钳制**：`D_dma = clamp(ceil(target_gpu_experts * T_dma * 0.5 / T_layer), 1, max(1, min(4, vram_slots / max(1, target_gpu_experts))))`，既能提前隐藏 PCIe 搬运延迟，又防止小显存池（如 120 槽）跨层抖动驱逐 `L+1`。
    - **每层推进联动重规划 + Stall 期间后台 DMA**：每层进入时计算 `L+1..L+D_dma` 当前 VRAM 工作量占比，达到 `r_dev*` 即停止往该层搬运并顺延至下一层，保护 `L` / `L+1` 不被驱逐；同时允许在 `active_present_`（SSD stall 等待期）后台执行 `RAM -> VRAM` 异步搬运，重叠 PCIe H2D 与 SSD I/O。
 
+### 3.15 Phase 3（待做）：全异步 `move_worker` 流水线与 `RAM -> VRAM` DMA 提速
+
+通过 Phase 2 `hw_profile.json` 实测（`CUDA0` `dma_h2d_ns_per_mb = 504,531 ns/MB` ≈ **2.0 GB/s**，单 12 MB 专家 ~6 ms）并核查 `patches/route-b/common/stmoe_routeb_cuda_dma.frag` 与 `src/backend/scheduler.cpp`，定位到搬运慢的 3 个直接根因：
+
+1. **底层 DMA 扩展已绕开 ggml，但 `move_worker_main()` 仍是逐专家同步串行**：
+   - `stmoe_routeb_cuda_dma.frag`（与 `stmoe_routeb_vk_dma.frag` 对称）已经实现了独立的 `cudaStreamNonBlocking` 拷贝流、64 MiB pinned bounce ring 与 128 个 `cudaEvent_t` token 池（支持 `dma_poll` / `dma_wait`）。
+   - 然而 `scheduler.cpp:422-540` 的 `move_worker_main()` 每次只 pop **1 个** `move_task_t`，提交完 3 列 `dma_write` 后立刻阻塞在 `dma_wait`（`cudaEventSynchronize`），等完才取下一个任务——导致 CPU `memcpy` 进 bounce ring、PCIe H2D DMA、事件唤醒与 `drain_moves()` 调度轮询完全串行叠加，64 MiB bounce ring 实际利用率不到 20%。
+2. **大块 `memcpy` 持全局锁**：`stmoe_routeb_cuda_dma.frag` 在持有 `pool.mtx` 期间执行 `std::memcpy(bounce_ptr, host_ptr, bytes)`，会阻塞并发的 `dma_poll` / `dma_wait` 与 SSD→VRAM 的 `htod_pending_t` 提交。
+3. **DMA 计时口径混入了排队与调度延迟**：`drain_moves()` 用 `tsc_now() - t.enq_tsc` 计算耗时，混入了 FIFO 排队与调度线程轮询延迟。
+
+**Phase 3 改造计划**：
+1. **`move_worker` 异步化（多专家在途流水线）**：仿照 SSD→VRAM 的 `htod_pending_t`，在 `move_worker` 中维护多个在途搬运任务，连续提交 `dma_write` 并在提交间隙用 `dma_poll` 非阻塞收割，使专家 `N+1` 的 CPU `memcpy` 与专家 `N` 的 PCIe H2D DMA 完全重叠（64 MiB bounce ring 可同时容纳 4~5 个 12 MB 专家，目标把有效 H2D 吞吐从 ~2 GB/s 拉到 ~8–10 GB/s）。
+2. **双优先级队列（Demand 优先于 Path A Prefetch）**：将 `move_submit_` 拆分为高优先级 demand 队列与低优先级 prefetch 队列，彻底消除队头阻塞。
+3. **释放 `memcpy` 锁持有**：在 `stmoe_routeb_cuda_dma.frag` / `stmoe_routeb_vk_dma.frag` 中仅在分配 ring 区间与提交 stream/queue 时持锁，将 `std::memcpy` 移出临界区。
+4. **可同步放开/移除的调度限制**：
+   - 解除 `max_move_if <= 8` 硬上限，改为按 bounce ring 容量与 token 池动态定界；
+   - 移除 Path A 的 `!active_present_` 禁令，允许在 SSD `stall` 等待期后台利用空闲 PCIe 通道预搬重专家；
+   - 移除 `moves_in_flight_ <= 2` 采样过滤，改为精确记录单任务“开始提交 → `dma_poll` 就绪”的真实传输耗时写入 `hw_profile`。
+
 ## 4. 我的理解与看法
 
 ### 4.1 我理解你真正想要的是什么
