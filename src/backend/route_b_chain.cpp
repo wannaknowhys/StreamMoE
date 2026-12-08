@@ -530,7 +530,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                 ggml_tensor * root = p;
                 int64_t view_off = 0;
                 while (root && root->view_src) {
-                    if (root->op == GGML_OP_VIEW) view_off += root->view_offs;
+                    view_off += root->view_offs;
                     root = root->view_src;
                 }
                 if (!root) continue;
@@ -542,9 +542,10 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                     if (d) pdev = dev_key(d);                           // leaf with a buffer
                 }                                                       // else: bufferless -> host
                 if (pdev == cdev) continue;                             // same device: no copy
-                int stage = ROUTE_B_XFER_LAYER_FRONT;
-                auto pl = nlayer.find(root);
-                if (pl != nlayer.end() && pl->second == L) stage = consumer_stage(L, c);
+                // Tag every relay by the consumer stage (head vs tail vs closure) so
+                // weight/input leaves and cross-layer carries consumed by tail nodes
+                // dispatch before the tail even when the head has no segment on cdev.
+                const int stage = consumer_stage(L, c);
                 bool is_new = false;
                 ggml_tensor * dst = shell_for(root, cdev, stage, L, is_new);
                 if (!dst) continue;
@@ -687,6 +688,23 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             }
         }
 
+        // Graph outputs (e.g. t_logits, backend sampler top_k/top_k_rows,
+        // t_h_nextn) are read by llama_decode after graph execution finishes.
+        // Even if an output tensor also has an in-graph consumer (like top_k
+        // feeding top_k_rows), its backing storage must stay live until T.
+        std::set<const ggml_tensor*> output_roots;
+        for (int gi = 0; gi < gf->n_nodes; ++gi) {
+            const ggml_tensor * gnd = gf->nodes[gi];
+            if (!gnd || !(gnd->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
+            const ggml_tensor * root = gnd;
+            while (root && root->view_src) root = root->view_src;
+            if (root) output_roots.insert(root);
+        }
+        std::unordered_map<const ggml_tensor*, const ggml_tensor*> relay_dst_to_src;
+        for (const route_b_relay_t & r : g_relays) {
+            if (r.dst && r.src) relay_dst_to_src[r.dst] = r.src;
+        }
+
         // --- scratch: one window per submission unit, reused across units.
         // Time axis = unit exec order (closure -> tail -> head(next)); last_use =
         // latest consumer inside the unit (cross-unit tensors are carry/sync).
@@ -701,9 +719,14 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
                     const ggml_tensor * src = node->src[s];
                     if (!src) continue;
-                    // unwrap view/layout chains: a consumer may read a VIEW of a
-                    // producer, and the producer must stay live until then.
-                    while (src && is_view_op(src)) src = src->src[0];
+                    // Unwrap view/in-place chains and cross-device relay shells so
+                    // the original producer stays live until all consumers read it.
+                    while (src && src->view_src) src = src->view_src;
+                    auto rit = src ? relay_dst_to_src.find(src) : relay_dst_to_src.end();
+                    if (rit != relay_dst_to_src.end()) {
+                        src = rit->second;
+                        while (src && src->view_src) src = src->view_src;
+                    }
                     if (!src) continue;
                     auto it = last_etime.find(src);
                     if (it == last_etime.end()) last_etime[src] = ep.second;
@@ -723,8 +746,12 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             if (cns.empty()) continue;
             std::vector<int> cend(cns.size());
             for (size_t k = 0; k < cns.size(); ++k) {
-                auto it = last_etime.find(cns[k]);
-                cend[k] = it != last_etime.end() ? std::max(it->second, cstart[k]) : T;
+                if (output_roots.count(cns[k])) {
+                    cend[k] = T;
+                } else {
+                    auto it = last_etime.find(cns[k]);
+                    cend[k] = it != last_etime.end() ? std::max(it->second, cstart[k]) : T;
+                }
             }
             std::vector<int64_t> o;
             size_t lb;
@@ -953,6 +980,27 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                         route_b_official_layer(s.first), ggml_nbytes(s.first));
         }
     }
+    // second pass: nodes whose output aliases another tensor (view/in-place)
+    // follow the view_src chain to the root's data + accumulated offsets.
+    // Must run BEFORE the host-arena early return so device-only placements
+    // still bind all view/in-place nodes.
+    // NOTE: resolve via view_src, not src[0] (SET_ROWS stores its sources in a
+    // legacy order, src[0] is not the aliased tensor).
+    for (auto & kv : g_layer_nodes) {
+        for (auto * nd : kv.second) {
+            if (!nd->view_src) continue;
+            const ggml_tensor * t = nd;
+            int64_t off = 0;
+            while (t && t->view_src) {
+                off += t->view_offs;
+                t = t->view_src;
+            }
+            if (t && t->data) nd->data = static_cast<char*>(t->data) + off;
+            // A device backend resolves the memory via the owning buffer, so a
+            // view must carry its root's buffer too (CPU reads data directly).
+            if (t && t->buffer) nd->buffer = t->buffer;
+        }
+    }
     // Host plan drives the debug/report paths and the CPU executor.
     region_plan_t & hostp = g_plans[""];
     g_arena = hostp.buf;
@@ -977,25 +1025,6 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             }
     }
 #endif
-    // second pass: nodes whose output aliases another tensor (view/in-place)
-    // follow the view_src chain to the root's data + accumulated offsets.
-    // NOTE: resolve via view_src, not src[0] (SET_ROWS stores its sources in a
-    // legacy order, src[0] is not the aliased tensor).
-    for (auto & kv : g_layer_nodes) {
-        for (auto * nd : kv.second) {
-            if (!nd->view_src) continue;
-            const ggml_tensor * t = nd;
-            int64_t off = 0;
-            while (t && t->view_src) {
-                if (t->op == GGML_OP_VIEW) off += t->view_offs;
-                t = t->view_src;
-            }
-            if (t && t->data) nd->data = static_cast<char*>(t->data) + off;
-            // A device backend resolves the memory via the owning buffer, so a
-            // view must carry its root's buffer too (CPU reads data directly).
-            if (t && t->buffer) nd->buffer = t->buffer;
-        }
-    }
     if (std::getenv("STREAM_MOE_TMP_DUMP_PLAN")) {
         fprintf(stderr, "==== arena plan (host): carry1=%zu carryN=%zu scratch=%zu total=%zu ====\n",
                 hostp.carry1_size, hostp.carryN_size, hostp.scratch_size, g_arena_cap);
@@ -1477,7 +1506,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
         ggml_tensor * t = nd;
         int64_t off = 0;
         while (t && is_view_op(t)) {
-            if (t->op == GGML_OP_VIEW) off += t->view_offs;
+            off += t->view_offs;
             t = t->src[0];
         }
         if (!t) continue;

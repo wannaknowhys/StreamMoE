@@ -951,11 +951,11 @@ static std::vector<const route_b_relay_t*> select_relays(
         const std::string key = d ? d : "";
         if (key != s.dev) continue;
 
+        if (s.graph_nodes && relay_src_in_set(r.src, s.graph_nodes)) continue;
         if (s.incoming) {
             const char * sd = route_b_node_device(r.src);
             const std::string src_key = sd ? sd : "";
             if (s.flushed_devs && s.flushed_devs->count(src_key)) continue;
-            if (s.graph_nodes && relay_src_in_set(r.src, s.graph_nodes)) continue;
         }
 
         batch.push_back(&r);
@@ -1023,6 +1023,12 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
         return run_dense_subgraph(ctx, be, seg, layer, stage);
     };
 
+    // Track nodes in `list` that have not been flushed yet so relays never
+    // copy an uncomputed producer prematurely.
+    std::unordered_set<const ggml_tensor*> pending_nodes;
+    pending_nodes.reserve(list.size() * 2);
+    for (const auto * nd : list) if (nd) pending_nodes.insert(nd);
+
     // Track nodes belonging to the tail portion in fused execution.
     std::unordered_set<const ggml_tensor*> tail_nodes;
     if (is_fused && tail_len > 0) {
@@ -1043,6 +1049,7 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
         s.incoming = false;
         s.dev = src_dev;
         s.tail_nodes = &tail_nodes;
+        s.graph_nodes = &pending_nodes;
         s.stage = stage;
         std::vector<const route_b_relay_t *> batch = select_relays(s, executed_relays);
 #ifdef STREAM_MOE_TEMP
@@ -1079,6 +1086,7 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
         s.incoming = true;
         s.dev = dst_dev;
         s.tail_nodes = &tail_nodes;
+        s.graph_nodes = &pending_nodes;
         s.flushed_devs = &flushed_devs;
         s.stage = stage;
         std::vector<const route_b_relay_t *> batch = select_relays(s, executed_relays);
@@ -1126,6 +1134,7 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
             run_incoming_copies(cur_dev, !seg.empty(), seg_has_tail, seg_has_head);
             const enum ggml_status st = flush_segment(seg, cur_dev);
             if (st != GGML_STATUS_SUCCESS) return st;
+            for (const auto * nd : seg) pending_nodes.erase(nd);
             run_boundary_copies(cur_dev, seg_has_tail, seg_has_head);
             flushed_devs.insert(cur_dev);
             seg.clear();
@@ -1147,6 +1156,7 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
         run_incoming_copies(cur_dev, !seg.empty(), seg_has_tail, seg_has_head);
         const enum ggml_status st = flush_segment(seg, cur_dev);
         if (st != GGML_STATUS_SUCCESS) return st;
+        for (const auto * nd : seg) pending_nodes.erase(nd);
         run_boundary_copies(cur_dev, seg_has_tail, seg_has_head);
     }
     return GGML_STATUS_SUCCESS;
@@ -2015,7 +2025,7 @@ static ggml_tensor * bucket_ext_leaf(bucket_build_t & b, const ggml_tensor * m) 
         while (root && (root->op == GGML_OP_VIEW || root->op == GGML_OP_RESHAPE ||
                         root->op == GGML_OP_TRANSPOSE || root->op == GGML_OP_PERMUTE ||
                         root->op == GGML_OP_CONT)) {
-            if (root->op == GGML_OP_VIEW) off += root->view_offs;
+            off += root->view_offs;
             root = root->src[0];
         }
         ggml_backend_buffer_t rbuf = nullptr;
@@ -2056,7 +2066,7 @@ static ggml_tensor * bucket_src_leaf(bucket_build_t & b, const ggml_tensor * src
     while (root && (root->op == GGML_OP_VIEW || root->op == GGML_OP_RESHAPE ||
                     root->op == GGML_OP_TRANSPOSE || root->op == GGML_OP_PERMUTE ||
                     root->op == GGML_OP_CONT)) {
-        if (root->op == GGML_OP_VIEW) off += root->view_offs;
+        off += root->view_offs;
         root = root->src[0];
     }
     if (root) {
