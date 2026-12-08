@@ -902,7 +902,12 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
             if (!allow_fresh && protect_layer != UINT32_MAX && L_u == protect_layer) continue;
             uint32_t d_mod = (u_pos + n_g_layers - pos) % n_g_layers;
             if (d_mod == 0) d_mod = n_g_layers;
-            const double dist_denom = 1.0 + 0.05 * static_cast<double>(d_mod);
+            // Belady value-density distance penalty (d_mod^0.85): evicts just-finished L-1
+            // (d_mod = N-1) before upcoming layers, resisting scan thrashing on large batches
+            // while still preserving globally hot experts on small-batch decode.
+            const double dist_denom = std::pow(static_cast<double>(d_mod), 0.50);
+            const uint32_t b_eff = std::max<uint32_t>(1u, last_pf_nt_);
+            const double sole_cost = sole_miss_cost();
             for (uint32_t e = 0; e < topo_->n_expert; ++e) {
                 const uint32_t s = dir_->find(L_u, e, pool);   // READY in this pool only
                 if (s == SLOT_UNASSIGNED || !in_pool_sps(s)) continue;
@@ -910,18 +915,25 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
                 if (slot_word_state(w) != SLOT_READY || slot_word_refcount(w) != 0) continue;
                 const uint64_t last = dir_->last_used(L_u, e);
                 if (!allow_fresh && last == 0) continue;
-                const uint64_t recency = (cur > last) ? (cur - last) : 0;
-                const double p_rec = 1.0 / (1.0 + static_cast<double>(recency));
                 const double p_stat = stats_.get_combined_prob(L_u, e);
-                const double p = (p_stat > 0.0) ? (0.8 * p_stat + 0.2 * p_rec) : p_rec;
-                const double sole_cost = sole_miss_cost();
+                double p_hit = 0.0;
+                if (p_stat > 0.0) {
+                    p_hit = (b_eff == 1u)
+                        ? p_stat
+                        : (1.0 - std::pow(1.0 - std::min(p_stat, 0.999), static_cast<double>(b_eff)));
+                } else if (b_eff >= 16u) {
+                    p_hit = 0.5;
+                } else {
+                    const uint64_t recency = (cur > last) ? (cur - last) : 0;
+                    p_hit = 1.0 / (1.0 + static_cast<double>(recency));
+                }
                 double miss_cost = sole_cost;
                 if (lower_tier_hint != UINT32_MAX) {
                     miss_cost = has_replica_in_lower(L_u, e) ? 1.0 : sole_cost;
                 } else if (has_replica_in_higher(L_u, e)) {
                     miss_cost = 0.5;
                 }
-                const double val = (p * miss_cost) / dist_denom;
+                const double val = (p_hit * miss_cost) / dist_denom;
                 if (val < best_val) {
                     best_val = val;
                     victim = static_cast<int32_t>(s);
@@ -1954,7 +1966,7 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                     const uint32_t gidx = group_of(L);
                     if (gidx >= group_tiers_.size() || group_tiers_[gidx].size() < 2) continue;
                     const uint32_t dst_pool = group_tiers_[gidx][0];
-                    const double dist_denom = 1.0 + 0.05 * static_cast<double>(d);
+                    const double dist_denom = std::pow(static_cast<double>(d), 0.50);
 
                     uint32_t top_e[MAX_PF_BATCH];
                     double   top_w[MAX_PF_BATCH];
@@ -2086,7 +2098,7 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
         const uint32_t gidx = group_of(L);
         if (gidx >= group_tiers_.size() || group_tiers_[gidx].empty()) { chain_n = 0; continue; }
         const uint32_t dst_pool = group_tiers_[gidx].back();
-        const double dist_denom = 1.0 + 0.05 * static_cast<double>(d);
+        const double dist_denom = std::pow(static_cast<double>(d), 0.50);
 
         // Low eviction pressure (free slots available) or low SSD load -> gently lower floor
         const bool has_free = pool_has_free_slot(gidx, dst_pool);
