@@ -6,6 +6,7 @@ set SM_GEMMA_ORIG=
 set SM_GEMMA_V2=
 set SM_GEMMA_V1=
 set SM_DS_MAIN=
+set SM_DS_EXTRA=
 set SM_DS_DRAFT=
 set SM_DS_V1=
 set SM_OLMOE=

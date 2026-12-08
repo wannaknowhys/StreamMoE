@@ -3,7 +3,7 @@
 // Four spec categories, flat-merged into one run object. All keys across the
 // four must be disjoint; ANY duplicate key on merge aborts (no special-casing).
 //   flavor: { flavor, bin|binPath, hasExport, hasRouteB, desc? }
-//   model : { model, modelPath, draft?, pool?, modelCtx? }
+//   model : { model, modelPath, expertModelFiles?, draft?, pool?, modelCtx? }
 //   engine: { engine, extra? }
 //   task  : { input, feed:{type:prefill|jsonl, ...}, taskCtx? }
 //
@@ -207,6 +207,13 @@ function buildServerArgs(run, bin, dir, opts = {}) {
 
     if (tempVal !== null) {
         args.push('--temp', tempVal);
+    }
+
+    const expertFiles = Array.isArray(run.expertModelFiles)
+        ? run.expertModelFiles.filter(Boolean).join(',')
+        : (run.expertModelFiles || '').trim();
+    if (expertFiles) {
+        args.push('--expert-model-files', expertFiles);
     }
 
     if (run.draft) {

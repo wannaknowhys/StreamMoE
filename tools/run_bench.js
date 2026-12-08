@@ -308,6 +308,7 @@ function statsOf(t) {
         prompt_n: t.prompt_n, prompt_ms: t.prompt_ms, prompt_tps: t.prompt_per_second,
         gen_n: t.predicted_n, gen_ms: t.predicted_ms, decode_tps: t.predicted_per_second,
         cache_n: t.cache_n,
+        draft_n: t.draft_n, draft_n_accepted: t.draft_n_accepted,
     };
 }
 
@@ -384,6 +385,10 @@ async function runOne(run, port, healthTimeout, txtFile = null) {
     const ctx = computeEffectiveContext(run, feed, nPredict);
     const args = ['-m', run.modelPath, '--host', '127.0.0.1', '--port', String(port),
         '-c', String(ctx), '-t', String(threads), '--no-warmup', '--no-webui'];
+    const expertFiles = Array.isArray(run.expertModelFiles)
+        ? run.expertModelFiles.filter(Boolean).join(',')
+        : (run.expertModelFiles || '').trim();
+    if (expertFiles) args.push('--expert-model-files', expertFiles);
     if (run.draft) args.push('--model-draft', run.draft);
     if (run.extra) args.push(...run.extra);
 
@@ -481,8 +486,13 @@ async function runOne(run, port, healthTimeout, txtFile = null) {
         const t0 = Date.now();
         while (!exited && Date.now() - t0 < 15000) await sleep(200);
         if (!exited) { try { child.kill(); } catch (_) {} }
+        const profLines = log.split(/\r?\n/).filter(l => /stream_moe:|drafted|accept|eval time/i.test(l));
+        if (profLines.length) writeTxt("\n--- [stream_moe profiles] ---\n" + profLines.join("\n") + "\n");
         const last = records[records.length - 1];
-        if (last) last.server_log_tail = log.slice(-2000);
+        if (last) {
+            last.server_log_tail = log.slice(-2000);
+            if (profLines.length) last.stream_moe_profiles = profLines;
+        }
     }
     return { records, summary };
 }

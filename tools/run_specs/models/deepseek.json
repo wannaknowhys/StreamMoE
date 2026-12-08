@@ -1,6 +1,7 @@
 {
   "model": "deepseek",
   "modelPath": "${SM_DS_MAIN}",
+  "expertModelFiles": "${SM_DS_EXTRA}",
   "draft": "${SM_DS_DRAFT}",
   "pool": 71680,
   "modelCtx": 8192
