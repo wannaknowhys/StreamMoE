@@ -53,7 +53,7 @@ echo ===================================================================
 
 rem Upstream llama-server; --fit off avoids the 162GB-model fit abort.
 rem -c 8192 is the short-run default - raise it for long-context runs.
-start "llama-server" /min cmd /c ""%BIN%" -m "%MODEL%" --host 127.0.0.1 --port %PORT% -c 8192 -t 16 --temp 1.0 --top-p 0.95 --n-predict 384 --cache-type-k q8_0 --cache-type-v q8_0 --expert-backend --moe-ram-pool 71680 --fit off --no-warmup --no-webui > build\%BTAG%\server_%TAG_ARG%.log 2>&1"
+start "llama-server" /min cmd /c ""%BIN%" -m "%MODEL%" --host 127.0.0.1 --port %PORT% -c 8192 -t 16 --temp 1.0 --top-p 0.95 --n-predict 384 --cache-type-k q8_0 --cache-type-v q8_0 --expert-backend --expert-pools RAM:71680 --fit off --no-warmup --no-webui > build\%BTAG%\server_%TAG_ARG%.log 2>&1"
 
 echo Waiting for server readiness (max 120s)...
 set READY=0

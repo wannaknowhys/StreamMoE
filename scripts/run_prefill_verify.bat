@@ -58,7 +58,7 @@ echo  Phase 2: MOE server (--expert-backend) chains ALL prompts once,
 echo  then is stopped.
 echo ===================================================================
 set "LLM_EXPORT_DIR=%CD%\%MOE_DIR%"
-start "llama-server_moe" /min cmd /c ""%BIN%" -m "%MODEL%" --host 127.0.0.1 --port %PORT% -c 8192 -t 16 --temp 1.0 --top-p 0.95 --n-predict 384 --cache-type-k q8_0 --cache-type-v q8_0 --expert-backend --moe-ram-pool 71680 --fit off --no-warmup --no-webui > build\%BTAG%\server_%LANG%_moe.log 2>&1"
+start "llama-server_moe" /min cmd /c ""%BIN%" -m "%MODEL%" --host 127.0.0.1 --port %PORT% -c 8192 -t 16 --temp 1.0 --top-p 0.95 --n-predict 384 --cache-type-k q8_0 --cache-type-v q8_0 --expert-backend --expert-pools RAM:71680 --fit off --no-warmup --no-webui > build\%BTAG%\server_%LANG%_moe.log 2>&1"
 set READY=0
 for /l %%i in (1,1,120) do ( curl -s --max-time 2 http://127.0.0.1:%PORT%/health >nul 2>&1 & if !ERRORLEVEL!==0 ( set READY=1 & goto moe_ready ) & timeout /t 1 /nobreak >nul )
 :moe_ready

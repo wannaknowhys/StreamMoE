@@ -2,8 +2,8 @@
   "engine": "moe",
   "extra": [
     "--expert-backend",
-    "--moe-ram-pool",
-    "${pool}",
+    "--expert-pools",
+    "RAM:${pool}",
     "--temp",
     "1"
   ]

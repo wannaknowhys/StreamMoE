@@ -213,7 +213,7 @@ function buildServerArgs(run, bin, dir, opts = {}) {
         ? run.expertModelFiles.filter(Boolean).join(',')
         : (run.expertModelFiles || '').trim();
     if (expertFiles) {
-        args.push('--expert-model-files', expertFiles);
+        args.push('--expert-files', expertFiles);
     }
 
     if (run.draft) {

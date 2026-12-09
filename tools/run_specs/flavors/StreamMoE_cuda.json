@@ -1,8 +1,4 @@
 {
   "flavor": "StreamMoE_cuda",
-  "bin": "StreamMoE_cuda",
-  "hasExport": false,
-  "hasRouteB": true,
-  "hasCuda": true,
-  "desc": "Route-B + Vulkan + CUDA dual-backend build (CUDA0 + Vulkan0 N-tier pools)"
+  "binPath": "F:/Dev/StreamMoE/build/StreamMoE_cuda/llama-build/bin/llama-server.exe"
 }

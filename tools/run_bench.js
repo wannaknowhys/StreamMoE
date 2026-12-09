@@ -3,7 +3,7 @@
 // Reuses the run_specs model/engine/task cartesian structure from run_export.js.
 // Placement is expressed in the engine spec `extra` args:
 //   --dense-placement C1:<dev>,C2:<dev>          (RAM | CPU | Vulkan0)
-//   --moe-expert-pools RAM:<MB>[,Vulkan0:<MB>]
+//   --expert-pools RAM:<MB>[,Vulkan0:<MB>]
 // A stock upstream binary is driven through engine `binPath`.
 //
 // Task kinds:
@@ -388,7 +388,7 @@ async function runOne(run, port, healthTimeout, txtFile = null) {
     const expertFiles = Array.isArray(run.expertModelFiles)
         ? run.expertModelFiles.filter(Boolean).join(',')
         : (run.expertModelFiles || '').trim();
-    if (expertFiles) args.push('--expert-model-files', expertFiles);
+    if (expertFiles) args.push('--expert-files', expertFiles);
     if (run.draft) args.push('--model-draft', run.draft);
     if (run.extra) args.push(...run.extra);
 

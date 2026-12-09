@@ -6,7 +6,7 @@ rem  DeepSeek-V4-Flash via the UPSTREAM llama-cli + StreamMoE expert pool.
 rem  Double-click to run. Type text at the ">" prompt to chat.
 rem
 rem  Conventions (docs/SMOKE_TESTING.md):
-rem    - 70GB pool for big MoE (--moe-ram-pool 71680)
+rem    - 70GB pool for big MoE (--expert-pools RAM:71680)
 rem    - --fit off (162GB model would abort the auto memory-fit)
 rem    - --no-warmup (skip the empty startup pass; experts load on first input)
 rem    - short-run ctx 8192; q8_0 KV; agentic temp=1.0 top_p=0.95
@@ -31,7 +31,7 @@ if not exist "%MODEL%" (
 )
 
 echo Loading DeepSeek-V4-Flash (expert pool 70GB, q8_0 KV, no-warmup) ...
-"%BIN%" -m "%MODEL%" --expert-backend --moe-ram-pool 71680 ^
+"%BIN%" -m "%MODEL%" --expert-backend --expert-pools RAM:71680 ^
     --cache-type-k q8_0 --cache-type-v q8_0 ^
     --fit off --no-warmup -c 8192 -t 16 --temp 1.0 --top-p 0.95
 

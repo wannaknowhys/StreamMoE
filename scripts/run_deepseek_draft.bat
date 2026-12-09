@@ -30,7 +30,7 @@ if not exist "%DRAFT%" ( echo [-] Draft model not found: %DRAFT% & pause & exit 
 echo Loading DeepSeek-V4-Flash + draft (expert pool 70GB, q8 KV, no-warmup, ctx 1M, metrics) ...
 rem dspark MTP confidence decays fast (t1~0.99 t2~0.95 t3~0.6-0.8): n_min=1 p_min=0.6
 "%BIN%" -m "%MODEL%" --model-draft "%DRAFT%" --spec-draft-n-max 5 --spec-draft-n-min 1 --spec-draft-p-min 0.6 ^
-    --expert-backend --moe-ram-pool 71680 ^
+    --expert-backend --expert-pools RAM:71680 ^
     --cache-type-k q8_0 --cache-type-v q8_0 ^
     --fit off --no-warmup -c 1048576 -t 16 --temp 1.0 --top-p 0.95 --metrics ^
     --host 127.0.0.1 --port %PORT% --no-webui

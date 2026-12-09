@@ -4,7 +4,7 @@
     "--expert-backend",
     "--fit",
     "off",
-    "--moe-expert-pools",
+    "--expert-pools",
     "CUDA0:1024,Vulkan0:1024,RAM:32",
     "--dense-placement",
     "C1:CUDA0,C2:CUDA0"

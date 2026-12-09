@@ -21,11 +21,11 @@ mkdir temp\export_moe 2>nul
 
 set "LLM_EXPORT_DIR=%CD%\temp\export_std"
 echo [std] running ...
-"%BIN%" -m "%MODEL%" --moe-ram-pool 71680 --temp 0 -c 2048 -t 16 -p "%PROMPT%" -n 2 --fit off --no-warmup <nul
+"%BIN%" -m "%MODEL%" --expert-pools RAM:71680 --temp 0 -c 2048 -t 16 -p "%PROMPT%" -n 2 --fit off --no-warmup <nul
 
 set "LLM_EXPORT_DIR=%CD%\temp\export_moe"
 echo [moe] running ...
-"%BIN%" -m "%MODEL%" --moe-ram-pool 71680 --expert-backend --temp 0 -c 2048 -t 16 -p "%PROMPT%" -n 2 --fit off --no-warmup <nul
+"%BIN%" -m "%MODEL%" --expert-pools RAM:71680 --expert-backend --temp 0 -c 2048 -t 16 -p "%PROMPT%" -n 2 --fit off --no-warmup <nul
 
 echo.
 echo ===== verify_prefill (std vs moe) =====

@@ -69,7 +69,7 @@ struct model_pool_t {
     }
 };
 
-// vram device spec parsed from --moe-expert-pools.
+// vram device spec parsed from --expert-pools.
 struct vram_spec_t { std::string dev; size_t mb; };
 
 // Plan the group slots one device should host for a byte budget. Floors first

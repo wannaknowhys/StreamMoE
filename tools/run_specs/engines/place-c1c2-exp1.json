@@ -4,7 +4,7 @@
     "--expert-backend",
     "--fit",
     "off",
-    "--moe-expert-pools",
+    "--expert-pools",
     "RAM:${pool},Vulkan0:1024",
     "--dense-placement",
     "C1:Vulkan0,C2:Vulkan0"

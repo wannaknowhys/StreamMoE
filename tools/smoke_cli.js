@@ -63,7 +63,7 @@ function parseArgs() {
         opts.bin,
         [
             '--expert-backend',
-            '--moe-expert-pools', 'RAM:8192,Vulkan0:5120',
+            '--expert-pools', 'RAM:8192,Vulkan0:5120',
             '-p', 'hi',
             '-st',
             '-m', modelPath,
