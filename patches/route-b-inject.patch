@@ -53,7 +53,7 @@ index e2990972e..904230938 100644
  
              dev_name = ggml_backend_dev_name(dev);
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 9b22cb05f..1cc71b8c6 100644
+index 9b22cb05f..c89ba1795 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -5,6 +5,11 @@
@@ -110,7 +110,7 @@ index 9b22cb05f..1cc71b8c6 100644
      if (files.empty()) {
          for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
              set_tensor_data(t, set_tensor_data_ud);
-@@ -1584,14 +1610,33 @@ bool llama_model_loader::load_all_data(
+@@ -1584,14 +1610,44 @@ bool llama_model_loader::load_all_data(
          } else {
              const auto & file = files.at(weight->idx);
  
@@ -122,19 +122,30 @@ index 9b22cb05f..1cc71b8c6 100644
 -                        return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
 -                    }));
 +#ifdef STREAM_MOE_ROUTE_B
-+            // Route B owns loading: any tensor routed to a route-B buft (expert
-+            // pool, C1/C2 dense, v2-chunk dense) is read by route B itself via the
-+            // shared DIO engine and uploaded to its backend (host or device).
-+            // Skip llama's read entirely (the pooled expert tensors even carry a
-+            // dummy data pointer).
++            // Route B owns loading ONLY when this model's tensor_buft_overrides
++            // includes a Route B expert pool buft (STREAMMOE_EXPERT*). Standard
++            // user overrides (e.g. -ot / -cmoed / decoupled --draft-dense-placement
++            // with native CPU experts) must fall through to llama.cpp's normal read.
 +            bool route_b_owns = false;
-+            if (tensor_buft_overrides) {
++            if (tensor_buft_overrides && cur->buffer) {
++                bool has_route_b_pool = false;
 +                for (const auto * o = tensor_buft_overrides; o->pattern != nullptr; ++o) {
-+                    if (o->buft && cur->buffer && ggml_backend_buffer_get_type(cur->buffer) == o->buft) {
-+                        route_b_owns = true;
-+                        break;
++                    if (o->buft) {
++                        const char * bname = ggml_backend_buft_name(o->buft);
++                        if (bname && std::strncmp(bname, "STREAMMOE_EXPERT", 16) == 0) {
++                            has_route_b_pool = true;
++                            break;
++                        }
 +                    }
                  }
++                if (has_route_b_pool) {
++                    for (const auto * o = tensor_buft_overrides; o->pattern != nullptr; ++o) {
++                        if (o->buft && ggml_backend_buffer_get_type(cur->buffer) == o->buft) {
++                            route_b_owns = true;
++                            break;
++                        }
++                    }
++                }
 +            }
 +            if (route_b_owns) {
 +                stream_moe::route_b_fill_dense(cur->name, cur);
@@ -351,3 +362,17 @@ index 1609fec88..f5d3d826f 100644
      std::vector<std::string> splits = {};
      return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, /*file*/ nullptr, params);
  }
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index ff40c16b2..2aeed62ad 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -227,6 +227,9 @@ llama_model_dflash::graph<true>::graph(const llama_model & model, const llm_grap
+     ggml_tensor * cur = build_inp_embd_enc();
+ 
+     cur = build_lora_mm(model.fc, cur, model.fc_s);
++    // DeepSeek/deep-layer target hidden states can exceed FP16 range (>65504);
++    // keep fc projection in F32 to avoid FP16 cuBLAS NaN on Pascal (sm_60) when n_tokens > 8.
++    ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
+     cb(cur, "fc_out", -1);
+ 
+     cur = build_norm(cur, model.output_norm_enc, NULL, LLM_NORM_RMS, -1);

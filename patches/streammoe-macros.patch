@@ -148,7 +148,7 @@ index 4c61e93ee..59471de25 100644
              opt.handler_string(params, val);
          } else if (opt.handler_int) {
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 4eef2212e..e27f57621 100644
+index 4eef2212e..6c9549dae 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -12,6 +12,10 @@
@@ -184,6 +184,37 @@ index 4eef2212e..e27f57621 100644
          llama_model * model_dft = llama_model_load_from_file(params.model.path.c_str(), mparams);
          if (model_dft == NULL) {
              LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
+@@ -2409,6 +2421,30 @@ common_speculative_init_result::common_speculative_init_result(
+ 
+         pimpl->model.reset(model_dft);
+ 
++        // Encoder-decoder draft models (DFlash/DSpark/Eagle3) share the target
++        // model's lm_head on the target GPU and force n_outputs_max = n_batch
++        // inside llama_context, causing sched_reserve() to allocate ~1 MiB/token
++        // of logits + backend sampler scratch on the target GPU (513 MiB at
++        // n_ubatch=512). Both process() and draft() chunk cleanly by
++        // llama_n_ubatch(ctx_dft); cap n_ubatch to the max per-step draft block
++        // footprint (32-token floor) so target GPU scratch stays minimal.
++        if (llama_model_has_encoder(model_dft)) {
++            int32_t max_tokens_per_seq = std::max(1, params.speculative.draft.n_max + 1);
++            char buf[32] = {};
++            if (llama_model_meta_val_str(model_dft, "dflash.block_size", buf, sizeof(buf)) >= 0) {
++                const int32_t bs = std::atoi(buf);
++                if (bs > 0) {
++                    max_tokens_per_seq = std::min(max_tokens_per_seq, bs);
++                }
++            }
++            const uint32_t min_dft_ubatch = std::max<uint32_t>(32u, cparams.n_seq_max * (uint32_t) max_tokens_per_seq);
++            if (cparams.n_ubatch > min_dft_ubatch) {
++                LOG_INF("%s: capping encoder-decoder draft n_ubatch from %u to %u to avoid oversized shared-lm_head scratch\n",
++                        __func__, cparams.n_ubatch, min_dft_ubatch);
++                cparams.n_ubatch = min_dft_ubatch;
++            }
++        }
++
+         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
+         if (ctx_dft == nullptr) {
+             LOG_ERR("%s: failed to create MTP context\n", __func__);
 diff --git a/common/speculative.h b/common/speculative.h
 index 12ae31b7d..a9dd60b89 100644
 --- a/common/speculative.h
