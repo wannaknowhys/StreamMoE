@@ -35,11 +35,11 @@
 - [x] C2 docs/CHECKPOINT.md 更新状态段（patch 体系 + features 机制）
 - [x] C3 Makefile 注明 Linux route-b 未支持（STREAM_MOE_SRC 硬编码 async_dio_win.cpp，需 posix 源选择后方可启用）
 
-### D. Linux async DIO 真异步化（新开，评估待做）
+### D. Linux async DIO 真异步化（✅ 已落地）
 
-- [ ] D1 现状已确认：`src/io/async_dio_posix.cpp` 是同步 `pread` 套 async 接口壳（submit_batch 阻塞读；wait_events 无等待语义）——正确性可用、并发/吞吐不合格（对比 win IOCP 真异步）
-- [ ] D2 达标设计（按性能底线）：io_uring 主路径 → 探测失败 fallback io_submit/libaio → 再失败同步 pread（现实现降级为它）；需 sqe/cqe ring + O_DIRECT 4K 对齐（v2 直读 slot 已满足）
-- [ ] D3 决策点：Linux 是否已是/将成为生产目标（若非——维持占位，仅当 Linux 正经跑 route-b 大 prefill 前做）
+- [x] D1 现状已确认并替换：`src/io/async_dio_posix.cpp`（586 行）已从同步 `pread` 占位壳升级为三层异步 DIO 实现
+- [x] D2 达标实现：`io_uring`（`liburing.h`）主路径 → 探测失败 fallback Linux `io_submit`（`linux/aio_abi.h`）→ 再失败 fallback 同步 `pread`；支持 `O_DIRECT`（容器 `EINVAL` 自动回退 buffered）与 `STREAM_MOE_IO_ENGINE` 覆盖
+- [x] D3 构建与测试集成：`CMakeLists.txt` 已自动探测 `liburing` 并接入 `test_async_dio_engine`
 
 ### E. features 重构运行时验证（2026-09-03）
 
