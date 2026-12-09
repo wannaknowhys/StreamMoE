@@ -1,0 +1,7 @@
+{
+  "model": "deepseek_nodraft",
+  "modelPath": "D:/AI_LLM/DeepSeek-V4-Flash-0731/DeepSeek-V4-Flash-0731-UD-Q8_K_XL-v3c-00001.gguf",
+  "expertModelFiles": "N:/AI_LLM/DeepSeek-V4-Flash-0731/DeepSeek-V4-Flash-0731-UD-Q8_K_XL-v3c-00002.gguf",
+  "pool": 71680,
+  "modelCtx": 8192
+}

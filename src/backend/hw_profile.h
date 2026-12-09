@@ -179,14 +179,36 @@ public:
         return std::max(50'000.0, rate * std::max(0.1, expert_mb));
     }
 
-    // Optimal fraction of layer work that should run on `dev` (vs CPU) so T_dev == T_cpu.
-    double optimal_dev_work_share(const std::string& dev, double expert_mb, double avg_tok_per_exp) const {
+    // Optimal fraction of layer work that should run on `dev` (vs CPU) so
+    // base_dev + r * N * c_dev == base_cpu + (1 - r) * N * c_cpu.
+    // Returns 0.0 when `dev`'s launch/sync base overhead alone exceeds CPU's
+    // total layer time, and applies a 0.80 margin when `dev` is slower than CPU
+    // per expert so jitter does not turn the slower device into a straggler.
+    double optimal_dev_work_share(const std::string& dev, double expert_mb,
+                                  double avg_tok_per_exp, uint32_t n_active_exp = 1) const {
         std::lock_guard<std::mutex> lk(mtx_);
-        const double t_dev = predict_expert_ns_unlocked(dev, expert_mb, avg_tok_per_exp);
-        const double t_cpu = predict_expert_ns_unlocked("CPU", expert_mb, avg_tok_per_exp);
-        if (t_dev <= 0.0 || t_cpu <= 0.0) return 0.50;
-        const double share = t_cpu / (t_dev + t_cpu);
-        return std::max(0.15, std::min(0.88, share));
+        const double c_dev = predict_expert_work_ns_unlocked(dev, expert_mb, avg_tok_per_exp);
+        const double c_cpu = predict_expert_work_ns_unlocked("CPU", expert_mb, avg_tok_per_exp);
+        if (c_dev <= 0.0 || c_cpu <= 0.0) return 0.50;
+        const double base_dev = base_overhead_ns_unlocked(dev);
+        const double base_cpu = base_overhead_ns_unlocked("CPU");
+        const double n = static_cast<double>(std::max<uint32_t>(1u, n_active_exp));
+        const double num = (base_cpu - base_dev) + n * c_cpu;
+        const double den = n * (c_dev + c_cpu);
+        if (num <= 0.0 || den <= 0.0) return 0.0;
+        double share = num / den;
+        if (c_dev > c_cpu) share *= 0.80;
+        if (share < 0.02) return 0.0;
+        return std::min(0.88, share);
+    }
+
+    // Returns true when `dev` executes a single expert faster than CPU at this
+    // token density (ignoring fixed per-layer base overhead).
+    bool is_dev_faster_than_cpu(const std::string& dev, double expert_mb, double avg_tok_per_exp) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        const double c_dev = predict_expert_work_ns_unlocked(dev, expert_mb, avg_tok_per_exp);
+        const double c_cpu = predict_expert_work_ns_unlocked("CPU", expert_mb, avg_tok_per_exp);
+        return c_dev < c_cpu;
     }
 
     // Returns true when this device still needs initial exact calibration samples (< 16)
@@ -215,20 +237,32 @@ private:
         return is_cpu_name(dev) ? 4'500.0 : 600.0;
     }
 
-    double predict_expert_ns_unlocked(const std::string& dev, double expert_mb, double tok_hits) const {
+    double base_overhead_ns_unlocked(const std::string& dev) const {
+        auto it = devs_.find(dev);
+        if (it != devs_.end() && it->second.samples_base > 0) {
+            return it->second.base_overhead_ns;
+        }
+        return 0.0;
+    }
+
+    double predict_expert_work_ns_unlocked(const std::string& dev, double expert_mb, double tok_hits) const {
         const double mb = std::max(0.1, expert_mb);
         const double tk = std::max(1.0, tok_hits);
         double bw = default_bw_ns(dev);
         double cp = default_compute_ns(dev);
-        double base = 0.0;
         auto it = devs_.find(dev);
         if (it != devs_.end()) {
             if (it->second.samples_bw > 0) bw = it->second.bw_ns_per_mb;
             if (it->second.samples_compute > 0) cp = it->second.compute_ns_per_tok_mb;
-            if (it->second.samples_base > 0) base = it->second.base_overhead_ns;
         }
+        return std::max(bw * mb, cp * mb * tk);
+    }
+
+    double predict_expert_ns_unlocked(const std::string& dev, double expert_mb, double tok_hits) const {
+        const double tk = std::max(1.0, tok_hits);
+        const double base = base_overhead_ns_unlocked(dev);
         // Amortize fixed per-layer launch/sync overhead across active token hits.
-        return (base / std::max(1.0, tk)) + std::max(bw * mb, cp * mb * tk);
+        return (base / tk) + predict_expert_work_ns_unlocked(dev, expert_mb, tk);
     }
 
     void mark_dirty_unlocked() {

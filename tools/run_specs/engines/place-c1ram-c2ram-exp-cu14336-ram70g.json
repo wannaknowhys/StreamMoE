@@ -1,0 +1,8 @@
+{
+  "engine": "place-c1ram-c2ram-exp-cu14336-ram70g",
+  "extra": [
+    "--expert-backend", "--fit", "off",
+    "--expert-pools", "CUDA0:14336,RAM:71680",
+    "--dense-placement", "C1:RAM,C2:RAM"
+  ]
+}

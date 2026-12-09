@@ -2651,8 +2651,12 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             t.acc->buffer = t.arena;
             t.acc->data   = stmoe_buffer_offset(t.arena, t.acc_off);
         }
-        const std::vector<float> zeros(acc_sz, 0.0f);   // zero acc_d on the device
-        ggml_backend_tensor_set(t.acc, zeros.data(), 0, acc_bytes);
+        if (t.arena_map && t.acc->buffer == t.arena) {
+            std::memset(t.arena_map + t.acc_off, 0, acc_bytes);
+        } else {
+            const std::vector<float> zeros(acc_sz, 0.0f);   // zero acc_d on the device
+            ggml_backend_tensor_set(t.acc, zeros.data(), 0, acc_bytes);
+        }
     }
 
     if (c.acc_d.size() < acc_sz) c.acc_d.assign(acc_sz, 0.0f);
@@ -3220,7 +3224,17 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 if (moe_out_same_dev) {
                     // ELIDED: computed directly into moe_out in-place on same device
                 } else if (moe_out_host) {
-                    ggml_backend_tensor_get(t.result, moe_out->data, 0, acc_bytes);
+                    // Direct CPU read from WC PCIe BAR (arena_map) is only faster than
+                    // DMA readback for small decode buffers (<= 64 KB); large prefill
+                    // buffers must use DMA tensor_get to avoid ~50 MB/s uncached WC reads.
+                    if (t.arena_map && t.result->buffer == t.arena && acc_bytes <= 65536) {
+                        const size_t off = static_cast<size_t>(
+                            static_cast<const uint8_t *>(t.result->data) -
+                            static_cast<const uint8_t *>(ggml_backend_buffer_get_base(t.arena)));
+                        std::memcpy(moe_out->data, t.arena_map + off, acc_bytes);
+                    } else {
+                        ggml_backend_tensor_get(t.result, moe_out->data, 0, acc_bytes);
+                    }
                 } else {
                     copy_tensor_d2d(t.result, moe_out);
                 }
@@ -3234,22 +3248,22 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 if (moe_out_same_dev && moe_out_contiguous) {
                     // ELIDED: accumulated directly into moe_out in-place on same device
                 } else if (moe_out_host) {
-                    ggml_backend_tensor_get(t.acc, moe_out->data, 0, acc_bytes);
+                    if (t.arena_map && t.acc->buffer == t.arena && acc_bytes <= 65536) {
+                        std::memcpy(moe_out->data, t.arena_map + t.acc_off, acc_bytes);
+                    } else {
+                        ggml_backend_tensor_get(t.acc, moe_out->data, 0, acc_bytes);
+                    }
                 } else {
                     copy_tensor_d2d(t.acc, moe_out);
                 }
             }
         } else {
             dev_accs[di].assign(acc_sz, 0.0f);
-#ifdef STREAM_MOE_TEMP
-            if (std::getenv("STREAM_MOE_TMP_DEVDBG") && t.arena_map) {
+            if (t.arena_map && t.acc && t.acc->buffer == t.arena && acc_bytes <= 65536) {
                 std::memcpy(dev_accs[di].data(), t.arena_map + t.acc_off, acc_bytes);
             } else {
                 ggml_backend_tensor_get(t.acc, dev_accs[di].data(), 0, acc_bytes);
             }
-#else
-            ggml_backend_tensor_get(t.acc, dev_accs[di].data(), 0, acc_bytes);
-#endif
             accs.push_back(dev_accs[di].data());
         }
 #ifdef STREAM_MOE_TEMP

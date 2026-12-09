@@ -1,0 +1,9 @@
+{
+  "engine": "place-c1cu-c2cu-exp-cu512-ram70g",
+  "extra": [
+    "--expert-backend",
+    "--fit", "off",
+    "--expert-pools", "CUDA0:512,RAM:71680",
+    "--dense-placement", "C1:CUDA0,C2:CUDA0"
+  ]
+}
