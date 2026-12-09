@@ -18,7 +18,7 @@
         for (auto & b : backends) {
             if (std::strcmp(ggml_backend_name(b.get()), "STREAMMOE") == 0) {
                 stream_moe::moe_chain_assign_backend(gf, sched.get(), b.get(), physical_layers,
-                    split_only && (cparams.auto_fa || cparams.auto_fgdn || cparams.auto_flid || cparams.auto_fhc));
+                    split_only && (cparams.auto_fa || cparams.auto_fkvr || cparams.auto_fhc || cparams.auto_ftkm));
                 break;
             }
         }

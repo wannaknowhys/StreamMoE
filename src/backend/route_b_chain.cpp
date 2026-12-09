@@ -102,8 +102,8 @@ static route_b_chain_state_t & st() {
 #define g_layer_plan         (st().layer_plan)
 #define g_expert_pool_devs   (st().expert_pool_devs)
 
-bool is_alias_op(const ggml_tensor * n);   // defined later in this file
-bool is_view_op(const ggml_tensor * n);    // defined later in this file
+bool chain_is_alias_op(const ggml_tensor * n);   // defined later in this file
+bool chain_is_view_op(const ggml_tensor * n);    // defined later in this file
 constexpr size_t kResidentLeafMaxBytes = 1u << 20;   // 1 MiB
 
 // Build the per-layer plan (head / MoE / tail / moe_out) from the captured layer
@@ -279,7 +279,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     // on the dense C1 device or trigger bogus cross-device relays.
     for (int i = 0; i < gf->n_nodes; ++i) {
         const ggml_tensor * nd = gf->nodes[i];
-        if (!nd || !is_alias_op(nd) || !nd->view_src) continue;
+        if (!nd || !chain_is_alias_op(nd) || !nd->view_src) continue;
         const ggml_tensor * root = nd;
         while (root && root->view_src) root = root->view_src;
         if (root && closure_set.count(root)) {
@@ -444,7 +444,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             const ggml_tensor * src = nd->src[s];
             if (!src) continue;
-            while (src && is_view_op(src)) src = src->src[0];
+            while (src && chain_is_view_op(src)) src = src->src[0];
             if (!src) continue;
             if (unit_of.count(src)) cons_units[src].insert(cu->second);
         }
@@ -510,7 +510,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     for (auto & kv : g_layer_nodes) {
         const int L = kv.first;
         for (ggml_tensor * c : kv.second) {
-            if (!c || is_alias_op(c)) continue;       // pure alias views follow their root; never rewire src
+            if (!c || chain_is_alias_op(c)) continue;       // pure alias views follow their root; never rewire src
             // The MoE closure is executed by the bucket engine, which stages its
             // own leaves (cur / ids / routing weights) and writes moe_out itself -
             // do NOT insert xfer shells for closure nodes. (moe_out's cross-device
@@ -900,7 +900,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         for (auto & kv : g_layer_nodes) {
             const moe_layer_exec_t * cex = moe_chain_layer_exec(kv.first);
             for (const ggml_tensor * nd : kv.second) {
-                if (!nd || is_alias_op(nd)) continue;
+                if (!nd || chain_is_alias_op(nd)) continue;
                 (void) cex;
                 // The MoE closure is executed by the bucket engine, which stages
                 // its own operands (cur / ids / routing weights) itself - they are
@@ -1230,8 +1230,8 @@ namespace {
 // Forward declarations (definitions live further down the file).
 bool is_routed_mm(const ggml_tensor * n);
 int  mm_layer(const ggml_tensor * n);
-bool is_view_op(const ggml_tensor * n);
-bool is_alias_op(const ggml_tensor * n);
+bool chain_is_view_op(const ggml_tensor * n);
+bool chain_is_alias_op(const ggml_tensor * n);
 bool is_fused_op(enum ggml_op op);
 static void collect_chain(const ggml_cgraph * gf, std::vector<char>& chain,
                    std::vector<int>& layer, int& n_anchors);
@@ -1308,7 +1308,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     for (int i = 0; i < gf->n_nodes; ++i) {
         if (!chain[i]) continue;
         ggml_tensor * nd = gf->nodes[i];
-        if (is_view_op(nd)) continue;
+        if (chain_is_view_op(nd)) continue;
         const int L = layer[i];
         if (L >= 0) {
             moe_layer_exec_t & ex = g_layer_exec[L];
@@ -1345,7 +1345,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
                     const ggml_tensor * t = cn->src[s];
                     if (!t) continue;
-                    while (t && is_view_op(t)) t = t->src[0];
+                    while (t && chain_is_view_op(t)) t = t->src[0];
                     if (!t || t->op == GGML_OP_NONE) continue;      // weight/input leaf
                     if (t->op == GGML_OP_MUL_MAT_ID) continue;      // already in the closure
                     // Only chain-side helpers join: anonymous tensors (llama
@@ -1396,6 +1396,25 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     // dense is captured too (phase 3); cross-device edges move through the
     // stage-tagged xfer mechanism.
     collect_layer_nodes(gf, g_layer_nodes_all);
+    // Seed physical placement for in-place ops (e.g. SET_ROWS into DFlash
+    // layer_inp_dev / h_nextn_dev) that write into a pre-allocated buffer via
+    // view_src without a layer tag, so the backward pass propagates to their inputs.
+    {
+        ggml_backend_dev_t our_dev = ggml_backend_get_device(our_backend);
+        for (int i = 0; i < gf->n_nodes; ++i) {
+            const auto * nd = gf->nodes[i];
+            if (route_b_op_physical(nd) || !nd->view_src) continue;
+            const ggml_tensor * v = nd->view_src;
+            while (v && v->view_src) v = v->view_src;
+            if (v && v->buffer && v->buffer->buft) {
+                ggml_backend_dev_t vdev = ggml_backend_buft_get_device(v->buffer->buft);
+                if (!vdev) vdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                if (vdev && vdev != our_dev) {
+                    g_node_physical[nd] = vdev;
+                }
+            }
+        }
+    }
     for (int i = gf->n_nodes - 1; i >= 0; --i) {
         const auto * nd = gf->nodes[i];
         auto * physical = route_b_op_physical(nd);
@@ -1424,7 +1443,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                 // layer_dev, and feeds a consumer on layer_dev (so post-last-layer
                 // output_norm/lm_head stay on C2).
                 if (kv.first >= 0 && size_t(kv.first) < physical_layers.size() &&
-                    route_b_official_layer(nd) < 0 && !is_alias_op(nd) && nd->op != GGML_OP_NONE) {
+                    route_b_official_layer(nd) < 0 && !chain_is_alias_op(nd) && nd->op != GGML_OP_NONE) {
                     auto * layer_dev = physical_layers[kv.first];
                     if (layer_dev && physical != layer_dev && ggml_backend_dev_supports_op(layer_dev, nd)) {
                         const bool layer_is_cpu = (ggml_backend_dev_type(layer_dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -1462,7 +1481,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                 if (ex != g_layer_exec.end()) {
                     closure = std::find(ex->second.compute.begin(), ex->second.compute.end(), nd) != ex->second.compute.end();
                 }
-                if (!closure && !is_alias_op(nd) && nd->op != GGML_OP_NONE) {
+                if (!closure && !chain_is_alias_op(nd) && nd->op != GGML_OP_NONE) {
                     // Re-anchor weight-bound ops (MUL_MAT / GET_ROWS) to the device that actually
                     // owns their weight leaf (src[0]). In draft models (e.g. DSpark), shared main-model
                     // weights like tok_embd.weight and output.weight live on the main GPU (e.g. CUDA0)
@@ -1496,7 +1515,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                     }
                 }
                 g_layer_nodes[kv.first].push_back(nd);
-                if (!is_alias_op(nd)) ggml_backend_sched_set_tensor_backend(sched, nd, our_backend);
+                if (!chain_is_alias_op(nd)) ggml_backend_sched_set_tensor_backend(sched, nd, our_backend);
             }
         }
         if (probe) return true;
@@ -1523,12 +1542,12 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     for (int i = 0; i < gf->n_nodes; ++i) {
         if (!chain[i]) continue;
         ggml_tensor * nd = gf->nodes[i];
-        if (!is_view_op(nd)) continue;
+        if (!chain_is_view_op(nd)) continue;
         const int L = layer[i];
         if (L < 0) continue;
         ggml_tensor * t = nd;
         int64_t off = 0;
-        while (t && is_view_op(t)) {
+        while (t && chain_is_view_op(t)) {
             off += t->view_offs;
             t = t->src[0];
         }
@@ -1555,7 +1574,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
             if (!cn) continue;
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
                 ggml_tensor * t = cn->src[s];
-                while (t && is_view_op(t)) {
+                while (t && chain_is_view_op(t)) {
                     push_layout(t);
                     t = t->src[0];
                 }
@@ -1589,7 +1608,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
         // producer identity: tensor (possibly a view) -> compute index
         auto prod_of = [&](const ggml_tensor * t) -> int {
             const ggml_tensor * p = t;
-            while (p && is_view_op(p)) p = p->src[0];
+            while (p && chain_is_view_op(p)) p = p->src[0];
             if (!p) return -1;
             for (size_t i = 0; i < C; ++i) if (comp[i] == p) return (int) i;
             return -1;
@@ -1652,7 +1671,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                 if (!t) continue;
                 // unwrap view/layout chain to the producer root
                 const ggml_tensor * p = t;
-                while (p && is_view_op(p)) p = p->src[0];
+                while (p && chain_is_view_op(p)) p = p->src[0];
                 if (!p) continue;
                 if (in_compute(p)) continue;   // chain-internal (or leaf of chain)
                 // external leaf - dedupe by tensor pointer
@@ -1761,7 +1780,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
             if (C == 0) continue;
             auto prod_of = [&](const ggml_tensor * t) -> int {
                 const ggml_tensor * p = t;
-                while (p && is_view_op(p)) p = p->src[0];
+                while (p && chain_is_view_op(p)) p = p->src[0];
                 if (!p) return -1;
                 for (size_t i = 0; i < C; ++i) if (comp[i] == p) return (int) i;
                 return -1;
@@ -1894,14 +1913,14 @@ int mm_layer(const ggml_tensor * n) {
     return atoi(buf);
 }
 
-bool is_view_op(const ggml_tensor * n) {
+bool chain_is_view_op(const ggml_tensor * n) {
     return n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE || n->op == GGML_OP_TRANSPOSE ||
            n->op == GGML_OP_PERMUTE || n->op == GGML_OP_CONT;
 }
 
 // Pure aliases only (see minigraph_exec.cpp): CONT is a real copy, not a view,
 // so whole-layer ownership must assign it like any other compute node.
-[[maybe_unused]] bool is_alias_op(const ggml_tensor * n) {
+[[maybe_unused]] bool chain_is_alias_op(const ggml_tensor * n) {
     return n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE ||
            n->op == GGML_OP_TRANSPOSE || n->op == GGML_OP_PERMUTE;
 }
@@ -2154,7 +2173,7 @@ bool moe_chain_verify_graph(ggml_cgraph * gf) {
             fprintf(stderr, "    [%2zu] %-14s %-40s nb=%zu\n", k, ggml_op_name(nd->op),
                     nd->name ? nd->name : "?", ggml_nbytes(nd));
 #endif
-            if (is_view_op(nd)) continue;
+            if (chain_is_view_op(nd)) continue;
             const size_t nb = ggml_nbytes(nd);
             if ((ncomp & 1) == 0) { if (nb > even_max) { even_max = nb; even_node = nd; } }
             else                  { if (nb > odd_max)  { odd_max  = nb; odd_node  = nd; } }

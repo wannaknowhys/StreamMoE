@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 4caff55d1..9d7eccf69 100644
+index c461e1423..7e376cfff 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -2,6 +2,25 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit
@@ -26,13 +26,13 @@ index 4caff55d1..9d7eccf69 100644
 +
 +
  ### llama.cpp version
- set(LLAMA_VERSION_MAJOR 0)
- set(LLAMA_VERSION_MINOR 2)
+ set(LLAMA_VERSION_MAJOR 1)
+ set(LLAMA_VERSION_MINOR 1)
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 86f8610a5..c0b2f641b 100644
+index 09650bff6..983a4cd7e 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -783,6 +783,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
+@@ -810,6 +810,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
          std::string value;
          if (opt.get_value_from_env(value)) {
              try {
@@ -42,7 +42,7 @@ index 86f8610a5..c0b2f641b 100644
                  if (opt.handler_void && is_truthy(value)) {
                      opt.handler_void(params);
                  }
-@@ -837,6 +840,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
+@@ -864,6 +867,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                  fprintf(stderr, "warn: %s environment variable is set, but will be overwritten by command line argument %s\n", opt.env, arg.c_str());
              }
              try {
@@ -52,7 +52,7 @@ index 86f8610a5..c0b2f641b 100644
                  if (opt.handler_void) {
                      opt.handler_void(params);
                      continue;
-@@ -888,6 +894,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
+@@ -904,6 +910,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
      // parse all CLI args now, so that -hf is available below for remote preset resolution
      parse_cli_args();
  
@@ -63,7 +63,7 @@ index 86f8610a5..c0b2f641b 100644
      postprocess_cpu_params(params.cpuparams,       nullptr);
      postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
  
-@@ -1755,6 +1765,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1758,6 +1768,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                                     string_format("error: unknown value for --flash-attn: '%s'\n", value.c_str()));
                             }
                         }).set_env("LLAMA_ARG_FLASH_ATTN"));
@@ -77,10 +77,10 @@ index 86f8610a5..c0b2f641b 100644
          {"-p", "--prompt"}, "PROMPT",
          "prompt to start generation with; for system message, use -sys",
 diff --git a/common/common.cpp b/common/common.cpp
-index 3d54bd600..ea312af49 100644
+index 89361c9f6..32bfefc0b 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -9,7 +9,9 @@
+@@ -13,7 +13,9 @@
  #include "sampling.h"
  #include "speculative.h"
  #include "unicode.h"
@@ -91,7 +91,7 @@ index 3d54bd600..ea312af49 100644
  #include <algorithm>
  #include <cinttypes>
  #include <climits>
-@@ -1692,6 +1694,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1706,6 +1708,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.check_tensors   = params.check_tensors;
      mparams.use_extra_bufts = !params.no_extra_bufts;
      mparams.no_host         = params.no_host;
@@ -101,7 +101,7 @@ index 3d54bd600..ea312af49 100644
  
      if (params.kv_overrides.empty()) {
          mparams.kv_overrides = NULL;
-@@ -1742,6 +1747,12 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1769,6 +1774,12 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.flash_attn_type   = params.flash_attn_type;
      cparams.cb_eval           = params.cb_eval;
      cparams.cb_eval_user_data = params.cb_eval_user_data;
@@ -115,10 +115,10 @@ index 3d54bd600..ea312af49 100644
      cparams.no_perf           = params.no_perf;
      cparams.op_offload        = !params.no_op_offload;
 diff --git a/common/common.h b/common/common.h
-index de49dac9f..ede0718dd 100644
+index 1c2b6926e..372d7bc02 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -438,7 +438,14 @@ struct lr_opt {
+@@ -480,7 +480,14 @@ struct lr_opt {
  struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
  
  struct common_params {
@@ -134,7 +134,7 @@ index de49dac9f..ede0718dd 100644
      int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
      int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
 diff --git a/common/preset.cpp b/common/preset.cpp
-index 4c61e93ee..59471de25 100644
+index 3d90c242a..d3daafaf3 100644
 --- a/common/preset.cpp
 +++ b/common/preset.cpp
 @@ -147,6 +147,9 @@ void common_preset::apply_to_params(common_params & params, const std::set<std::
@@ -148,12 +148,12 @@ index 4c61e93ee..59471de25 100644
              opt.handler_string(params, val);
          } else if (opt.handler_int) {
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 4eef2212e..6c9549dae 100644
+index 93513c95c..8ef1a402c 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -12,6 +12,10 @@
- 
- #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
+@@ -10,6 +10,10 @@
+ #include "ngram-mod.h"
+ #include "sampling.h"
  
 +#ifdef STREAM_MOE_ROUTE_B
 +#include "stmoe_routeb_spec_top.frag"
@@ -161,9 +161,9 @@ index 4eef2212e..6c9549dae 100644
 +
  #include <algorithm>
  #include <cassert>
- #include <cstring>
-@@ -2140,6 +2144,10 @@ struct common_speculative {
-     std::vector<common_speculative_impl *> impl_last;
+ #include <cmath>
+@@ -2919,6 +2923,10 @@ struct common_speculative {
+     std::vector<double> synth_probs;
  };
  
 +#ifdef STREAM_MOE_ROUTE_B
@@ -173,7 +173,7 @@ index 4eef2212e..6c9549dae 100644
  static common_ngram_map get_common_ngram_map(
          common_speculative_type type,
          const common_params_speculative_ngram_map & config) {
-@@ -2401,6 +2409,10 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -3290,6 +3298,10 @@ common_speculative_init_result::common_speculative_init_result(
          model_path = params.speculative.draft.mparams.path;
          LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
  
@@ -181,10 +181,10 @@ index 4eef2212e..6c9549dae 100644
 +#include "stmoe_routeb_spec_draft.frag"
 +#endif
 +
-         llama_model * model_dft = llama_model_load_from_file(params.model.path.c_str(), mparams);
+         llama_model * model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams);
          if (model_dft == NULL) {
              LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
-@@ -2409,6 +2421,30 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -3298,6 +3310,30 @@ common_speculative_init_result::common_speculative_init_result(
  
          pimpl->model.reset(model_dft);
  
@@ -216,7 +216,7 @@ index 4eef2212e..6c9549dae 100644
          if (ctx_dft == nullptr) {
              LOG_ERR("%s: failed to create MTP context\n", __func__);
 diff --git a/common/speculative.h b/common/speculative.h
-index 12ae31b7d..a9dd60b89 100644
+index 949114f35..2a2a32c06 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
 @@ -5,6 +5,10 @@
@@ -231,10 +231,10 @@ index 12ae31b7d..a9dd60b89 100644
  std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
  
 diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
-index e16ac996a..1dd1792ed 100644
+index 172789bd7..493652b1e 100644
 --- a/ggml/src/ggml-cpu/CMakeLists.txt
 +++ b/ggml/src/ggml-cpu/CMakeLists.txt
-@@ -296,6 +296,9 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+@@ -337,6 +337,9 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
              endif()
              if (GGML_AVX_VNNI)
                  list(APPEND ARCH_DEFINITIONS __AVXVNNI__ GGML_AVX_VNNI)
@@ -245,10 +245,61 @@ index e16ac996a..1dd1792ed 100644
              if (GGML_BMI2)
                  # MSVC does not define macro __BMI2__
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 2456f7dcc..0d06f901c 100644
+index eeb6d076f..2f9239f0f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -5472,8 +5472,17 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -95,9 +95,12 @@
+ #include <string>
+ #include <vector>
+ 
+-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__has_include)
++#if __has_include(<nvml.h>)
++#define GGML_CUDA_HAS_NVML 1
+ #include "ggml-backend-dl.h"
+ #include <nvml.h>
++#endif
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ 
+ static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
+@@ -319,7 +322,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
+     }
+     total_vram = 0;
+ 
+-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#if defined(GGML_CUDA_HAS_NVML)
+ #if defined(_WIN32)
+     // NVML is installed by the driver; its NVSMI directory is not added to PATH on Windows.
+     dl_handle_ptr library(LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+@@ -375,7 +378,11 @@ static ggml_cuda_device_info ggml_cuda_init() {
+         }
+         return prefer_fp32_acc;
+     };
+-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#elif !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    const auto should_use_fp32_acc = [&](const cudaDeviceProp &, const int cc) {
++        return cc == GGML_CUDA_CC_GB10;
++    };
++#endif // defined(GGML_CUDA_HAS_NVML)
+ 
+     std::vector<std::pair<int, std::string>> turing_devices_without_mma;
+     for (int id = 0; id < info.device_count; ++id) {
+@@ -477,12 +484,12 @@ static ggml_cuda_device_info ggml_cuda_init() {
+ #endif  // defined(GGML_USE_HIP)
+     }
+ 
+-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#if defined(GGML_CUDA_HAS_NVML)
+     if (nvml_initialized) {
+         (void) shutdown();
+     }
+     library.reset();
+-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#endif // defined(GGML_CUDA_HAS_NVML)
+ 
+     if (ggml_cuda_highest_compiled_arch(GGML_CUDA_CC_TURING) >= GGML_CUDA_CC_TURING && !turing_devices_without_mma.empty()) {
+         GGML_LOG_INFO("The following devices will have suboptimal performance due to a lack of tensor cores:\n");
+@@ -4889,8 +4896,17 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -267,10 +318,10 @@ index 2456f7dcc..0d06f901c 100644
          return (void *)ggml_backend_cuda_comm_init;
      }
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index c1d86aaac..dd9e198fe 100644
+index 4c430861d..9aab2fb12 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -17428,8 +17428,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -16962,8 +16962,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
              }
          }
  
@@ -282,7 +333,7 @@ index c1d86aaac..dd9e198fe 100644
          bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
                        (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                        (i + ctx->num_additional_fused_ops >= last_node) ||
-@@ -18844,11 +18845,22 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
+@@ -18628,6 +18629,13 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
      return devices[device];
  }
  
@@ -293,20 +344,23 @@ index c1d86aaac..dd9e198fe 100644
 +#include "stmoe_routeb_vk_dma.frag"
 +#endif
 +
- static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {
-     /* .get_name         = */ ggml_backend_vk_reg_get_name,
-     /* .get_device_count = */ ggml_backend_vk_reg_get_device_count,
-     /* .get_device       = */ ggml_backend_vk_reg_get_device,
+ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     UNUSED(reg);
+ #if !defined(_WIN32)
+@@ -18656,6 +18664,11 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+     if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
+         return (void *) ggml_backend_vk_fusion_set_enabled;
+     }
 +#ifdef STREAM_MOE_ROUTE_B
-+    /* .get_proc_address = */ stmoe_vk_reg_get_proc_address,
-+#else
-     /* .get_proc_address = */ NULL,
++    if (void * p = stmoe_vk_reg_get_proc_address(reg, name)) {
++        return p;
++    }
 +#endif
- };
+     return nullptr;
+ }
  
- ggml_backend_reg_t ggml_backend_vk_reg() {
 diff --git a/include/llama.h b/include/llama.h
-index a04177f9f..83383e960 100644
+index b4a6ee628..45c764be7 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -12,6 +12,10 @@
@@ -320,7 +374,7 @@ index a04177f9f..83383e960 100644
  #ifdef LLAMA_SHARED
  #    if defined(_WIN32) && !defined(__MINGW32__)
  #        ifdef LLAMA_BUILD
-@@ -321,6 +325,10 @@ extern "C" {
+@@ -347,6 +351,10 @@ extern "C" {
          // proportion of the model (layers or rows) to offload to each GPU, size: llama_max_devices()
          const float * tensor_split;
  
@@ -331,7 +385,7 @@ index a04177f9f..83383e960 100644
          // Called with a progress value between 0.0 and 1.0. Pass NULL to disable.
          // If the provided progress_callback returns true, model loading continues.
          // If it returns false, model loading is immediately aborted.
-@@ -378,6 +386,10 @@ extern "C" {
+@@ -403,6 +411,10 @@ extern "C" {
          ggml_backend_sched_eval_callback cb_eval;
          void * cb_eval_user_data;
  
@@ -342,7 +396,7 @@ index a04177f9f..83383e960 100644
          enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
          enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
  
-@@ -540,6 +552,9 @@ extern "C" {
+@@ -567,6 +579,9 @@ extern "C" {
  
      // Frees all allocated memory
      LLAMA_API void llama_free(struct llama_context * ctx);
@@ -353,10 +407,10 @@ index a04177f9f..83383e960 100644
      LLAMA_API int64_t llama_time_us(void);
  
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index c6df19f2e..a5f4946dc 100644
+index 426c48741..b4badef49 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -67,3 +67,6 @@ if (BUILD_SHARED_LIBS)
+@@ -77,3 +77,6 @@ if (BUILD_SHARED_LIBS)
      target_compile_definitions(llama PRIVATE LLAMA_BUILD)
      target_compile_definitions(llama PUBLIC  LLAMA_SHARED)
  endif()
@@ -364,7 +418,7 @@ index c6df19f2e..a5f4946dc 100644
 +# StreamMoE route-B engine sources live in the parent repo (no-op when building standalone without it).
 +include(${CMAKE_CURRENT_SOURCE_DIR}/../../../src/cmake/stmoe_routeb_sources.cmake OPTIONAL)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 0402044da..f1b539f09 100644
+index 15d644e41..fc8e110fc 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,4 +1,7 @@
@@ -383,9 +437,9 @@ index 0402044da..f1b539f09 100644
 +#include "stmoe_routeb_lctx_includes.frag"
 +#endif
  #include "llama-model.h"
+ #include "llama-moe-cache.h"
  #include "llama-ext.h"
- #include "llama-sampler.h"
-@@ -115,7 +121,11 @@ llama_context::llama_context(
+@@ -205,7 +211,11 @@ llama_context::llama_context(
      cparams.yarn_beta_fast          = params.yarn_beta_fast   >= 0.0f ? params.yarn_beta_fast   : hparams.yarn_beta_fast;
      cparams.yarn_beta_slow          = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
      cparams.embeddings              = params.embeddings;
@@ -397,7 +451,7 @@ index 0402044da..f1b539f09 100644
      cparams.embeddings_nextn_masked = false;
      cparams.offload_kqv             = params.offload_kqv;
      cparams.no_perf                 = params.no_perf;
-@@ -139,6 +149,10 @@ llama_context::llama_context(
+@@ -232,6 +242,10 @@ llama_context::llama_context(
      cparams.cb_eval           = params.cb_eval;
      cparams.cb_eval_user_data = params.cb_eval_user_data;
  
@@ -408,18 +462,18 @@ index 0402044da..f1b539f09 100644
      cparams.ctx_other = nullptr;
  
      // TODO: more generic
-@@ -482,6 +496,10 @@ llama_context::~llama_context() {
-     // wait for any pending asynchronous copies into the output buffers before they are freed
-     synchronize();
+@@ -624,6 +638,10 @@ llama_context::~llama_context() {
+     // the MoE cache reads its counters from the devices
+     moe_cache.reset();
  
 +#ifdef STREAM_MOE_PREFILL_EXPORT
 +#include "stmoe_prefill_dtor.frag"
 +#endif
 +
-     if (!model.hparams.no_alloc) {
+     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
+     if (!model.no_alloc() && !opt_ctx) {
          for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-             ggml_backend_t             backend = backend_ptrs[i];
-@@ -1365,6 +1383,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1859,6 +1877,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -434,7 +488,7 @@ index 0402044da..f1b539f09 100644
          if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              ret = GGML_STATUS_ALLOC_FAILED;
-@@ -1632,11 +1658,19 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -2152,7 +2178,15 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
      return false; // all sequences use backend sampling
  }
  
@@ -442,11 +496,7 @@ index 0402044da..f1b539f09 100644
 +#include "stmoe_prefill_export_body.frag"
 +#endif
 +
- int llama_context::decode(const llama_batch & batch_inp) {
-     // MTP hook batches carry both token (next-token id) and embd (h_nextn row),
-     // so accept either present rather than requiring exactly one.
-     GGML_ASSERT(batch_inp.token || batch_inp.embd);
- 
+ int llama_context::decode(const llama_batch_ext & batch_inp) {
 +#ifdef STREAM_MOE_PREFILL_EXPORT
 +#include "stmoe_prefill_decode_head.frag"
 +#endif
@@ -454,9 +504,9 @@ index 0402044da..f1b539f09 100644
      if (!memory) {
          LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
          return encode(batch_inp);
-@@ -1936,6 +1970,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
- 
-         extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+@@ -2528,6 +2562,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
+         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
  
 +#ifdef STREAM_MOE_PREFILL_EXPORT
 +#include "stmoe_prefill_decode_tail.frag"
@@ -465,7 +515,7 @@ index 0402044da..f1b539f09 100644
          // extract nextn embeddings before
          // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
          {
-@@ -1963,6 +2001,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
+@@ -2564,6 +2602,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
              copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
              copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
@@ -473,7 +523,7 @@ index 0402044da..f1b539f09 100644
          }
  
          n_outputs_prev += n_outputs;
-@@ -2429,6 +2468,9 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3069,6 +3108,9 @@ ggml_cgraph * llama_context::graph_reserve(
      res->reset();
  
      auto * gf = model.build_graph(gparams);
@@ -481,9 +531,9 @@ index 0402044da..f1b539f09 100644
 +#include "stmoe_routeb_lctx_reserve.frag"
 +#endif
  
-     this->n_outputs = save_n_outputs;
- 
-@@ -2502,12 +2544,18 @@ ggml_status llama_context::graph_compute(
+     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
+     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
+@@ -3286,12 +3328,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
  }
  
  llm_graph_cb llama_context::graph_get_cb() const {
@@ -502,7 +552,7 @@ index 0402044da..f1b539f09 100644
  
          // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
          // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
-@@ -3416,6 +3464,9 @@ void llama_context::opt_epoch_iter(
+@@ -4370,6 +4418,9 @@ void llama_context::opt_epoch_iter(
              res->reset();
  
              auto * gf = model.build_graph(gparams);
@@ -512,8 +562,8 @@ index 0402044da..f1b539f09 100644
  
              struct ggml_context * ctx_compute_opt;
              {
-@@ -3532,6 +3583,9 @@ llama_context_params llama_context_default_params() {
-         /*.defrag_thold                =*/ -1.0f,
+@@ -4484,6 +4535,9 @@ llama_context_params llama_context_default_params() {
+         /*.yarn_orig_ctx               =*/ 0,
          /*.cb_eval                     =*/ nullptr,
          /*.cb_eval_user_data           =*/ nullptr,
 +#ifdef STREAM_MOE_PREFILL_EXPORT
@@ -521,8 +571,8 @@ index 0402044da..f1b539f09 100644
 +#endif
          /*.type_k                      =*/ GGML_TYPE_F16,
          /*.type_v                      =*/ GGML_TYPE_F16,
-         /*.abort_callback              =*/ nullptr,
-@@ -3553,6 +3607,9 @@ llama_context_params llama_context_default_params() {
+         /*.moe_cache_size              =*/ 0,
+@@ -4507,6 +4561,9 @@ llama_context_params llama_context_default_params() {
  llama_context * llama_init_from_model(
                   llama_model * model,
          llama_context_params   params) {
@@ -533,33 +583,46 @@ index 0402044da..f1b539f09 100644
          LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
          return nullptr;
 diff --git a/src/llama-context.h b/src/llama-context.h
-index bf91daa8b..116e54f88 100644
+index e7ababe51..3592f90e8 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -253,6 +253,7 @@ public:
+@@ -289,6 +289,7 @@ public:
  
      bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
  
 +
  private:
-     llm_graph_params graph_params(
-                         llm_graph_result * res,
-@@ -367,6 +368,10 @@ private:
-     llm_graph_result_ptr gf_res_prev;
+     llm_graph_result * get_gf_res_prev();
+ 
+@@ -462,6 +463,9 @@ private:
      llm_graph_result_ptr gf_res_reserve;
  
+     llm_graph_result * gf_res_prev_active = nullptr;
 +#ifdef STREAM_MOE_PREFILL_EXPORT
 +#include "stmoe_prefill_lctx_fields.frag"
 +#endif
-+
+ 
      // host buffer for the model output (logits and embeddings)
      ggml_backend_buffer_ptr buf_output;
- 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index ec0f5a753..f83815b5b 100644
+index 7acee2363..e7e5894b4 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -1226,6 +1230,10 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
+@@ -213,8 +213,12 @@ llama_kv_cache::llama_kv_cache(
+ 
+         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+ 
++        if (!offload && model.route_b_enabled() &&
++                ggml_backend_dev_type(model.dev_layer_physical(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++            throw std::runtime_error("RouteB: --no-kv-offload conflicts with GPU C1 placement at layer " + std::to_string(il));
++        }
+         if (offload) {
+-            auto * dev = model.dev_layer(il);
++            auto * dev = model.dev_layer_physical(il);
+             buft = ggml_backend_dev_buffer_type(dev);
+ 
+             dev_name = ggml_backend_dev_name(dev);
+@@ -1301,6 +1305,10 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
      return layers[ikv].k;
  }
  
@@ -571,10 +634,10 @@ index ec0f5a753..f83815b5b 100644
      GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
  
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 6cb6dbd2f..2cfe074c6 100644
+index bf14ad6f2..5c87b7750 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -163,6 +163,9 @@ public:
+@@ -168,6 +168,9 @@ public:
  
      std::vector<uint32_t> get_layer_ids() const;
      ggml_tensor * get_k_storage(int32_t il) const;
@@ -585,20 +648,20 @@ index 6cb6dbd2f..2cfe074c6 100644
      const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index a9edbd7be..f11302b67 100644
+index 65a1077ad..277f13789 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -16,6 +16,9 @@
- #include "speculative.h"
+@@ -24,6 +24,9 @@
  #include "mtmd.h"
  #include "mtmd-helper.h"
+ #include "base64.hpp"
 +#ifdef STREAM_MOE_ROUTE_B
 +#include "server/route_b_inject.h"
 +#endif
  
  #include <algorithm>
  #include <cstddef>
-@@ -634,7 +637,11 @@ struct server_slot {
+@@ -836,7 +839,11 @@ struct server_slot {
                      "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
          }
  
@@ -610,7 +673,7 @@ index a9edbd7be..f11302b67 100644
      }
  
      json to_json(bool only_metrics = false) const {
-@@ -809,6 +816,9 @@ public:
+@@ -1088,6 +1095,9 @@ public:
      }
  
      ~server_context_impl() {
@@ -620,7 +683,7 @@ index a9edbd7be..f11302b67 100644
          if (!sleeping) {
              // destroy() is already called when entering sleeping state
              // we don't call it again here to avoid double free
-@@ -967,6 +977,9 @@ private:
+@@ -1248,6 +1258,9 @@ private:
          params_base.n_outputs_max = output_limits.total;
          params_base.n_outputs_max_per_seq = output_limits.per_seq;
  
@@ -631,32 +694,10 @@ index a9edbd7be..f11302b67 100644
          const bool has_draft = params.speculative.has_dft();
          const bool spec_mtp = std::find(params_base.speculative.types.begin(),
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index 5fe2729ba..4a3735dfe 100644
+index 4adb45bd5..ecd7e0908 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -112,6 +112,10 @@ int llama_server(int argc, char ** argv) {
-     return llama_server(params, argc, argv);
- }
- 
-+#ifdef STREAM_MOE_PREFILL_EXPORT
-+#include "stmoe_prefill_server_body.frag"
-+#endif
-+
- int llama_server(common_params & params, int argc, char ** argv) {
-     bool is_run_by_cli = (argv == nullptr);
- 
-@@ -163,6 +167,10 @@ int llama_server(common_params & params, int argc, char ** argv) {
-         params.model_alias.insert(model_name);
-     }
- 
-+#ifdef STREAM_MOE_PREFILL_EXPORT
-+#include "stmoe_prefill_server_entry.frag"
-+#endif
-+
-     // note: this is guaranteed to out-live ctx_http and tools
-     server_mcp mcp_mgr;
- 
-@@ -244,6 +252,9 @@ int llama_server(common_params & params, int argc, char ** argv) {
+@@ -196,6 +196,9 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
      ctx_http.post("/chat/completions",         ex_wrapper(routes.post_chat_completions));
      ctx_http.post("/v1/chat/completions",      ex_wrapper(routes.post_chat_completions));
      ctx_http.post("/v1/chat/completions/control", ex_wrapper(routes.post_control));
@@ -666,3 +707,19 @@ index 5fe2729ba..4a3735dfe 100644
      ctx_http.post("/v1/responses",             ex_wrapper(routes.post_responses_oai));
      ctx_http.post("/responses",                ex_wrapper(routes.post_responses_oai));
      ctx_http.post("/v1/audio/transcriptions",  ex_wrapper(routes.post_transcriptions_oai));
+@@ -691,7 +694,15 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
+ // instance
+ //
+ 
++#ifdef STREAM_MOE_PREFILL_EXPORT
++#include "stmoe_prefill_server_body.frag"
++#endif
++
+ static int server_run_instance(common_params & params, server_role & role, common_models_handler & models_handler, const server_run_opts & opts) {
++#ifdef STREAM_MOE_PREFILL_EXPORT
++#include "stmoe_prefill_server_entry.frag"
++#endif
++
+     // a router child reports its state to the router, a single-model server to its own /models/sse clients
+     const bool managed = role.is_managed_by_router();
+     const std::string model_name = server_get_model_name(params);

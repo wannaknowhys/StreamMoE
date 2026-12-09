@@ -10,7 +10,7 @@ namespace stream_moe {
 
 namespace {
 
-int64_t kv_int(const gguf_context* ctx, const char* key, int64_t def = 0) {
+int64_t topo_kv_int(const gguf_context* ctx, const char* key, int64_t def = 0) {
     const int64_t id = gguf_find_key(ctx, key);
     if (id < 0) return def;
     switch (gguf_get_kv_type(ctx, id)) {
@@ -26,7 +26,7 @@ int64_t kv_int(const gguf_context* ctx, const char* key, int64_t def = 0) {
     }
 }
 
-std::string kv_str(const gguf_context* ctx, const char* key, const std::string& def = "") {
+std::string topo_kv_str(const gguf_context* ctx, const char* key, const std::string& def = "") {
     const int64_t id = gguf_find_key(ctx, key);
     if (id < 0 || gguf_get_kv_type(ctx, id) != GGUF_TYPE_STRING) return def;
     return gguf_get_val_str(ctx, id);
@@ -57,16 +57,16 @@ moe_model_topology_t build_topology(const model_t& m, const std::string& main_gg
         gguf_context* ctx0 = gguf_init_from_file(main_gguf_path.c_str(), params);
         if (!ctx0) throw std::runtime_error("cannot open " + main_gguf_path);
         const std::string arch = topo.arch_name;
-        topo.max_context_length = static_cast<uint32_t>(kv_int(ctx0, (arch + ".context_length").c_str(), 4096));
-        topo.embedding_length   = static_cast<uint32_t>(kv_int(ctx0, (arch + ".embedding_length").c_str(), 2048));
-        topo.head_count         = static_cast<uint32_t>(kv_int(ctx0, (arch + ".attention.head_count").c_str(), 32));
-        topo.head_count_kv      = static_cast<uint32_t>(kv_int(ctx0, (arch + ".attention.head_count_kv").c_str(), topo.head_count));
-        topo.head_dim           = static_cast<uint32_t>(kv_int(ctx0, (arch + ".attention.key_length").c_str(),
+        topo.max_context_length = static_cast<uint32_t>(topo_kv_int(ctx0, (arch + ".context_length").c_str(), 4096));
+        topo.embedding_length   = static_cast<uint32_t>(topo_kv_int(ctx0, (arch + ".embedding_length").c_str(), 2048));
+        topo.head_count         = static_cast<uint32_t>(topo_kv_int(ctx0, (arch + ".attention.head_count").c_str(), 32));
+        topo.head_count_kv      = static_cast<uint32_t>(topo_kv_int(ctx0, (arch + ".attention.head_count_kv").c_str(), topo.head_count));
+        topo.head_dim           = static_cast<uint32_t>(topo_kv_int(ctx0, (arch + ".attention.key_length").c_str(),
                                                           topo.head_count > 0 ? (topo.embedding_length / topo.head_count) : 64));
-        topo.kv_lora_rank = static_cast<uint32_t>(kv_int(ctx0, (arch + ".attention.kv_lora_rank").c_str(), 0));
-        topo.q_lora_rank  = static_cast<uint32_t>(kv_int(ctx0, (arch + ".attention.q_lora_rank").c_str(), 0));
-        topo.qk_rope_dim  = static_cast<uint32_t>(kv_int(ctx0, (arch + ".rope.dimension_count").c_str(), 64));
-        const uint32_t key_len = static_cast<uint32_t>(kv_int(ctx0, (arch + ".attention.key_length").c_str(), 0));
+        topo.kv_lora_rank = static_cast<uint32_t>(topo_kv_int(ctx0, (arch + ".attention.kv_lora_rank").c_str(), 0));
+        topo.q_lora_rank  = static_cast<uint32_t>(topo_kv_int(ctx0, (arch + ".attention.q_lora_rank").c_str(), 0));
+        topo.qk_rope_dim  = static_cast<uint32_t>(topo_kv_int(ctx0, (arch + ".rope.dimension_count").c_str(), 64));
+        const uint32_t key_len = static_cast<uint32_t>(topo_kv_int(ctx0, (arch + ".attention.key_length").c_str(), 0));
         if (topo.kv_lora_rank > 0 || (topo.head_count_kv == 1 && key_len == 512) ||
             arch.find("deepseek") != std::string::npos) {
             topo.is_mla = true;
