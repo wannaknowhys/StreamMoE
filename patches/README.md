@@ -34,7 +34,11 @@
   - `include/llama.h`（prefill 3 锚点：includes/params/apis——frag 在 `patches/prefill-export/include/`）
   - `src/CMakeLists.txt`（`include(src/cmake/stmoe_routeb_sources.cmake OPTIONAL)`——引擎源列表编入 `llama`，消除 DLL 循环依赖）
   - `src/llama-context.cpp` / `src/llama-context.h`（route-b 5 锚点 + prefill 导出 10 锚点）
-  - `src/llama-kv-cache.cpp` / `src/llama-kv-cache.h`（prefill `get_v_storage` 锚点）
+  - `src/llama-kv-cache.cpp` / `src/llama-kv-cache-dsv4.cpp` / `src/llama-memory-recurrent.cpp`
+- `src/models/dflash.cpp` / `src/models/gemma4.cpp`（DSpark / Gemma4 兼容修复）
+- `ggml/src/ggml-backend.cpp`（未引用 leaf 回退 CPU）
+- `ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp` / `soft_max_large3.comp`（归约 bug 修复）
+- **基线验真（2026-12-09）**：干净 worktree `f280b2698` 按序 apply 三份 patch，全部 31 个改动文件与工作区逐字节一致（0 diff）。 / `src/llama-kv-cache.h`（prefill `get_v_storage` 锚点）
   - `tools/server/server.cpp`（prefill prefill-only/shutdown 锚点）
   - `tools/server/server-context.cpp`（**3 锚点**：route-b spec slot/dtore + prefill nout）
   - `ggml/src/ggml-vulkan/ggml-vulkan.cpp`（`STREAM_MOE_ROUTE_B` 保护 include `stmoe_routeb_vk_hostmap.frag` / `stmoe_routeb_vk_dma.frag` 并挂 `.get_proc_address = stmoe_vk_reg_get_proc_address`）

@@ -1,3 +1,44 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 3d6310f3f..e41c42589 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1528,6 +1528,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+     // add leafs from the original graph
+     for (int i = 0; i < graph->n_leafs; i++) {
+         struct ggml_tensor * leaf = graph->leafs[i];
++        if (tensor_backend_id(leaf) == -1) {
++            // Unreferenced leaf (e.g. from fused/bypassed subgraph): fallback to lowest-prio backend (CPU)
++            tensor_backend_id(leaf) = sched->n_backends - 1;
++        }
+         sched->leaf_backend_ids[graph_copy->n_leafs] = tensor_backend_id(leaf);
+         assert(graph_copy->size > graph_copy->n_leafs);
+         graph_copy->leafs[graph_copy->n_leafs++] = leaf;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp b/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp
+index 69524f5f7..97d834760 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp
+@@ -36,7 +36,7 @@ void main() {
+     barrier();
+     [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+         if (tid < s) {
+-            vals[tid] = max(max_val, vals[tid + s]);
++            vals[tid] = max(vals[tid], vals[tid + s]);
+         }
+         barrier();
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large3.comp b/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large3.comp
+index 06efd7d9f..824b38acb 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large3.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large3.comp
+@@ -38,7 +38,7 @@ void main() {
+     barrier();
+     [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+         if (tid < s) {
+-            vals[tid] = max(max_val, vals[tid + s]);
++            vals[tid] = max(vals[tid], vals[tid + s]);
+             sumsh[tid] += sumsh[tid + s];
+         }
+         barrier();
 diff --git a/src/llama-kv-cache-dsv4.cpp b/src/llama-kv-cache-dsv4.cpp
 index 948d08146..7c170e4d7 100644
 --- a/src/llama-kv-cache-dsv4.cpp
@@ -185,7 +226,7 @@ index e9fe3592d..1149ae5af 100644
      };
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index c34700ff5..a9fe5cc9e 100644
+index c34700ff5..6a39adde7 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -5,6 +5,10 @@
@@ -199,15 +240,16 @@ index c34700ff5..a9fe5cc9e 100644
  #include "llama-cparams.h"
  #include "llama-model-loader.h"
  
-@@ -1150,6 +1154,7 @@ struct llama_model::impl {
+@@ -1150,6 +1154,8 @@ struct llama_model::impl {
      std::vector<layer_dev> dev_layer;
  
      bool has_tensor_overrides;
 +    bool route_b_enabled = false;
++    const void * route_b_buft = nullptr;
  
      std::vector<float> tensor_split_owned;
  };
-@@ -1162,6 +1167,16 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
+@@ -1162,6 +1168,17 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
          this->params.tensor_split = pimpl->tensor_split_owned.data();
      }
      pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
@@ -216,6 +258,7 @@ index c34700ff5..a9fe5cc9e 100644
 +        for (auto * p = params.tensor_buft_overrides; p->pattern; ++p) {
 +            if (p->buft && std::strncmp(ggml_backend_buft_name(p->buft), "STREAMMOE_EXPERT", 15) == 0) {
 +                pimpl->route_b_enabled = true;
++                pimpl->route_b_buft = p->buft;
 +                break;
 +            }
 +        }
@@ -224,7 +267,7 @@ index c34700ff5..a9fe5cc9e 100644
  }
  
  llama_model::~llama_model() {
-@@ -1370,6 +1385,9 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
+@@ -1370,6 +1387,9 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
  }
  
  bool llama_model_base::load_tensors(llama_model_loader & ml) {
@@ -234,7 +277,7 @@ index c34700ff5..a9fe5cc9e 100644
      const auto & split_mode   = params.split_mode;
      const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
      const auto & tensor_split = params.tensor_split;
-@@ -1450,6 +1468,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1450,6 +1470,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
      auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
          const bool is_swa = il < n_layer_all && hparams.is_swa(il);
@@ -258,7 +301,7 @@ index c34700ff5..a9fe5cc9e 100644
          if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
              LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
              return {cpu_dev, &pimpl->cpu_buft_list};
-@@ -1460,10 +1495,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1460,10 +1497,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          return {dev, &pimpl->gpu_buft_list.at(dev)};
      };
  
@@ -269,7 +312,7 @@ index c34700ff5..a9fe5cc9e 100644
      // assign the repeating layers to the devices according to the splits
      pimpl->dev_layer.resize(n_layer_all);
      for (int il = 0; il < n_layer_all; ++il) {
-@@ -1473,6 +1504,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1473,6 +1506,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      // assign the output layer
      pimpl->dev_output = get_layer_buft_list(n_layer_all);
  
@@ -290,13 +333,17 @@ index c34700ff5..a9fe5cc9e 100644
      const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
  
      // create tensors for the weights
-@@ -2088,10 +2133,23 @@ void llama_model::print_info() const {
+@@ -2088,10 +2135,27 @@ void llama_model::print_info() const {
      vocab.print_info();
  }
  
 -ggml_backend_dev_t llama_model::dev_layer(int il) const {
 +bool llama_model::route_b_enabled() const {
 +    return pimpl->route_b_enabled;
++}
++
++const void * llama_model::route_b_key() const {
++    return pimpl->route_b_buft;
 +}
 +
 +ggml_backend_dev_t llama_model::dev_layer_physical(int il) const {
@@ -315,7 +362,7 @@ index c34700ff5..a9fe5cc9e 100644
  ggml_backend_dev_t llama_model::dev_output() const {
      return pimpl->dev_output.dev;
  }
-@@ -2633,6 +2691,9 @@ llama_model_params llama_model_default_params() {
+@@ -2633,6 +2697,9 @@ llama_model_params llama_model_default_params() {
          /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
          /*.main_gpu                    =*/ 0,
          /*.tensor_split                =*/ nullptr,
@@ -326,15 +373,16 @@ index c34700ff5..a9fe5cc9e 100644
          /*.progress_callback_user_data =*/ nullptr,
          /*.kv_overrides                =*/ nullptr,
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 44bd96757..aa6070c50 100644
+index 44bd96757..9ea52b32e 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -705,6 +705,8 @@ struct llama_model {
+@@ -705,6 +705,9 @@ struct llama_model {
      void print_info() const;
  
      ggml_backend_dev_t dev_layer(int il) const;
 +    ggml_backend_dev_t dev_layer_physical(int il) const;
 +    bool route_b_enabled() const;
++    const void * route_b_key() const;
      ggml_backend_dev_t dev_output() const;
  
      ggml_backend_buffer_type_t select_buft(int il) const;
@@ -376,3 +424,16 @@ index ff40c16b2..2aeed62ad 100644
      cb(cur, "fc_out", -1);
  
      cur = build_norm(cur, model.output_norm_enc, NULL, LLM_NORM_RMS, -1);
+diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
+index e44f423bd..da60a6a52 100644
+--- a/src/models/gemma4.cpp
++++ b/src/models/gemma4.cpp
+@@ -331,7 +331,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
+         }
+         cur = build_norm(cur,
+                 model.layers[il].ffn_post_norm, nullptr,
+-                LLM_NORM_RMS, -1);
++                LLM_NORM_RMS, il);
+         cb(cur, "ffn_post_norm", il);
+ 
+         // residual connection

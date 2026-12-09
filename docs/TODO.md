@@ -33,8 +33,8 @@
 ## 阶段 5：route B 完善与启动体验（2026-08-27 增补）
 
 - [ ] **彻底杜绝 mmap 的边界确认**：dense 权重 162GB > 128GB RAM，物理装载不可行——mmap 是 dense 唯一现实路径（专家已 100% 走池）。记录设计边界到 RESEARCH/README（澄清"杜绝 mmap"= 专家杜绝，dense 保持 mmap + OS 页缓存）。
-- [ ] **不预加载参数**：`--moe-preload` 是 mock 时代参数（真实引擎无）。route B 专家按需 DIO 已实现"不预加载"；如需预热选项（`--moe-warmup <topk热专家>`）再议。
-- [ ] **deepseek 快速启动优化**：N: USB-NVMe 冷盘是首启瓶颈（5-10 分钟）。候选：专家热度预热（复用 simulate_cache 结果）、DIO 并行装载、`--mlock`（dense 部分，RAM 不够则免）、或提示权重放快盘。
+- [x] **后台 `.est` 热度预热（默认开启，`--no-moe-warmup` 关闭）**：已落地（`fd2e43a`、`8253084`）。dense 加载完成后由 `stmoe_routeb_lctx_reserve.frag` 触发，按 `.est` 热度只填充空闲槽、遇真实推理立刻暂停（1s 冷却）、首次填满后永久退出且零污染运行时 prefetch/miss 统计。
+- [x] **deepseek 快速启动优化**：双盘 `v3chunk` RAID0（`D:`+`N:`）+ `dense_dio` 隔离 + 延后后台预热已落地；满配 `RAM:71680`（5,621 槽）+ `dspark` + `-c 49152` 实测 `/health` 就绪 **27.93 s**，就绪后 5 s 内（总计 **32.96 s**）70 GB 专家池 100% 热满。
 - [ ] **短程测试统一 `-c 8192`**（小模型 gemma/Qwen），见 `docs/SMOKE_TESTING.md`。
 - [ ] **KV 集合（multi-replica）**：`--kv-placement RAM,VRAM0,VRAM1` 语法已支持，但**只走第一个元素**（多元素 warning）。多副本镜像需 Phase B（多后端并行 attention）才合理——写放大 N×、读单份，纯镜像无收益；推荐实现路径为**按层分片/分层**（hot 层 VRAM，冷层 RAM，每层一份）。参数落地见 common.cpp `common_context_params_to_llama`。
 

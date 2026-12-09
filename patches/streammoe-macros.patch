@@ -267,10 +267,22 @@ index 2456f7dcc..0d06f901c 100644
          return (void *)ggml_backend_cuda_comm_init;
      }
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index c1d86aaac..96ad3bd77 100644
+index c1d86aaac..dd9e198fe 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -18844,11 +18844,22 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
+@@ -17428,8 +17428,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             }
+         }
+ 
+-        // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
+-        bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
++        // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining).
++        // Skip on small graphs (<= 32 nodes) to avoid splitting a mini-graph into two vkQueueSubmits.
++        bool almost_ready = (cgraph->n_nodes > 32) && ((cgraph->n_nodes - i) < cgraph->n_nodes / 5);
+         bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
+                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
+                       (i + ctx->num_additional_fused_ops >= last_node) ||
+@@ -18844,11 +18845,22 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
      return devices[device];
  }
  
@@ -573,10 +585,20 @@ index 6cb6dbd2f..2cfe074c6 100644
      const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index a9edbd7be..e9ece1acd 100644
+index a9edbd7be..f11302b67 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -634,7 +634,11 @@ struct server_slot {
+@@ -16,6 +16,9 @@
+ #include "speculative.h"
+ #include "mtmd.h"
+ #include "mtmd-helper.h"
++#ifdef STREAM_MOE_ROUTE_B
++#include "server/route_b_inject.h"
++#endif
+ 
+ #include <algorithm>
+ #include <cstddef>
+@@ -634,7 +637,11 @@ struct server_slot {
                      "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
          }
  
@@ -588,7 +610,7 @@ index a9edbd7be..e9ece1acd 100644
      }
  
      json to_json(bool only_metrics = false) const {
-@@ -809,6 +813,9 @@ public:
+@@ -809,6 +816,9 @@ public:
      }
  
      ~server_context_impl() {
@@ -598,7 +620,7 @@ index a9edbd7be..e9ece1acd 100644
          if (!sleeping) {
              // destroy() is already called when entering sleeping state
              // we don't call it again here to avoid double free
-@@ -967,6 +974,9 @@ private:
+@@ -967,6 +977,9 @@ private:
          params_base.n_outputs_max = output_limits.total;
          params_base.n_outputs_max_per_seq = output_limits.per_seq;
  
