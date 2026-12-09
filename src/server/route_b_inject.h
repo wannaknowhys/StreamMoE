@@ -42,6 +42,10 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
 // names are a no-op. Returns true if the tensor was filled.
 LLAMA_API bool route_b_fill_dense(const char* tensor_name, struct ggml_tensor* t);
 
+// Arm background .est-ordered expert warmup after dense model loading finishes
+// so warmup never competes with route_b_fill_dense for SSD bandwidth. Idempotent.
+LLAMA_API void route_b_arm_warmup(const void* key);
+
 // Dense placement (docs/DENSE_PLACEMENT.md, Phase 1a). `spec` is
 // "C1:<dev>,C2:<dev>" (GLOBAL = C2 alias; RAM/CPU = host). Called from the
 // vendored common.cpp / llama-model.cpp while building/loading the model.

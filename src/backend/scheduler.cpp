@@ -2391,8 +2391,16 @@ void expert_scheduler::init_warmup_queue() {
                  warmup_queue_.size(), wave_cap);
 }
 
+void expert_scheduler::arm_warmup() {
+    if (!warmup_armed_.exchange(true, std::memory_order_acq_rel)) {
+        if (warmup_enabled_.load(std::memory_order_relaxed)) {
+            global_expert_scheduler::instance().notify_work();
+        }
+    }
+}
+
 bool expert_scheduler::refill_warmup() {
-    if (warmup_done_) return false;
+    if (warmup_done_ || !warmup_armed_.load(std::memory_order_acquire)) return false;
     if (!warmup_initialized_) {
         init_warmup_queue();
         if (warmup_done_) return false;

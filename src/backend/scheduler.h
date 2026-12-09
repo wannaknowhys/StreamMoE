@@ -179,7 +179,10 @@ public:
     bool drain_telemetry();
     void refill_prefetch();
     bool refill_warmup();
-    bool has_warmup_pending() const { return !warmup_done_ && warmup_enabled_.load(std::memory_order_relaxed); }
+    bool has_warmup_pending() const {
+        return !warmup_done_ && warmup_enabled_.load(std::memory_order_relaxed) &&
+               warmup_armed_.load(std::memory_order_acquire);
+    }
     void update_alpha();
     bool is_running() const { return running_.load(std::memory_order_relaxed); }
     bool has_inflight_dio() const { return dio_in_flight_.load(std::memory_order_relaxed) > 0; }
@@ -365,6 +368,7 @@ public:
     }
     void set_prefetch_enabled(bool en) { prefetch_enabled_.store(en, std::memory_order_relaxed); }
     void set_warmup_enabled(bool en)   { warmup_enabled_.store(en, std::memory_order_relaxed); }
+    void arm_warmup();
     void unpin_slot(int32_t slot) {
         if (slot >= 0 && slot < static_cast<int32_t>(num_slots_)) slots_[slot].unpin();
     }
@@ -664,6 +668,7 @@ private:
         uint32_t pool;
     };
     std::atomic<bool>          warmup_enabled_{true};
+    std::atomic<bool>          warmup_armed_{false};
     bool                       warmup_initialized_ = false;
     bool                       warmup_done_        = false;
     std::vector<warmup_item_t> warmup_queue_;

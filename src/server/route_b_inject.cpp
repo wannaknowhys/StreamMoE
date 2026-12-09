@@ -490,6 +490,14 @@ LLAMA_API bool route_b_fill_dense(const char* tensor_name, ggml_tensor* t) {
     return false;
 }
 
+LLAMA_API void route_b_arm_warmup(const void* key) {
+    for (auto& p : g_pools) {
+        if (!p->sched) continue;
+        if (key && p->buft != key) continue;
+        p->sched->arm_warmup();
+    }
+}
+
 namespace {
 
 // Case-insensitive equality of a token against a key of known length.
