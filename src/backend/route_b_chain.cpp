@@ -1406,7 +1406,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
             }
         }
     }
-    verify_layer_consumers(gf);
+    if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG")) verify_layer_consumers(gf);
     {
         std::map<int, std::vector<ggml_tensor*>> & all = g_layer_nodes_all;
         g_layer_nodes.clear();
