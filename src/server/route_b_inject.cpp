@@ -31,8 +31,12 @@ namespace {
 struct model_pool_t {
     std::string model_path;
     std::unique_ptr<moe_model_topology_t> topo;
-    std::shared_ptr<async_dio_engine>     dio;   // shared across all pools
+    std::shared_ptr<async_dio_engine>     dio;   // shared across all pools (scheduler worker only)
     std::vector<dio_file_t*>              shards;
+    // Dedicated DIO engine for main-thread dense loading (route_b_fill_dense) so
+    // it never competes with the background scheduler thread on the same IOCP/io_uring.
+    std::unique_ptr<async_dio_engine>     dense_dio;
+    std::vector<dio_file_t*>              dense_shards;
     std::unique_ptr<expert_scheduler>     sched;
     ggml_backend_buffer_type_t            buft = nullptr;       // expert pool buft
     ggml_backend_buffer_type_t            dense_buft = nullptr; // v2-chunk dense buft
@@ -160,7 +164,8 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
     const std::vector<std::string>& extra_files,
     const std::vector<std::string>& pools,
     int threads, bool pool_full_when_zero,
-    const char* dense_placement) {
+    const char* dense_placement,
+    bool warmup) {
     sm_tmr::timer _t("route_b_setup");
     for (const auto& p : g_pools) {
         if (p->model_path == model_path) {
@@ -376,6 +381,7 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
                              seg.dev.c_str(), pid);
             }
         }
+        pool->sched->set_warmup_enabled(warmup);
         pool->sched->start();
 
         stream_moe_backend_bind_scheduler(pool->buft, pool->sched.get());
@@ -457,7 +463,22 @@ LLAMA_API bool route_b_fill_dense(const char* tensor_name, ggml_tensor* t) {
         // tensor's data is a fake offset pointer, never write it on the host.
         std::vector<uint8_t> host(ggml_nbytes(t));
         uint8_t dummy = 0;
-        const bool ok = read_expert_sync(p->dio.get(), p->shards, plan,
+        if (!p->dense_dio) {
+            p->dense_dio = async_dio_engine::create(64);
+            if (!p->dense_dio) {
+                if (staging) async_dio_engine::free_aligned(staging);
+                return false;
+            }
+            for (const auto& shard : p->topo->shard_paths) {
+                dio_file_t* f = p->dense_dio->open_file(shard);
+                if (!f) {
+                    if (staging) async_dio_engine::free_aligned(staging);
+                    return false;
+                }
+                p->dense_shards.push_back(f);
+            }
+        }
+        const bool ok = read_expert_sync(p->dense_dio.get(), p->dense_shards, plan,
                                          staging ? staging : &dummy, host.data());
         if (staging) async_dio_engine::free_aligned(staging);
         if (std::getenv("STREAM_MOE_DBG"))

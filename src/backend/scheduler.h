@@ -127,6 +127,7 @@ struct async_load_t {
     bool failed = false;
     bool direct = false;      // v2: reqs read straight into the slot
     bool is_prefetch = false; // true when issued speculatively by proactive prefetcher
+    bool is_warmup   = false; // true when issued by startup .est-ordered warmup
     uint8_t staging_mask = 0; // per-slice (bit s) 1 = this slice went to staging
     uint32_t read_bytes = 0;  // total file bytes read across all slices
                                // (plan.direct but the destination was not 4K
@@ -177,6 +178,8 @@ public:
     bool accept_requests();
     bool drain_telemetry();
     void refill_prefetch();
+    bool refill_warmup();
+    bool has_warmup_pending() const { return !warmup_done_ && warmup_enabled_.load(std::memory_order_relaxed); }
     void update_alpha();
     bool is_running() const { return running_.load(std::memory_order_relaxed); }
     bool has_inflight_dio() const { return dio_in_flight_.load(std::memory_order_relaxed) > 0; }
@@ -361,6 +364,7 @@ public:
         return s == SLOT_UNASSIGNED ? -1 : static_cast<int32_t>(s);
     }
     void set_prefetch_enabled(bool en) { prefetch_enabled_.store(en, std::memory_order_relaxed); }
+    void set_warmup_enabled(bool en)   { warmup_enabled_.store(en, std::memory_order_relaxed); }
     void unpin_slot(int32_t slot) {
         if (slot >= 0 && slot < static_cast<int32_t>(num_slots_)) slots_[slot].unpin();
     }
@@ -430,6 +434,8 @@ public:
 private:
     uint32_t next_tier_pool(uint32_t group, uint32_t pool) const;
     bool     pool_has_free_slot(uint32_t gidx, uint32_t pool) const;
+    int32_t  alloc_free_slot_only(uint32_t layer, uint32_t expert, uint32_t pool);
+    void     init_warmup_queue();
     uint32_t pool_slot_count(uint32_t gidx, uint32_t pool) const;
     double   group_expert_mb(uint32_t gidx) const;
     int32_t alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool,
@@ -449,7 +455,7 @@ private:
     void update_ssd_prefetch_cap();
     double estimate_layer_ns(uint32_t n_t) const;
     async_load_t* start_async_load(int32_t slot, uint32_t layer, uint32_t expert,
-                                   bool is_prefetch = false);
+                                   bool is_prefetch = false, bool is_warmup = false);
     void clear_directory(uint32_t layer, uint32_t expert);
     // Settle a load whose DIO reads all completed (pending == 0): mark the
     // slot READY (or FAILED) + dir entry + M5 active accounting, then free
@@ -650,6 +656,22 @@ private:
     // Dynamic SSD IO profile + BBR-style lag-knee opportunistic concurrency control
     std::atomic<uint32_t>   dio_in_flight_{0};
     uint32_t                dio_prefetch_in_flight_ = 0;
+
+    // Startup .est-ordered background warmup (scheduler-thread owned except warmup_enabled_)
+    struct warmup_item_t {
+        uint32_t layer;
+        uint32_t expert;
+        uint32_t pool;
+    };
+    std::atomic<bool>          warmup_enabled_{true};
+    bool                       warmup_initialized_ = false;
+    bool                       warmup_done_        = false;
+    std::vector<warmup_item_t> warmup_queue_;
+    size_t                     warmup_cursor_      = 0;
+    uint32_t                   warmup_in_flight_   = 0;
+    uint32_t                   warmup_loaded_      = 0;
+    uint64_t                   warmup_start_tsc_   = 0;
+    uint64_t                   last_infer_tsc_     = 0;
     std::atomic<double>     ssd_lat_base_ns_{0.0};
     std::atomic<double>     ssd_lat_ema_ns_{0.0};
     std::atomic<double>     dma_lat_ema_ns_{0.0};

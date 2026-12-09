@@ -7,7 +7,7 @@
             }
             const bool has_draft_pool = !params.moe_draft_expert_pools.empty();
             if (has_draft_pool) {
-                auto * ovr = stream_moe::route_b_setup(model_path.c_str(), {}, params.moe_draft_expert_pools, params.cpuparams.n_threads, true, ddp);
+                auto * ovr = stream_moe::route_b_setup(model_path.c_str(), {}, params.moe_draft_expert_pools, params.cpuparams.n_threads, true, ddp, params.moe_warmup);
                 if (ovr) {
                     mparams.tensor_buft_overrides = ovr;
                 }

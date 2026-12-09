@@ -32,7 +32,8 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
     const std::vector<std::string>& extra_files,
     const std::vector<std::string>& pools,
     int threads, bool pool_full_when_zero,
-    const char* dense_placement);
+    const char* dense_placement,
+    bool warmup = true);
 
 // Fill a dense tensor from its GGUF source segments via the shared DIO engine
 // (route B owns loading, all models). Called by the llama.cpp loader for every

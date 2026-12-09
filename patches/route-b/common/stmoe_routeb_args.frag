@@ -115,6 +115,13 @@
         }
     ));
     add_opt(common_arg(
+        {"--no-moe-warmup"},
+        "StreamMoE: disable background .est-ordered expert pool warmup on startup",
+        [](common_params & params) {
+            params.moe_warmup = false;
+        }
+    ));
+    add_opt(common_arg(
         {"--prompt-log"}, "PATH",
         "StreamMoE: append every /v1/chat/completions request body to this file",
         [](common_params & params, const std::string & value) {

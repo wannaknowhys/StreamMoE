@@ -745,6 +745,23 @@ void expert_scheduler::clear_directory(uint32_t layer, uint32_t expert) {
     }
 }
 
+int32_t expert_scheduler::alloc_free_slot_only(uint32_t layer, uint32_t expert, uint32_t pool) {
+    const uint32_t gidx = group_of(layer);
+    if (gidx == static_cast<uint32_t>(-1)) return -1;
+    for (const auto& s : subpools_) {
+        if (s.pool != pool || s.group != gidx || s.n_slots == 0) continue;
+        const uint32_t lo = s.slot_begin, hi = s.slot_begin + s.n_slots;
+        for (uint32_t i = lo; i < hi; ++i) {
+            if (slot_word_state(slots_[i].load()) == SLOT_EMPTY) {
+                dir_->transition(layer, expert, pool, EXPERT_LOADING, static_cast<uint32_t>(i));
+                slots_[i].begin_reload();
+                return static_cast<int32_t>(i);
+            }
+        }
+    }
+    return -1;
+}
+
 bool expert_scheduler::pool_has_free_slot(uint32_t gidx, uint32_t pool) const {
     for (const auto& sp : subpools_) {
         if (sp.group == gidx && sp.pool == pool) {
@@ -1055,7 +1072,7 @@ const expert_scheduler::subpool_t* expert_scheduler::subpool_of_slot(int32_t slo
 }
 
 async_load_t* expert_scheduler::start_async_load(int32_t slot, uint32_t layer, uint32_t expert,
-                                                 bool is_prefetch) {
+                                                 bool is_prefetch, bool is_warmup) {
     if (load_free_.empty()) return nullptr;   // pool full: keep draining completions
     const uint32_t idx = load_free_.back();
     load_free_.pop_back();
@@ -1072,6 +1089,7 @@ async_load_t* expert_scheduler::start_async_load(int32_t slot, uint32_t layer, u
     t->failed = false;
     t->direct = false;   // per-slice direct now; staging when any slice is not direct
     t->is_prefetch = is_prefetch;
+    t->is_warmup   = is_warmup;
     t->read_bytes = 0;
     for (uint32_t s = 0; s < t->plan.num_tensors; ++s) {
         t->read_bytes += static_cast<uint32_t>(t->plan.slices[s].file_read_len);
@@ -1138,6 +1156,7 @@ async_load_t* expert_scheduler::start_async_load(int32_t slot, uint32_t layer, u
 
 void expert_scheduler::active_register(const slot_request_t& req) {
     active_present_ = true;
+    last_infer_tsc_ = tsc_now();
     active_layer_ = req.layer;
     for (uint32_t w = 0; w < BITMAP_WORDS; ++w) active_still_need_[w] = req.needed[w];
     active_n_left_ = req.n_load_target;
@@ -1208,6 +1227,7 @@ void expert_scheduler::active_fail(const char* why) {
 }
 
 void expert_scheduler::active_finish() {
+    last_infer_tsc_ = tsc_now();
     // done already == target (bumped once per settled B item). Wake exec once.
     if (active_batch_ready_) slot_wake_all(active_batch_ready_);
     active_clear_state();
@@ -1282,7 +1302,7 @@ void expert_scheduler::settle_loaded(async_load_t* t) {
     if (!t->failed) {
         slots_[t->slot].mark_ready();
         dir_->set(t->layer, t->expert, t->pool, t->slot);
-        if (!t->is_prefetch) {
+        if (!t->is_prefetch && !t->is_warmup) {
             n_misses_.fetch_add(1, std::memory_order_relaxed);
         }
         SCHED_DIAG("sched: loaded L" << t->layer << " E" << t->expert
@@ -1450,7 +1470,15 @@ void expert_scheduler::drain_completions(aio_req_t** done, uint32_t n) {
             const uint32_t prev_if = dio_in_flight_.load(std::memory_order_relaxed);
             if (prev_if > 0) dio_in_flight_.store(prev_if - 1, std::memory_order_relaxed);
             if (t->is_prefetch && dio_prefetch_in_flight_ > 0) --dio_prefetch_in_flight_;
-            if (!t->failed && t->dio_tsc > t->req_tsc) {
+            if (t->is_warmup) {
+                if (warmup_in_flight_ > 0) --warmup_in_flight_;
+                if (!t->failed) ++warmup_loaded_;
+                if (warmup_done_ && warmup_in_flight_ == 0 && warmup_start_tsc_ > 0) {
+                    const double sec = static_cast<double>(tsc_delta_ns(tsc_now() - warmup_start_tsc_)) / 1e9;
+                    std::fprintf(stderr, "[warmup] complete: loaded %u experts in %.2fs\n", warmup_loaded_, sec);
+                    warmup_start_tsc_ = 0;
+                }
+            } else if (!t->failed && t->dio_tsc > t->req_tsc) {
                 record_ssd_completion(tsc_delta_ns(t->dio_tsc - t->req_tsc), t->read_bytes, t->is_prefetch);
             }
             const subpool_t* osp = subpool_of_slot(static_cast<int32_t>(t->slot));
@@ -2322,6 +2350,126 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
     }
 }
 
+void expert_scheduler::init_warmup_queue() {
+    warmup_initialized_ = true;
+    if (!warmup_enabled_.load(std::memory_order_relaxed) || !topo_ || !dir_) {
+        warmup_done_ = true;
+        return;
+    }
+    struct scored_t {
+        uint64_t count;
+        uint32_t layer;
+        uint32_t expert;
+        uint32_t pool;
+    };
+    std::vector<scored_t> cands;
+    cands.reserve(static_cast<size_t>(topo_->n_layer) * topo_->n_expert);
+    for (uint32_t l = 0; l < topo_->n_layer; ++l) {
+        const uint32_t gidx = group_of(l);
+        if (gidx >= group_tiers_.size() || group_tiers_[gidx].empty()) continue;
+        const uint32_t dst_pool = group_tiers_[gidx].back();
+        for (uint32_t e = 0; e < topo_->n_expert; ++e) {
+            const uint64_t cnt = stats_.get_global_count(l, e);
+            if (cnt > 0) cands.push_back({ cnt, l, e, dst_pool });
+        }
+    }
+    if (cands.empty()) {
+        warmup_done_ = true;
+        return;
+    }
+    std::sort(cands.begin(), cands.end(), [](const scored_t& a, const scored_t& b) {
+        return a.count > b.count;
+    });
+    warmup_queue_.reserve(cands.size());
+    for (const auto& c : cands) {
+        warmup_queue_.push_back({ c.layer, c.expert, c.pool });
+    }
+    warmup_cursor_ = 0;
+    warmup_start_tsc_ = tsc_now();
+    const uint32_t wave_cap = std::max<uint32_t>(4u, std::min<uint32_t>(12u, max_in_flight_ / 4u));
+    std::fprintf(stderr, "[warmup] queued %zu experts from .est (wave_cap=%u)\n",
+                 warmup_queue_.size(), wave_cap);
+}
+
+bool expert_scheduler::refill_warmup() {
+    if (warmup_done_) return false;
+    if (!warmup_initialized_) {
+        init_warmup_queue();
+        if (warmup_done_) return false;
+    }
+    if (!warmup_enabled_.load(std::memory_order_relaxed)) {
+        warmup_done_ = true;
+        return false;
+    }
+    // Pause immediately when real inference is active or recently active (1s cooldown)
+    if (active_present_ || has_active_work()) {
+        last_infer_tsc_ = tsc_now();
+        return false;
+    }
+    const uint64_t now = tsc_now();
+    if (last_infer_tsc_ > 0 && now >= last_infer_tsc_ &&
+        tsc_delta_ns(now - last_infer_tsc_) < 1'000'000'000ULL) {
+        return false;
+    }
+    const uint32_t wave_cap = std::max<uint32_t>(4u, std::min<uint32_t>(12u, max_in_flight_ / 4u));
+    if (warmup_in_flight_ >= wave_cap || load_free_.size() <= 16) return false;
+
+    bool submitted = false;
+    while (warmup_cursor_ < warmup_queue_.size() &&
+           warmup_in_flight_ < wave_cap &&
+           load_free_.size() > 16) {
+        const warmup_item_t& item = warmup_queue_[warmup_cursor_++];
+        const uint32_t gidx = group_of(item.layer);
+        if (gidx >= group_tiers_.size()) continue;
+        bool already = false;
+        for (uint32_t tp : group_tiers_[gidx]) {
+            if (dir_->state(item.layer, item.expert, tp) != EXPERT_ABSENT) {
+                already = true;
+                break;
+            }
+        }
+        if (already) continue;
+        const int32_t slot = alloc_free_slot_only(item.layer, item.expert, item.pool);
+        if (slot < 0) {
+            // Check whether any group still has a free slot in its LLC pool
+            bool any_free = false;
+            for (uint32_t g = 0; g < group_tiers_.size(); ++g) {
+                if (!group_tiers_[g].empty() && pool_has_free_slot(g, group_tiers_[g].back())) {
+                    any_free = true;
+                    break;
+                }
+            }
+            if (!any_free) {
+                warmup_done_ = true;
+                if (warmup_in_flight_ == 0 && warmup_start_tsc_ > 0) {
+                    const double sec = static_cast<double>(tsc_delta_ns(tsc_now() - warmup_start_tsc_)) / 1e9;
+                    std::fprintf(stderr, "[warmup] complete: loaded %u experts in %.2fs\n", warmup_loaded_, sec);
+                    warmup_start_tsc_ = 0;
+                }
+                break;
+            }
+            continue;
+        }
+        if (start_async_load(slot, item.layer, item.expert, /*is_prefetch=*/false, /*is_warmup=*/true)) {
+            ++warmup_in_flight_;
+            submitted = true;
+        } else {
+            dir_->transition(item.layer, item.expert, item.pool, EXPERT_ABSENT, SLOT_UNASSIGNED);
+            slots_[slot].release_to_empty();
+            break;
+        }
+    }
+    if (!warmup_done_ && warmup_cursor_ >= warmup_queue_.size()) {
+        warmup_done_ = true;
+        if (warmup_in_flight_ == 0 && warmup_start_tsc_ > 0) {
+            const double sec = static_cast<double>(tsc_delta_ns(tsc_now() - warmup_start_tsc_)) / 1e9;
+            std::fprintf(stderr, "[warmup] complete: loaded %u experts in %.2fs\n", warmup_loaded_, sec);
+            warmup_start_tsc_ = 0;
+        }
+    }
+    return submitted;
+}
+
 void expert_scheduler::refill_prefetch() {
     if (!has_last_pf_ctx_) return;
     if (last_pf_nt_ < 16) return; // continuous streaming refill is for compute-bound prefill layers
@@ -2588,6 +2736,7 @@ void global_expert_scheduler::worker_loop() {
         bool any = false;
         bool any_inflight_dio = false;
         bool any_active_work = false;
+        bool any_warmup_pending = false;
         async_dio_engine* primary_dio = nullptr;
 
         for (auto* s : snap) {
@@ -2621,11 +2770,16 @@ void global_expert_scheduler::worker_loop() {
         for (auto* s : snap) {
             if (s->is_running()) s->refill_prefetch();
         }
+        // 2e. Background .est-ordered startup warmup (fills free slots only, pauses during inference)
+        for (auto* s : snap) {
+            if (s->is_running() && s->refill_warmup()) any = true;
+        }
         for (auto* s : snap) {
             if (!s->is_running()) continue;
             s->update_alpha();
-            if (s->has_inflight_dio()) any_inflight_dio = true;
-            if (s->has_active_work())  any_active_work = true;
+            if (s->has_inflight_dio())   any_inflight_dio = true;
+            if (s->has_active_work())    any_active_work = true;
+            if (s->has_warmup_pending()) any_warmup_pending = true;
         }
         if (any) {
             last_activity_tsc = tsc_now();
@@ -2646,6 +2800,9 @@ void global_expert_scheduler::worker_loop() {
             }
         } else if (any_active_work || tsc_delta_ns(tsc_now() - last_activity_tsc) < 20'000'000ULL) {
             std::this_thread::yield();
+        } else if (any_warmup_pending) {
+            // Warmup is paused in post-inference cooldown; sleep briefly instead of parking forever.
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         } else if (running_.load(std::memory_order_acquire) &&
                    wake_epoch_.load(std::memory_order_acquire) == ep) {
             // Truly idle (no inference/IO for >20ms): park on WaitOnAddress/futex.
