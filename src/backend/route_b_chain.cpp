@@ -1463,6 +1463,29 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                     closure = std::find(ex->second.compute.begin(), ex->second.compute.end(), nd) != ex->second.compute.end();
                 }
                 if (!closure && !is_alias_op(nd) && nd->op != GGML_OP_NONE) {
+                    // Re-anchor weight-bound ops (MUL_MAT / GET_ROWS) to the device that actually
+                    // owns their weight leaf (src[0]). In draft models (e.g. DSpark), shared main-model
+                    // weights like tok_embd.weight and output.weight live on the main GPU (e.g. CUDA0)
+                    // even when draft C2 is placed on RAM or Vulkan0; running the op where the weight
+                    // lives relays only the small activation tensor instead of allocating and copying
+                    // a ~1 GiB weight xfer shell on every draft step.
+                    if (nd->op == GGML_OP_MUL_MAT || nd->op == GGML_OP_GET_ROWS) {
+                        const ggml_tensor * w = nd->src[0];
+                        while (w && w->view_src) w = w->view_src;
+                        if (w && w->op == GGML_OP_NONE && w->buffer && w->buffer->buft) {
+                            ggml_backend_dev_t wdev = ggml_backend_buft_get_device(w->buffer->buft);
+                            if (!wdev) wdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                            if (wdev && wdev != physical && wdev != ggml_backend_get_device(our_backend)) {
+                                const bool w_is_cpu = (ggml_backend_dev_type(wdev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+                                const char * wname = ggml_backend_dev_name(wdev);
+                                if ((w_is_cpu || (wname && route_b_device_backend(wname))) &&
+                                    ggml_backend_dev_supports_op(wdev, nd)) {
+                                    physical = wdev;
+                                    g_node_physical[nd] = wdev;
+                                }
+                            }
+                        }
+                    }
                     if (!physical || physical == ggml_backend_get_device(our_backend)) {
                         GGML_ABORT("RouteB: unknown physical device for '%s' (%s)", nd->name, ggml_op_name(nd->op));
                     }

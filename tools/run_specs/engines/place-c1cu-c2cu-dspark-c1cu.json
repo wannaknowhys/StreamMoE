@@ -1,0 +1,11 @@
+{
+  "engine": "place-c1cu-c2cu-dspark-c1cu",
+  "extra": [
+    "--expert-backend", "--fit", "off",
+    "--expert-pools", "RAM:71680",
+    "--dense-placement", "C1:CUDA0,C2:CUDA0",
+    "--model-draft", "N:/AI_LLM/DeepSeek-V4-Flash-0731/dspark-DeepSeek-V4-Flash-0731-Q8_0.gguf",
+    "--draft-dense-placement", "C1:CUDA0,C2:RAM",
+    "--spec-type", "draft-dspark"
+  ]
+}
