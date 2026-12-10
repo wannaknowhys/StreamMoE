@@ -1526,22 +1526,33 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                     // even when draft C2 is placed on RAM or Vulkan0; running the op where the weight
                     // lives relays only the small activation tensor instead of allocating and copying
                     // a ~1 GiB weight xfer shell on every draft step.
-                    if ((nd->op == GGML_OP_MUL_MAT || nd->op == GGML_OP_GET_ROWS) && !stream_moe_is_ple_node(nd)) {
-                        const ggml_tensor * w = nd->src[0];
-                        while (w && w->view_src) w = w->view_src;
-                        if (w && w->op == GGML_OP_NONE && w->buffer && w->buffer->buft) {
-                            ggml_backend_dev_t wdev = ggml_backend_buft_get_device(w->buffer->buft);
-                            if (!wdev) wdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-                            if (wdev && wdev != physical && wdev != ggml_backend_get_device(our_backend)) {
-                                const bool w_is_cpu = (ggml_backend_dev_type(wdev) == GGML_BACKEND_DEVICE_TYPE_CPU);
-                                const char * wname = ggml_backend_dev_name(wdev);
-                                if ((w_is_cpu || (wname && route_b_device_backend(wname))) &&
-                                    ggml_backend_dev_supports_op(wdev, nd)) {
-                                    physical = wdev;
-                                    g_node_physical[nd] = wdev;
-                                }
+                    auto try_reanchor_to_leaf = [&](const ggml_tensor * leaf) {
+                        while (leaf && leaf->view_src) leaf = leaf->view_src;
+                        if (!leaf || leaf->op != GGML_OP_NONE || !leaf->buffer || !leaf->buffer->buft) return;
+                        ggml_backend_dev_t ldev = ggml_backend_buft_get_device(leaf->buffer->buft);
+                        if (!ldev) ldev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                        if (ldev && ldev != physical && ldev != ggml_backend_get_device(our_backend)) {
+                            const bool l_is_cpu = (ggml_backend_dev_type(ldev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+                            const char * lname = ggml_backend_dev_name(ldev);
+                            if ((l_is_cpu || (lname && route_b_device_backend(lname))) &&
+                                ggml_backend_dev_supports_op(ldev, nd)) {
+                                physical = ldev;
+                                g_node_physical[nd] = ldev;
                             }
                         }
+                    };
+                    if ((nd->op == GGML_OP_MUL_MAT || nd->op == GGML_OP_GET_ROWS) && !stream_moe_is_ple_node(nd)) {
+                        try_reanchor_to_leaf(nd->src[0]);
+                    }
+                    // Re-anchor in-place buffer writes (e.g. SET_ROWS/CPY into a RAM KV cache)
+                    // and FLASH_ATTN_EXT reading a pre-allocated KV buffer to the buffer's owning
+                    // device so C1:GPU + KV:RAM relays only small activations instead of KV cache.
+                    if (nd->view_src) {
+                        try_reanchor_to_leaf(nd->view_src);
+                    } else if (nd->op == GGML_OP_CPY) {
+                        try_reanchor_to_leaf(nd->src[1]);
+                    } else if (nd->op == GGML_OP_FLASH_ATTN_EXT) {
+                        try_reanchor_to_leaf(nd->src[1]);
                     }
                     if (!physical || physical == ggml_backend_get_device(our_backend)) {
                         GGML_ABORT("RouteB: unknown physical device for '%s' (%s)", nd->name, ggml_op_name(nd->op));

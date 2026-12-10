@@ -58,6 +58,7 @@ LLAMA_API void route_b_arm_warmup(const void* key);
 LLAMA_API bool         route_b_dense_placement_validate(const char* spec);
 LLAMA_API bool         route_b_dense_placement_uses_gpu(const char* spec);
 LLAMA_API const char * route_b_dense_device(const char* spec, int il, int n_layer_all);
+LLAMA_API const char * route_b_kv_device(const char* spec, int il, int n_layer_all);
 
 // Format per-request StreamMoE pool hit-rate / stall / round delta since last
 // call into `buf`. Returns number of bytes written (0 when inactive/no traffic).

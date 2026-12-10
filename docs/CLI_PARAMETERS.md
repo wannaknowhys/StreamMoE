@@ -6,7 +6,7 @@ StreamMoE uses an orthogonal **`[scope] x [resource]`** CLI design for Route B p
 
 - **Main model** flags have no scope prefix (`--dense-placement`, `--expert-pools`, `--expert-files`).
 - **Draft model** flags consistently take the `draft-` prefix (`--draft-dense-placement`, `--draft-expert-pools`).
-- **Single placement model**: Both main and draft models share the exact same `C1:<dev>,C2:<dev>` dense syntax (with KV cache following `C1`) and `<DEV>:<MB>[,...]` multi-tier expert pool syntax.
+- **Single placement model**: Both main and draft models share the exact same `C1:<dev>,C2:<dev>[,KV:<dev>]` dense syntax (`KV` defaults to `C1` when omitted) and `<DEV>:<MB>[,...]` multi-tier expert pool syntax.
 - **Decoupled draft dense and draft expert pools**: Under `--expert-backend`, `--draft-dense-placement` works with or without `--draft-expert-pools`.
 - **No legacy bloat**: Superseded `--moe-*` pool aliases and `--kv-placement` have been removed.
 
@@ -17,7 +17,7 @@ StreamMoE uses an orthogonal **`[scope] x [resource]`** CLI design for Route B p
 | Resource Dimension | Main Model | Draft Model | Format | Semantics |
 | :--- | :--- | :--- | :--- | :--- |
 | **Route B Opt-in** | `--expert-backend` | *(shared)* | flag | Enables StreamMoE Route B backend (also auto-enabled when `--expert-pools` is specified). |
-| **Dense + KV Placement** | `--dense-placement` | `--draft-dense-placement` | `C1:<dev>,C2:<dev>` | `C1` = per-layer dense weights + KV cache; `C2` (alias `GLOBAL`) = output & embedding dense weights. `<dev>` = `RAM` \| `CPU` \| `Vulkan0` \| `CUDA0` \| ... Empty = all dense on CPU. |
+| **Dense + KV Placement** | `--dense-placement` | `--draft-dense-placement` | `C1:<dev>,C2:<dev>[,KV:<dev>]` | `C1` = per-layer dense weights; `C2` (alias `GLOBAL`) = output & embedding dense weights; `KV` = KV cache (defaults to `C1` when omitted). `<dev>` = `RAM` \| `CPU` \| `Vulkan0` \| `CUDA0` \| ... Empty = all dense on CPU. |
 | **MoE Expert Pools** | `--expert-pools` | `--draft-expert-pools` | `<DEV>:<MB>[,...]` | Multi-tier expert residency pools (e.g. `RAM:71680,Vulkan0:5120`). `0` = auto (main RAM: 75% free RAM; draft RAM: full resident, no eviction). |
 | **Multi-file Shards** | `--expert-files` | — | `path1;path2;...` | Semicolon-separated extra v2/v3-chunk strip files beyond `-m` (soft-RAID0). |
 

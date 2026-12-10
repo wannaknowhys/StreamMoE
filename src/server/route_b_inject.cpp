@@ -598,7 +598,7 @@ LLAMA_API bool route_b_dense_placement_validate(const char* spec) {
         ggml_backend_load_all();
     }
     std::string dev;
-    for (const char* key : { "C1", "C2", "GLOBAL" }) {
+    for (const char* key : { "C1", "C2", "GLOBAL", "KV" }) {
         if (!placement_lookup(spec, key, dev)) continue;
         if (placement_is_host(dev)) continue;
         if (!ggml_backend_dev_by_name(dev.c_str())) {
@@ -612,7 +612,7 @@ LLAMA_API bool route_b_dense_placement_validate(const char* spec) {
 
 LLAMA_API bool route_b_dense_placement_uses_gpu(const char* spec) {
     std::string dev;
-    for (const char* key : { "C1", "C2", "GLOBAL" }) {
+    for (const char* key : { "C1", "C2", "GLOBAL", "KV" }) {
         if (!placement_lookup(spec, key, dev)) continue;
         if (!placement_is_host(dev)) return true;
     }
@@ -628,6 +628,16 @@ LLAMA_API const char* route_b_dense_device(const char* spec, int il, int n_layer
     }
     if (placement_is_host(out)) return "CPU";
     return out.c_str();
+}
+
+LLAMA_API const char* route_b_kv_device(const char* spec, int il, int n_layer_all) {
+    static thread_local std::string out;
+    out.clear();
+    if (spec && *spec && placement_lookup(spec, "KV", out)) {
+        if (placement_is_host(out)) return "CPU";
+        return out.c_str();
+    }
+    return route_b_dense_device(spec, il, n_layer_all);
 }
 
 

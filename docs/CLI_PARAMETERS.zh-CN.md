@@ -6,7 +6,7 @@ StreamMoE Route B 采用正交的 **`[作用域] × [资源维度]`** 命名体�
 
 - **主模型**参数无作用域前缀（`--dense-placement`、`--expert-pools`、`--expert-files`）。
 - **草稿模型**参数统一带 `draft-` 前缀（`--draft-dense-placement`、`--draft-expert-pools`）。
-- **统一心智模型**：主模型与草稿模型共用 `C1:<dev>,C2:<dev>`（KV Cache 跟随 `C1`）和 `<DEV>:<MB>[,...]` 多层专家池语法。
+- **统一心智模型**：主模型与草稿模型共用 `C1:<dev>,C2:<dev>[,KV:<dev>]`（未指定 `KV` 时默认跟随 `C1`）和 `<DEV>:<MB>[,...]` 多层专家池语法。
 - **草稿 dense 与专家池解耦**：在 `--expert-backend` 下，`--draft-dense-placement` 可独立于 `--draft-expert-pools` 使用。
 - **无历史包袱**：已彻底移除旧的 `--moe-*` 别名与 `--kv-placement`。
 
@@ -17,7 +17,7 @@ StreamMoE Route B 采用正交的 **`[作用域] × [资源维度]`** 命名体�
 | 资源维度 | 主模型 | 草稿模型 | 格式 | 语义 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Route B 总开关** | `--expert-backend` | *(共用)* | flag | 启用 StreamMoE Route B 后端（指定 `--expert-pools` 时自动启用） |
-| **Dense + KV 放置** | `--dense-placement` | `--draft-dense-placement` | `C1:<dev>,C2:<dev>` | `C1` = 逐层 dense 权重 + KV Cache；`C2`（别名 `GLOBAL`）= 输出与词嵌入 dense 权重。`<dev>` = `RAM` \| `CPU` \| `Vulkan0` \| `CUDA0` \| ... 留空 = 全部在 CPU |
+| **Dense + KV 放置** | `--dense-placement` | `--draft-dense-placement` | `C1:<dev>,C2:<dev>[,KV:<dev>]` | `C1` = 逐层 dense 权重；`C2`（别名 `GLOBAL`）= 输出与词嵌入 dense 权重；`KV` = KV Cache（省略时默认跟随 `C1`）。`<dev>` = `RAM` \| `CPU` \| `Vulkan0` \| `CUDA0` \| ... 留空 = 全部在 CPU |
 | **MoE 专家池** | `--expert-pools` | `--draft-expert-pools` | `<DEV>:<MB>[,...]` | 多层专家常驻池（如 `RAM:71680,Vulkan0:5120`）。`0` = 自动（主模型 RAM 为可用内存 75%；草稿 RAM 为全常驻不驱逐） |
 | **多分片文件** | `--expert-files` | — | `path1;path2;...` | 分号分隔的额外 v2/v3-chunk 分片文件（软 RAID0） |
 

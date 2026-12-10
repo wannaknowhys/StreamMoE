@@ -63,7 +63,7 @@ index 06efd7d9f..824b38acb 100644
          }
          barrier();
 diff --git a/src/llama-kv-cache-dsv4.cpp b/src/llama-kv-cache-dsv4.cpp
-index 93ff4cf42..8887feef8 100644
+index 93ff4cf42..a8ea56d9c 100644
 --- a/src/llama-kv-cache-dsv4.cpp
 +++ b/src/llama-kv-cache-dsv4.cpp
 @@ -972,8 +972,12 @@ llama_dsv4_comp_state::llama_dsv4_comp_state(
@@ -71,12 +71,31 @@ index 93ff4cf42..8887feef8 100644
          ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
  
 +        if (!offload && model.route_b_enabled() &&
-+                ggml_backend_dev_type(model.dev_layer_physical(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-+            throw std::runtime_error("RouteB: --no-kv-offload conflicts with GPU C1 compressor state at layer " + std::to_string(il));
++                ggml_backend_dev_type(model.dev_kv_physical(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++            throw std::runtime_error("RouteB: --no-kv-offload conflicts with GPU KV compressor state at layer " + std::to_string(il));
 +        }
          if (offload) {
 -            auto * dev = model.dev_layer(il);
-+            auto * dev = model.dev_layer_physical(il);
++            auto * dev = model.dev_kv_physical(il);
+             buft = ggml_backend_dev_buffer_type(dev);
+ 
+             dev_name = ggml_backend_dev_name(dev);
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index e7e5894b4..5ae5067ac 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -214,11 +214,11 @@ llama_kv_cache::llama_kv_cache(
+         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+ 
+         if (!offload && model.route_b_enabled() &&
+-                ggml_backend_dev_type(model.dev_layer_physical(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+-            throw std::runtime_error("RouteB: --no-kv-offload conflicts with GPU C1 placement at layer " + std::to_string(il));
++                ggml_backend_dev_type(model.dev_kv_physical(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++            throw std::runtime_error("RouteB: --no-kv-offload conflicts with GPU KV placement at layer " + std::to_string(il));
+         }
+         if (offload) {
+-            auto * dev = model.dev_layer_physical(il);
++            auto * dev = model.dev_kv_physical(il);
              buft = ggml_backend_dev_buffer_type(dev);
  
              dev_name = ggml_backend_dev_name(dev);
@@ -259,7 +278,7 @@ index e2db7395b..ee0f916ce 100644
      };
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 992d0602b..5fbcf169e 100644
+index 992d0602b..2bf01c63d 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -5,6 +5,10 @@
@@ -268,13 +287,16 @@ index 992d0602b..5fbcf169e 100644
  #include "llama-mmap.h"
 +#ifdef STREAM_MOE_ROUTE_B
 +#include "tsc_timer.h"
-+namespace stream_moe { const char * route_b_dense_device(const char * spec, int il, int n_layer_all); }
++namespace stream_moe { const char * route_b_dense_device(const char * spec, int il, int n_layer_all); const char * route_b_kv_device(const char * spec, int il, int n_layer_all); }
 +#endif
  #include "llama-cparams.h"
  #include "llama-model-loader.h"
  
-@@ -1500,6 +1504,8 @@ struct llama_model::impl {
+@@ -1498,8 +1502,11 @@ struct llama_model::impl {
+     layer_dev dev_input = {};
+     layer_dev dev_output = {};
      std::vector<layer_dev> dev_layer;
++    std::vector<ggml_backend_dev_t> dev_kv;
  
      bool has_tensor_overrides;
 +    bool route_b_enabled = false;
@@ -282,7 +304,7 @@ index 992d0602b..5fbcf169e 100644
  
      std::vector<float> tensor_split_owned;
  };
-@@ -1574,6 +1580,17 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
+@@ -1574,6 +1581,17 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
          this->params.tensor_split = pimpl->tensor_split_owned.data();
      }
      pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
@@ -300,7 +322,7 @@ index 992d0602b..5fbcf169e 100644
  }
  
  llama_model::~llama_model() {
-@@ -1858,6 +1875,9 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
+@@ -1858,6 +1876,9 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
  }
  
  bool llama_model_base::load_tensors(llama_model_loader & ml) {
@@ -310,7 +332,7 @@ index 992d0602b..5fbcf169e 100644
      const auto & split_mode   = params.split_mode;
      const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
      const auto & tensor_split = params.tensor_split;
-@@ -1950,6 +1970,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1950,6 +1971,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
      auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
          const bool is_swa = il < n_layer_all && hparams.is_swa(il);
@@ -334,7 +356,7 @@ index 992d0602b..5fbcf169e 100644
          if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
              LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
              return {cpu_dev, &pimpl->cpu_buft_list};
-@@ -1960,10 +1997,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1960,19 +1998,52 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          return {dev, &pimpl->gpu_buft_list.at(dev)};
      };
  
@@ -345,7 +367,32 @@ index 992d0602b..5fbcf169e 100644
      // assign the repeating layers to the devices according to the splits
      pimpl->dev_layer.resize(n_layer_all);
      for (int il = 0; il < n_layer_all; ++il) {
-@@ -1973,6 +2006,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         pimpl->dev_layer[il] = get_layer_buft_list(il);
+     }
++#ifdef STREAM_MOE_ROUTE_B
++    if (params.dense_placement) {
++        pimpl->dev_kv.resize(n_layer_all);
++        for (int il = 0; il < n_layer_all; ++il) {
++            const char * kdn = stream_moe::route_b_kv_device(params.dense_placement, il, n_layer_all);
++            if (kdn && std::string(kdn) != "CPU") {
++                ggml_backend_dev_t found = nullptr;
++                for (const auto & d : devices) {
++                    if (std::string(kdn) == ggml_backend_dev_name(d.dev)) {
++                        found = d.dev;
++                        break;
++                    }
++                }
++                if (!found) {
++                    throw std::runtime_error(format("RouteB: KV placement device '%s' not in model devices for layer %d", kdn, il));
++                }
++                pimpl->dev_kv[il] = found;
++            } else {
++                pimpl->dev_kv[il] = cpu_dev;
++            }
++        }
++    }
++#endif
+ 
      // assign the output layer
      pimpl->dev_output = get_layer_buft_list(n_layer_all);
  
@@ -366,7 +413,7 @@ index 992d0602b..5fbcf169e 100644
      const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
  
      // create tensors for the weights
-@@ -2899,10 +2946,27 @@ void llama_model::print_info() const {
+@@ -2899,10 +2970,34 @@ void llama_model::print_info() const {
      vocab.print_info();
  }
  
@@ -383,6 +430,13 @@ index 992d0602b..5fbcf169e 100644
      return pimpl->dev_layer.at(il).dev;
  }
  
++ggml_backend_dev_t llama_model::dev_kv_physical(int il) const {
++    if (!pimpl->dev_kv.empty()) {
++        return pimpl->dev_kv.at(il);
++    }
++    return dev_layer_physical(il);
++}
++
 +ggml_backend_dev_t llama_model::dev_layer(int il) const {
 +    if (route_b_enabled()) {
 +        auto * dev = ggml_backend_dev_by_name("STREAMMOE");
@@ -395,7 +449,7 @@ index 992d0602b..5fbcf169e 100644
  ggml_backend_dev_t llama_model::dev_output() const {
      return pimpl->dev_output.dev;
  }
-@@ -3713,6 +3777,9 @@ llama_model_params llama_model_default_params() {
+@@ -3713,6 +3808,9 @@ llama_model_params llama_model_default_params() {
          /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
          /*.main_gpu                    =*/ 0,
          /*.tensor_split                =*/ nullptr,
@@ -406,14 +460,15 @@ index 992d0602b..5fbcf169e 100644
          /*.progress_callback_user_data =*/ nullptr,
          /*.kv_overrides                =*/ nullptr,
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 56f432f27..024052fd0 100644
+index 56f432f27..ed67c908a 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -1046,6 +1046,9 @@ struct llama_model {
+@@ -1046,6 +1046,10 @@ struct llama_model {
      void print_info() const;
  
      ggml_backend_dev_t dev_layer(int il) const;
 +    ggml_backend_dev_t dev_layer_physical(int il) const;
++    ggml_backend_dev_t dev_kv_physical(int il) const;
 +    bool route_b_enabled() const;
 +    const void * route_b_key() const;
      ggml_backend_dev_t dev_output() const;
