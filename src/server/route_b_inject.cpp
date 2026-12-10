@@ -11,6 +11,7 @@
 #include "loader/moe_loader.h"
 #include "loader/model_builder.h"
 #include "loader/topo_builder.h"
+#include "pool/ple_cache.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -39,9 +40,11 @@ struct model_pool_t {
     std::vector<dio_file_t*>              dense_shards;
     std::unique_ptr<expert_scheduler>     sched;
     ggml_backend_buffer_type_t            buft = nullptr;       // expert pool buft
+    ggml_backend_buffer_type_t            ple_buft = nullptr;   // PLE / Engram row-cache buft
+    std::unique_ptr<ple_cache>            ple;                  // bounded RAM + DIO PLE cache
     ggml_backend_buffer_type_t            dense_buft = nullptr; // v2-chunk dense buft
     std::unordered_map<std::string, std::vector<src_seg_t>> dense_srcs; // name -> strip segments (v2 chunk)
-    llama_model_tensor_buft_override      overrides[5] = {};    // expert + C1 + C2 + dense + terminator
+    llama_model_tensor_buft_override      overrides[6] = {};    // expert + ple + C1 + C2 + dense + terminator
     // Device pools beyond the CPU-RAM scheduler (M1+): allocated up front in
     // route_b_setup, same point as the RAM scheduler. Every block is a whole
     // group of slot-aligned expert runs (an expert weight is never split); a
@@ -165,7 +168,8 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
     const std::vector<std::string>& pools,
     int threads, bool pool_full_when_zero,
     const char* dense_placement,
-    bool warmup) {
+    bool warmup,
+    const char* ple_cache_spec) {
     sm_tmr::timer _t("route_b_setup");
     for (const auto& p : g_pools) {
         if (p->model_path == model_path) {
@@ -389,6 +393,45 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
 
         pool->overrides[0] = { ".*_exps\\.weight", pool->buft };
         int oi = 1;
+        if (ple_cache_spec && *ple_cache_spec) {
+            size_t ple_bytes = 0;
+            std::string ple_err;
+            if (!parse_ple_cache_spec(ple_cache_spec, ple_bytes, ple_err)) {
+                std::fprintf(stderr, "route B: %s\n", ple_err.c_str());
+                return nullptr;
+            }
+            if (ple_bytes > 0) {
+                const dense_tensor_t* ple_dt = nullptr;
+                for (const auto& dt : m.dense) {
+                    if (dt.name == "per_layer_token_embd.weight") { ple_dt = &dt; break; }
+                }
+                if (ple_dt && ple_dt->ne[0] > 0 && ple_dt->ne[1] > 0 && !ple_dt->srcs.empty()) {
+                    ple_cache_config_t pcfg;
+                    pcfg.budget_bytes = ple_bytes;
+                    pcfg.n_rows       = static_cast<uint64_t>(ple_dt->ne[1]);
+                    pcfg.ne0          = ple_dt->ne[0];
+                    pcfg.type         = static_cast<ggml_type>(ple_dt->type);
+                    pcfg.row_bytes    = ggml_row_size(pcfg.type, pcfg.ne0);
+                    pcfg.srcs         = ple_dt->srcs;
+                    pcfg.shard_paths  = m.files;
+                    pool->ple = std::make_unique<ple_cache>();
+                    if (!pool->ple->init(pcfg)) {
+                        std::fprintf(stderr, "route B: PLE cache init failed\n");
+                        return nullptr;
+                    }
+                    pool->ple_buft = stream_moe_create_ple_buft();
+                    if (!pool->ple_buft) {
+                        std::fprintf(stderr, "route B: PLE buft unavailable\n");
+                        return nullptr;
+                    }
+                    stream_moe_backend_bind_ple_cache(pool->ple_buft, pool->ple.get());
+                    pool->dense_srcs.erase("per_layer_token_embd.weight");
+                    pool->overrides[oi++] = { "^per_layer_token_embd\\.weight$", pool->ple_buft };
+                } else {
+                    std::fprintf(stderr, "route B: --ple-cache ignored (model has no per_layer_token_embd.weight)\n");
+                }
+            }
+        }
         ggml_backend_buffer_type_t c1 = nullptr;
         ggml_backend_buffer_type_t c2 = nullptr;
         if (dense_placement && *dense_placement) {
@@ -631,6 +674,22 @@ size_t route_b_format_perf_delta(char* buf, size_t buf_sz) {
             }
         }
     }
+    uint64_t ple_look = 0, ple_hit = 0, ple_miss = 0, ple_reads = 0, ple_bytes = 0, ple_ns = 0;
+    uint64_t ple_used = 0, ple_cap = 0, ple_alloc = 0, ple_budget = 0;
+    for (const auto& mp : g_pools) {
+        if (!mp->ple) continue;
+        const ple_cache_stats_t ps = mp->ple->stats();
+        ple_look  += ps.total_lookups;
+        ple_hit   += ps.cache_hits;
+        ple_miss  += ps.cache_misses;
+        ple_reads += ps.dio_reads;
+        ple_bytes += ps.dio_bytes;
+        ple_ns    += ps.dio_ns;
+        ple_used   += ps.slots_used;
+        ple_cap    += ps.slots_cap;
+        ple_alloc  += ps.allocated_bytes;
+        ple_budget += ps.budget_bytes;
+    }
     uint64_t layers = 0, rounds = 0, dev_r = 0, cpu_r = 0;
     stream_moe_exec_perf_snapshot(&layers, &rounds, &dev_r, &cpu_r);
 
@@ -639,6 +698,7 @@ size_t route_b_format_perf_delta(char* buf, size_t buf_sz) {
         uint64_t stalls = 0, stall_ns = 0;
         uint64_t pool_hits[8] = { 0 };
         uint64_t layers = 0, rounds = 0, dev_r = 0, cpu_r = 0;
+        uint64_t ple_look = 0, ple_hit = 0, ple_miss = 0, ple_reads = 0, ple_bytes = 0, ple_ns = 0;
     };
     static prev_t prev;
 
@@ -662,8 +722,16 @@ size_t route_b_format_perf_delta(char* buf, size_t buf_sz) {
     prev.pref_iss = pref_iss; prev.pref_hits = pref_hits;
     prev.stalls = stalls; prev.stall_ns = stall_ns;
     prev.layers = layers; prev.rounds = rounds; prev.dev_r = dev_r; prev.cpu_r = cpu_r;
+    const uint64_t d_plook  = ple_look  - prev.ple_look;
+    const uint64_t d_phit2  = ple_hit   - prev.ple_hit;
+    const uint64_t d_pmiss  = ple_miss  - prev.ple_miss;
+    const uint64_t d_preads = ple_reads - prev.ple_reads;
+    const uint64_t d_pbytes = ple_bytes - prev.ple_bytes;
+    const uint64_t d_pns    = ple_ns    - prev.ple_ns;
+    prev.ple_look = ple_look; prev.ple_hit = ple_hit; prev.ple_miss = ple_miss;
+    prev.ple_reads = ple_reads; prev.ple_bytes = ple_bytes; prev.ple_ns = ple_ns;
 
-    if (d_look == 0) return 0;
+    if (d_look == 0 && d_plook == 0) return 0;
 
     std::string pool_str;
     for (uint32_t p = 0; p < max_pools; ++p) {
@@ -703,7 +771,27 @@ size_t route_b_format_perf_delta(char* buf, size_t buf_sz) {
         r_per_l,
         static_cast<unsigned long long>(d_devr),
         static_cast<unsigned long long>(d_cpur));
-    return w > 0 ? static_cast<size_t>(std::min<int>(w, static_cast<int>(buf_sz - 1))) : 0;
+    size_t used = (w > 0) ? static_cast<size_t>(std::min<int>(w, static_cast<int>(buf_sz - 1))) : 0;
+    if (d_plook > 0 && used + 1 < buf_sz) {
+        const double ph_pct = 100.0 * static_cast<double>(d_phit2) / static_cast<double>(d_plook);
+        const double p_mb   = static_cast<double>(d_pbytes) / (1024.0 * 1024.0);
+        const double p_ms   = static_cast<double>(d_pns) / 1e6;
+        int pw = std::snprintf(
+            buf + used, buf_sz - used,
+            " | ple: hits=%.1f%% (%llu/%llu) miss=%llu dio=%llu (%.2fMB, %.1fms) fill=%llu/%llu (%.1f/%.0fMB)",
+            ph_pct,
+            static_cast<unsigned long long>(d_phit2),
+            static_cast<unsigned long long>(d_plook),
+            static_cast<unsigned long long>(d_pmiss),
+            static_cast<unsigned long long>(d_preads),
+            p_mb, p_ms,
+            static_cast<unsigned long long>(ple_used),
+            static_cast<unsigned long long>(ple_cap),
+            static_cast<double>(ple_alloc) / (1024.0 * 1024.0),
+            static_cast<double>(ple_budget) / (1024.0 * 1024.0));
+        if (pw > 0) used = std::min(buf_sz - 1, used + static_cast<size_t>(pw));
+    }
+    return used;
 }
 
 } // namespace stream_moe

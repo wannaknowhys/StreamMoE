@@ -1020,6 +1020,29 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
         if (!be || std::strcmp(ggml_backend_name(be), "STREAMMOE") == 0) {
             be = cpu;   // host fallback for empty dev
         }
+        if (be == cpu) {
+            bool has_ple = false;
+            for (ggml_tensor* nd : seg) {
+                if (stream_moe_is_ple_node(nd)) { has_ple = true; break; }
+            }
+            if (has_ple) {
+                std::vector<ggml_tensor*> sub;
+                for (ggml_tensor* nd : seg) {
+                    if (stream_moe_is_ple_node(nd)) {
+                        if (!sub.empty()) {
+                            enum ggml_status st = run_dense_subgraph(ctx, be, sub, layer, stage);
+                            if (st != GGML_STATUS_SUCCESS) return st;
+                            sub.clear();
+                        }
+                        enum ggml_status pst = stream_moe_exec_ple_get_rows(nd);
+                        if (pst != GGML_STATUS_SUCCESS) return pst;
+                    } else {
+                        sub.push_back(nd);
+                    }
+                }
+                return sub.empty() ? GGML_STATUS_SUCCESS : run_dense_subgraph(ctx, be, sub, layer, stage);
+            }
+        }
         return run_dense_subgraph(ctx, be, seg, layer, stage);
     };
 
@@ -4269,6 +4292,7 @@ enum ggml_status moe_exec_mul_mat_id(
     const ggml_tensor* const* nodes = cgraph->nodes;
     const int n_nodes = cgraph->n_nodes;
     if (n_nodes == 0) return GGML_STATUS_SUCCESS;
+    stream_moe_prefetch_ple_nodes(cgraph);
 #ifdef STREAM_MOE_TEMP
     {
         int64_t nt = 0;

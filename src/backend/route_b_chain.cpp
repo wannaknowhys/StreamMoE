@@ -1415,6 +1415,14 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
             }
         }
     }
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const auto * nd = gf->nodes[i];
+        if (stream_moe_is_ple_node(nd)) {
+            if (auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+                g_node_physical[nd] = cpu_dev;
+            }
+        }
+    }
     for (int i = gf->n_nodes - 1; i >= 0; --i) {
         const auto * nd = gf->nodes[i];
         auto * physical = route_b_op_physical(nd);
@@ -1488,7 +1496,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                     // even when draft C2 is placed on RAM or Vulkan0; running the op where the weight
                     // lives relays only the small activation tensor instead of allocating and copying
                     // a ~1 GiB weight xfer shell on every draft step.
-                    if (nd->op == GGML_OP_MUL_MAT || nd->op == GGML_OP_GET_ROWS) {
+                    if ((nd->op == GGML_OP_MUL_MAT || nd->op == GGML_OP_GET_ROWS) && !stream_moe_is_ple_node(nd)) {
                         const ggml_tensor * w = nd->src[0];
                         while (w && w->view_src) w = w->view_src;
                         if (w && w->op == GGML_OP_NONE && w->buffer && w->buffer->buft) {

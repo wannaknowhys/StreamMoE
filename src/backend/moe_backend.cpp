@@ -3,6 +3,7 @@
 #include "backend/minigraph_exec.h"
 #include "backend/route_b_chain.h"
 #include "backend/scheduler.h"
+#include "pool/ple_cache.h"
 #include "backend/tensor_io.h"
 #include "backend/device_iface.h"
 #include "common/logger.h"
@@ -127,7 +128,8 @@ ggml_backend_buffer_type_t make_host_buft(ggml_backend_dev_t dev) {
 // ---- backend / device ----------------------------------------------------
 
 struct moe_dev_ctx {
-    std::vector<ggml_backend_buffer_type_t> expert_bufts; // one per model pool
+    std::vector<ggml_backend_buffer_type_t> expert_bufts;
+    std::vector<ggml_backend_buffer_type_t> ple_bufts; // one per model pool
     ggml_backend_buffer_type_t host_buft = nullptr;
 };
 
@@ -145,6 +147,11 @@ struct buft_sched_binding {
     expert_scheduler*          sched = nullptr;
 };
 std::vector<buft_sched_binding> g_bindings;
+struct buft_ple_binding {
+    ggml_backend_buffer_type_t buft  = nullptr;
+    ple_cache*                 cache = nullptr;
+};
+std::vector<buft_ple_binding> g_ple_bindings;
 int g_threads = 1;
 
 static size_t estimate_scratch(const ggml_tensor* const* nodes, int n_nodes) {
@@ -300,6 +307,9 @@ bool moe_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t bu
     for (const auto& eb : ctx->expert_bufts) {
         if (buft == eb) return true;
     }
+    for (const auto& pb : ctx->ple_bufts) {
+        if (buft == pb) return true;
+    }
     // Phase 3 (device dense, docs/PER_DEVICE_ARENA.md SS8.5): masquerade the
     // device bufts we execute on. Without this the scheduler dup's a layer's
     // device weight onto our host buft (`%s#%s#%d`, ggml-backend.cpp) and the
@@ -317,6 +327,12 @@ bool moe_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t bu
 
 bool moe_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
     if (!op) return false;
+    if (op->op == GGML_OP_GET_ROWS && op->src[0] && op->src[0]->buffer && op->src[0]->buffer->buft) {
+        auto* ctx = static_cast<moe_dev_ctx*>(dev->context);
+        for (const auto& pb : ctx->ple_bufts) {
+            if (op->src[0]->buffer->buft == pb) return true;
+        }
+    }
     if (op->op == GGML_OP_MUL_MAT_ID && op->src[0] && std::strstr(op->src[0]->name, "_exps")) {
         if (!op->src[0]->buffer || !op->src[0]->buffer->buft) return false;
         auto* ctx = static_cast<moe_dev_ctx*>(dev->context);
@@ -409,6 +425,85 @@ ggml_backend_buffer_type_t stream_moe_create_expert_buft() {
     ggml_backend_buffer_type_t buft = make_expert_buft(dev, static_cast<int>(dctx->expert_bufts.size()));
     dctx->expert_bufts.push_back(buft);
     return buft;
+}
+
+ggml_backend_buffer_type_t stream_moe_create_ple_buft() {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("stream_moe");
+    if (!reg) { stream_moe_register_backend(); reg = ggml_backend_reg_by_name("stream_moe"); }
+    if (!reg) return nullptr;
+    ggml_backend_dev_t dev = reg->iface.get_device(reg, 0);
+    if (!dev) return nullptr;
+    auto* dctx = static_cast<moe_dev_ctx*>(dev->context);
+    auto* buft = static_cast<ggml_backend_buffer_type*>(std::calloc(1, sizeof(ggml_backend_buffer_type)));
+    auto* ctx  = new expert_buft_ctx();
+    ctx->dev = dev;
+    const int ord = static_cast<int>(dctx->ple_bufts.size());
+    std::snprintf(ctx->name, sizeof(ctx->name), "STREAMMOE_PLE%s", ord > 0 ? std::to_string(ord).c_str() : "");
+    buft->iface.get_name      = expert_buft_get_name;
+    buft->iface.alloc_buffer  = expert_buft_alloc_buffer;
+    buft->iface.get_alignment = expert_buft_get_alignment;
+    buft->iface.is_host       = [](ggml_backend_buffer_type_t) { return true; };
+    buft->device              = dev;
+    buft->context             = ctx;
+    dctx->ple_bufts.push_back(buft);
+    return buft;
+}
+
+void stream_moe_backend_bind_ple_cache(ggml_backend_buffer_type_t buft, ple_cache* cache) {
+    for (auto& b : g_ple_bindings) {
+        if (b.buft == buft) { b.cache = cache; return; }
+    }
+    g_ple_bindings.push_back({ buft, cache });
+}
+
+bool stream_moe_is_ple_buft(ggml_backend_buffer_type_t buft) {
+    if (!buft) return false;
+    for (const auto& b : g_ple_bindings) {
+        if (b.buft == buft) return true;
+    }
+    return false;
+}
+
+bool stream_moe_is_ple_node(const ggml_tensor* op) {
+    if (!op || op->op != GGML_OP_GET_ROWS || !op->src[0]) return false;
+    if (!op->src[0]->buffer || !op->src[0]->buffer->buft) return false;
+    return stream_moe_is_ple_buft(op->src[0]->buffer->buft);
+}
+
+enum ggml_status stream_moe_exec_ple_get_rows(ggml_tensor* op) {
+    if (!stream_moe_is_ple_node(op)) return GGML_STATUS_FAILED;
+    ggml_backend_buffer_type_t buft = op->src[0]->buffer->buft;
+    for (const auto& b : g_ple_bindings) {
+        if (b.buft == buft && b.cache) {
+            return b.cache->exec_get_rows(op);
+        }
+    }
+    LOG_ERROR("stream_moe: PLE node executed without bound ple_cache");
+    return GGML_STATUS_FAILED;
+}
+
+void stream_moe_prefetch_ple_nodes(const ggml_cgraph* cgraph) {
+    if (!cgraph || g_ple_bindings.empty()) return;
+    for (const auto& b : g_ple_bindings) {
+        if (!b.cache) continue;
+        std::vector<const ggml_tensor*> matched;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor* nd = cgraph->nodes[i];
+            if (nd && nd->op == GGML_OP_GET_ROWS && nd->src[0] && nd->src[1] &&
+                nd->src[0]->buffer && nd->src[0]->buffer->buft == b.buft) {
+                matched.push_back(nd);
+            }
+        }
+        if (matched.size() < 2) continue;
+        std::vector<int32_t> combined;
+        for (const ggml_tensor* nd : matched) {
+            const size_t n = static_cast<size_t>(ggml_nelements(nd->src[1]));
+            const size_t off = combined.size();
+            combined.resize(off + n);
+            ggml_backend_tensor_get(nd->src[1], combined.data() + off, 0, n * sizeof(int32_t));
+        }
+        b.cache->prefetch_rows(combined.data(), combined.size());
+    }
 }
 
 // Dense weight buft (v2-chunk strip models): real malloc-backed host buffer

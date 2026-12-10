@@ -14,6 +14,7 @@
     // (GLOBAL = C2 alias; RAM/CPU = host). Empty = all dense on CPU. KV cache follows C1.
     std::string dense_placement;
     std::string draft_dense_placement;
+    std::string ple_cache;            // bounded RAM + DIO PLE/Engram row cache (e.g. RAM:2048)
 
     std::vector<std::string> route_b_placement_options;
     std::vector<std::string> route_b_draft_placement_options;
@@ -63,6 +64,9 @@
         }
         if (!moe_draft_expert_pools.empty() && !expert_backend) {
             return "--draft-expert-pools requires --expert-backend.";
+        }
+        if (!ple_cache.empty() && !expert_backend) {
+            return "--ple-cache requires --expert-backend.";
         }
         if (!expert_backend) {
             return {};

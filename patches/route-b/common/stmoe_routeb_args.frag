@@ -26,6 +26,7 @@
         "StreamMoE route B: route MoE expert tensors (ffn_*_exps / ffn_*_shexp) to the stream_moe expert pool",
         [](common_params & params) {
             params.expert_backend = true;
+            params.fit_params = false;
             // route B owns where experts compute. Keep llama.cpp from
             // auto-offloading host compute to a GPU backend (op_offload):
             // it steals VRAM for device compute buffers and pulls CPU-numeric
@@ -60,6 +61,7 @@
         "StreamMoE: MAIN model expert pools as <device>:<MB> comma list, e.g. RAM:71680,Vulkan0:5120,CUDA0:4096",
         [](common_params & params, const std::string & value) {
             params.expert_backend = true;
+            params.fit_params = false;
             params.no_op_offload = true;
             params.moe_expert_pools.clear();
             size_t start = 0;
@@ -119,6 +121,13 @@
         "StreamMoE: disable background .est-ordered expert pool warmup on startup",
         [](common_params & params) {
             params.moe_warmup = false;
+        }
+    ));
+    add_opt(common_arg(
+        {"--ple-cache"}, "RAM:MB",
+        "StreamMoE: bounded RAM + Direct I/O cache for PLE/Engram tables (e.g. RAM:2048); Aging-LFU eviction, zero mmap",
+        [](common_params & params, const std::string & value) {
+            params.ple_cache = value;
         }
     ));
     add_opt(common_arg(

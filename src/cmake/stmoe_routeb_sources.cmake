@@ -21,7 +21,8 @@ if(STREAM_MOE_FEATURES MATCHES "route_b")
         ${STREAM_MOE_SRC}/loader/moe_loader.cpp
         ${STREAM_MOE_SRC}/loader/model_builder.cpp
         ${STREAM_MOE_SRC}/loader/topo_builder.cpp
-        ${STREAM_MOE_SRC}/pool/expert_stats.cpp)
+        ${STREAM_MOE_SRC}/pool/expert_stats.cpp
+        ${STREAM_MOE_SRC}/pool/ple_cache.cpp)
     # Async DIO backend by platform: IOCP (Windows) vs io_uring/io_submit/pread (POSIX).
     if(WIN32)
         target_sources(llama PRIVATE ${STREAM_MOE_SRC}/io/async_dio_win.cpp)

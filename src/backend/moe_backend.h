@@ -33,6 +33,16 @@ ggml_backend_buffer_type_t stream_moe_create_expert_buft();
 // its tensor_info read and route_b fills the tensor from dense.srcs segments.
 ggml_backend_buffer_type_t stream_moe_create_dense_buft();
 
+// Virtual weight buft for PLE / Engram row tables (per_layer_token_embd.weight).
+// Allocates 0 real bytes; GGML_OP_GET_ROWS is served by the bound ple_cache.
+class ple_cache;
+ggml_backend_buffer_type_t stream_moe_create_ple_buft();
+void stream_moe_backend_bind_ple_cache(ggml_backend_buffer_type_t buft, ple_cache* cache);
+bool stream_moe_is_ple_buft(ggml_backend_buffer_type_t buft);
+bool stream_moe_is_ple_node(const ggml_tensor* op);
+enum ggml_status stream_moe_exec_ple_get_rows(ggml_tensor* op);
+void stream_moe_prefetch_ple_nodes(const ggml_cgraph* cgraph);
+
 // Default (compute) buffer type for this backend: plain host memory for the
 // node outputs (cur/ids/dst) that other backends consume across splits.
 ggml_backend_buffer_type_t stream_moe_compute_buft();
