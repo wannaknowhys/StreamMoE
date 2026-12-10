@@ -309,6 +309,8 @@ function statsOf(t) {
         gen_n: t.predicted_n, gen_ms: t.predicted_ms, decode_tps: t.predicted_per_second,
         cache_n: t.cache_n,
         draft_n: t.draft_n, draft_n_accepted: t.draft_n_accepted,
+        draft_verif_steps: t.draft_verif_steps, draft_mean_len: t.draft_mean_len,
+        draft_hits: t.draft_hits, draft_acc_per_pos: t.draft_acc_per_pos,
     };
 }
 
@@ -486,7 +488,7 @@ async function runOne(run, port, healthTimeout, txtFile = null) {
         const t0 = Date.now();
         while (!exited && Date.now() - t0 < 15000) await sleep(200);
         if (!exited) { try { child.kill(); } catch (_) {} }
-        const profLines = log.split(/\r?\n/).filter(l => /stream_moe:|drafted|accept|eval time/i.test(l));
+        const profLines = log.split(/\r?\n/).filter(l => /stream_moe:|drafted|draft hits|accept|eval time/i.test(l));
         if (profLines.length) writeTxt("\n--- [stream_moe profiles] ---\n" + profLines.join("\n") + "\n");
         const last = records[records.length - 1];
         if (last) {

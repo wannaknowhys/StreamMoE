@@ -647,8 +647,36 @@ index bf14ad6f2..5c87b7750 100644
  
      const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
  
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index f033ce8d6..141a4fb58 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -164,6 +164,9 @@ json server_slot_stats::to_json() const {
+     if (n_draft_tokens > 0) {
+         base["draft_n"]          = n_draft_tokens;
+         base["draft_n_accepted"] = n_draft_accepted;
++#ifdef STREAM_MOE_ROUTE_B
++#include "stmoe_routeb_slot_stats_json.frag"
++#endif
+     }
+ 
+     return base;
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index f75796024..b82e4b590 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -459,6 +459,9 @@ struct server_slot_stats {
+     uint64_t n_draft_tokens      = 0;
+     uint64_t n_draft_accepted    = 0;
+     uint64_t n_draft_verif_steps = 0;
++#ifdef STREAM_MOE_ROUTE_B
++#include "stmoe_routeb_slot_stats_fields.frag"
++#endif
+ 
+     // these are absolute timestamps (in us)
+     // note: must be signed - they are subtracted before the later ones are set
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 65a1077ad..277f13789 100644
+index 65a1077ad..59dc3d60e 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -24,6 +24,9 @@
@@ -693,6 +721,16 @@ index 65a1077ad..277f13789 100644
          const bool has_mmproj = !params.mmproj.path.empty();
          const bool has_draft = params.speculative.has_dft();
          const bool spec_mtp = std::find(params_base.speculative.types.begin(),
+@@ -5010,6 +5023,9 @@ private:
+             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
+                 n_accepted_per_pos[i]++;
+             }
++#ifdef STREAM_MOE_ROUTE_B
++#include "stmoe_routeb_slot_stats_sync.frag"
++#endif
+ 
+             // add accepted tokens to the prompt
+             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
 index 4adb45bd5..ecd7e0908 100644
 --- a/tools/server/server.cpp
