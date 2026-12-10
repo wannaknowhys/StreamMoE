@@ -395,12 +395,13 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
         int oi = 1;
         if (ple_cache_spec && *ple_cache_spec) {
             size_t ple_bytes = 0;
+            bool ple_enabled = false;
             std::string ple_err;
-            if (!parse_ple_cache_spec(ple_cache_spec, ple_bytes, ple_err)) {
+            if (!parse_ple_cache_spec(ple_cache_spec, ple_bytes, ple_enabled, ple_err)) {
                 std::fprintf(stderr, "route B: %s\n", ple_err.c_str());
                 return nullptr;
             }
-            if (ple_bytes > 0) {
+            if (ple_enabled) {
                 const dense_tensor_t* ple_dt = nullptr;
                 for (const auto& dt : m.dense) {
                     if (dt.name == "per_layer_token_embd.weight") { ple_dt = &dt; break; }
@@ -776,19 +777,26 @@ size_t route_b_format_perf_delta(char* buf, size_t buf_sz) {
         const double ph_pct = 100.0 * static_cast<double>(d_phit2) / static_cast<double>(d_plook);
         const double p_mb   = static_cast<double>(d_pbytes) / (1024.0 * 1024.0);
         const double p_ms   = static_cast<double>(d_pns) / 1e6;
-        int pw = std::snprintf(
-            buf + used, buf_sz - used,
-            " | ple: hits=%.1f%% (%llu/%llu) miss=%llu dio=%llu (%.2fMB, %.1fms) fill=%llu/%llu (%.1f/%.0fMB)",
-            ph_pct,
-            static_cast<unsigned long long>(d_phit2),
-            static_cast<unsigned long long>(d_plook),
-            static_cast<unsigned long long>(d_pmiss),
-            static_cast<unsigned long long>(d_preads),
-            p_mb, p_ms,
-            static_cast<unsigned long long>(ple_used),
-            static_cast<unsigned long long>(ple_cap),
-            static_cast<double>(ple_alloc) / (1024.0 * 1024.0),
-            static_cast<double>(ple_budget) / (1024.0 * 1024.0));
+        int pw = (ple_budget == 0)
+            ? std::snprintf(
+                buf + used, buf_sz - used,
+                " | ple: direct rows=%llu dio=%llu (%.2fMB, %.1fms)",
+                static_cast<unsigned long long>(d_plook),
+                static_cast<unsigned long long>(d_preads),
+                p_mb, p_ms)
+            : std::snprintf(
+                buf + used, buf_sz - used,
+                " | ple: hits=%.1f%% (%llu/%llu) miss=%llu dio=%llu (%.2fMB, %.1fms) fill=%llu/%llu (%.1f/%.0fMB)",
+                ph_pct,
+                static_cast<unsigned long long>(d_phit2),
+                static_cast<unsigned long long>(d_plook),
+                static_cast<unsigned long long>(d_pmiss),
+                static_cast<unsigned long long>(d_preads),
+                p_mb, p_ms,
+                static_cast<unsigned long long>(ple_used),
+                static_cast<unsigned long long>(ple_cap),
+                static_cast<double>(ple_alloc) / (1024.0 * 1024.0),
+                static_cast<double>(ple_budget) / (1024.0 * 1024.0));
         if (pw > 0) used = std::min(buf_sz - 1, used + static_cast<size_t>(pw));
     }
     return used;

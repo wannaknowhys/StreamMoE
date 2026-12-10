@@ -46,9 +46,10 @@ struct ple_cache_stats_t {
     uint64_t budget_bytes    = 0;
 };
 
-// Parse "--ple-cache <SPEC>" (e.g. "RAM:2048", "CPU:4096", or "2048" in MiB).
-// Returns false if invalid; sets out_bytes = 0 for empty spec (disabled).
-bool parse_ple_cache_spec(const char* spec, size_t& out_bytes, std::string& err);
+// Parse "--ple-cache <SPEC>" (e.g. "RAM:2048", "RAM:0", "direct", or "2048" in MiB).
+// Returns false if invalid. Empty spec sets out_enabled = false.
+// "direct", "none", or size 0 sets out_enabled = true, out_bytes = 0 (zero-cache DIO).
+bool parse_ple_cache_spec(const char* spec, size_t& out_bytes, bool& out_enabled, std::string& err);
 
 class ple_cache {
 public:
@@ -155,12 +156,16 @@ private:
     // Coalesced Direct I/O fetch of unique missing row IDs into cache slots.
     bool fetch_missing_rows(const std::vector<uint32_t>& missing);
 
+    // Zero-cache direct-read path (--ple-cache direct / RAM:0).
+    enum ggml_status exec_get_rows_direct(ggml_tensor* dst);
+
     // Ensure scratch staging buffer is at least `bytes` (4KB aligned).
     bool ensure_staging(size_t bytes);
 
     mutable std::mutex mutex_;
 
     ple_cache_config_t cfg_;
+    bool               direct_mode_     = false;
     size_t             row_bytes_       = 0;
     size_t             slot_stride_     = 0;
     size_t             max_slots_       = 0;

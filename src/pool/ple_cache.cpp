@@ -10,8 +10,9 @@
 
 namespace stream_moe {
 
-bool parse_ple_cache_spec(const char* spec, size_t& out_bytes, std::string& err) {
+bool parse_ple_cache_spec(const char* spec, size_t& out_bytes, bool& out_enabled, std::string& err) {
     out_bytes = 0;
+    out_enabled = false;
     err.clear();
     if (!spec || !*spec) return true;
 
@@ -20,28 +21,37 @@ bool parse_ple_cache_spec(const char* spec, size_t& out_bytes, std::string& err)
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
     if (s.empty()) return true;
 
+    std::string upper = s;
+    for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (upper == "DIRECT" || upper == "NONE") {
+        out_enabled = true;
+        out_bytes = 0;
+        return true;
+    }
+
     std::string num_str = s;
     const size_t colon = s.find(':');
     if (colon != std::string::npos) {
         std::string dev = s.substr(0, colon);
         for (char& c : dev) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         if (dev != "RAM" && dev != "CPU") {
-            err = "unsupported --ple-cache device '" + s.substr(0, colon) + "' (expected RAM:<MB>)";
+            err = "unsupported --ple-cache device '" + s.substr(0, colon) + "' (expected RAM:<MB> or direct)";
             return false;
         }
         num_str = s.substr(colon + 1);
     }
 
     if (num_str.empty()) {
-        err = "missing size in --ple-cache '" + s + "' (expected RAM:<MB>)";
+        err = "missing size in --ple-cache '" + s + "' (expected RAM:<MB> or direct)";
         return false;
     }
     char* endp = nullptr;
     const unsigned long long mb = std::strtoull(num_str.c_str(), &endp, 10);
-    if (!endp || *endp != '\0' || mb == 0) {
-        err = "invalid --ple-cache size '" + s + "' (expected positive MiB, e.g. RAM:2048)";
+    if (!endp || *endp != '\0') {
+        err = "invalid --ple-cache size '" + s + "' (expected MiB >= 0 or direct, e.g. RAM:2048, RAM:0, direct)";
         return false;
     }
+    out_enabled = true;
     out_bytes = static_cast<size_t>(mb) * 1024ull * 1024ull;
     return true;
 }
@@ -105,7 +115,7 @@ bool ple_cache::grow_one_chunk() {
 }
 
 bool ple_cache::init(const ple_cache_config_t& cfg) {
-    if (cfg.budget_bytes == 0 || cfg.n_rows == 0 || cfg.ne0 <= 0 || cfg.row_bytes == 0 ||
+    if (cfg.n_rows == 0 || cfg.ne0 <= 0 || cfg.row_bytes == 0 ||
         cfg.srcs.empty() || cfg.shard_paths.empty()) {
         LOG_ERROR("ple_cache: invalid config (budget=" << cfg.budget_bytes
                   << " n_rows=" << cfg.n_rows << " row_bytes=" << cfg.row_bytes << ")");
@@ -115,6 +125,41 @@ bool ple_cache::init(const ple_cache_config_t& cfg) {
     cfg_ = cfg;
     row_bytes_ = cfg.row_bytes;
     slot_stride_ = (row_bytes_ + 7u) & ~size_t(7u);
+    direct_mode_ = (cfg.budget_bytes == 0);
+
+    if (direct_mode_) {
+        max_slots_ = 0;
+        max_table_cap_ = 0;
+        allocated_slots_ = 0;
+        used_slots_ = 0;
+        allocated_bytes_.store(0, std::memory_order_relaxed);
+
+        dio_ = async_dio_engine::create(64);
+        if (!dio_) {
+            LOG_ERROR("ple_cache: failed to create async_dio_engine");
+            return false;
+        }
+        shards_.reserve(cfg_.shard_paths.size());
+        for (const auto& path : cfg_.shard_paths) {
+            dio_file_t* f = dio_->open_file(path);
+            if (!f) {
+                LOG_ERROR("ple_cache: failed to open shard '" << path << "'");
+                return false;
+            }
+            shards_.push_back(f);
+        }
+        if (!ensure_staging(2u * 1024u * 1024u)) {
+            LOG_ERROR("ple_cache: failed to allocate DIO staging buffer");
+            return false;
+        }
+        const bool direct_ok = !shards_.empty() && shards_[0] && shards_[0]->is_direct;
+        std::fprintf(stderr,
+                     "route B: PLE cache active (direct-read, zero-cache + %.1f MiB staging, %llu rows, row=%zu B, type=%s, direct_io=%s)\n",
+                     static_cast<double>(staging_bytes_) / (1024.0 * 1024.0),
+                     static_cast<unsigned long long>(cfg_.n_rows),
+                     row_bytes_, ggml_type_name(cfg_.type), direct_ok ? "on" : "buffered");
+        return true;
+    }
 
     // Solve strictly for the maximum (max_slots_, max_table_cap_) whose worst-case
     // full-capacity footprint (payload + 16B meta + power-of-2 hash table at <= 0.70
@@ -576,7 +621,7 @@ bool ple_cache::fetch_missing_rows(const std::vector<uint32_t>& missing) {
 }
 
 bool ple_cache::prefetch_rows(const int32_t* ids, size_t n_ids) {
-    if (!ids || n_ids == 0) return true;
+    if (!ids || n_ids == 0 || direct_mode_) return true;
     std::lock_guard<std::mutex> lk(mutex_);
     ++cur_epoch_;
 
@@ -609,6 +654,9 @@ enum ggml_status ple_cache::exec_get_rows(ggml_tensor* dst) {
     const size_t n_ids = static_cast<size_t>(ggml_nelements(src1));
     if (ne0 != cfg_.ne0 || n_ids == 0) {
         return GGML_STATUS_SUCCESS;
+    }
+    if (direct_mode_) {
+        return exec_get_rows_direct(dst);
     }
 
     std::lock_guard<std::mutex> lk(mutex_);
@@ -695,6 +743,194 @@ enum ggml_status ple_cache::exec_get_rows(ggml_tensor* dst) {
         age_decay_all();
     }
 
+    return GGML_STATUS_SUCCESS;
+}
+
+enum ggml_status ple_cache::exec_get_rows_direct(ggml_tensor* dst) {
+    const ggml_tensor* src0 = dst->src[0];
+    const ggml_tensor* src1 = dst->src[1];
+    const int64_t ne0 = src0->ne[0];
+    const size_t n_ids = static_cast<size_t>(ggml_nelements(src1));
+
+    std::lock_guard<std::mutex> lk(mutex_);
+    const auto t0 = std::chrono::steady_clock::now();
+
+    tmp_ids_.resize(n_ids);
+    ggml_backend_tensor_get(src1, tmp_ids_.data(), 0, n_ids * sizeof(int32_t));
+
+    struct direct_item_t {
+        uint32_t shard_idx;
+        uint64_t file_off;
+        size_t   out_idx;
+    };
+    std::vector<direct_item_t> items;
+    items.reserve(n_ids);
+    for (size_t i = 0; i < n_ids; ++i) {
+        const int32_t raw_id = tmp_ids_[i];
+        if (raw_id < 0 || static_cast<uint64_t>(raw_id) >= cfg_.n_rows) {
+            LOG_ERROR("ple_cache: out-of-range row_id=" << raw_id << " (n_rows=" << cfg_.n_rows << ")");
+            return GGML_STATUS_FAILED;
+        }
+        row_loc_t loc;
+        if (!locate_row(static_cast<uint32_t>(raw_id), loc)) {
+            LOG_ERROR("ple_cache: row_id " << raw_id << " out of tensor segment bounds");
+            return GGML_STATUS_FAILED;
+        }
+        items.push_back({ loc.shard_idx, loc.file_off, i });
+    }
+
+    std::sort(items.begin(), items.end(), [](const direct_item_t& a, const direct_item_t& b) {
+        if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
+        if (a.file_off  != b.file_off)  return a.file_off  < b.file_off;
+        return a.out_idx < b.out_idx;
+    });
+
+    constexpr uint64_t kAlign   = 4096ull;
+    constexpr uint64_t kMaxGap  = 4096ull;
+    constexpr uint64_t kMaxSpan = 256ull * 1024ull;
+
+    struct span_t {
+        uint32_t shard_idx;
+        uint64_t aligned_off;
+        uint64_t aligned_len;
+        size_t   first_item;
+        size_t   item_count;
+    };
+    std::vector<span_t> spans;
+    spans.reserve(items.size());
+
+    size_t i = 0;
+    while (i < items.size()) {
+        const uint32_t sh = items[i].shard_idx;
+        const uint64_t start_aligned = items[i].file_off & ~(kAlign - 1ull);
+        uint64_t end_aligned = (items[i].file_off + row_bytes_ + kAlign - 1ull) & ~(kAlign - 1ull);
+        size_t j = i + 1;
+        while (j < items.size() && items[j].shard_idx == sh) {
+            const uint64_t next_start = items[j].file_off & ~(kAlign - 1ull);
+            const uint64_t next_end = (items[j].file_off + row_bytes_ + kAlign - 1ull) & ~(kAlign - 1ull);
+            if (next_start <= end_aligned + kMaxGap && (next_end - start_aligned) <= kMaxSpan) {
+                if (next_end > end_aligned) end_aligned = next_end;
+                ++j;
+            } else {
+                break;
+            }
+        }
+        spans.push_back({ sh, start_aligned, end_aligned - start_aligned, i, j - i });
+        i = j;
+    }
+
+    const bool out_f32 = (dst->type == GGML_TYPE_F32);
+    const bool out_raw = (!out_f32 && dst->type == src0->type);
+    if (!out_f32 && !out_raw) {
+        LOG_ERROR("ple_cache: unsupported dst type " << ggml_type_name(dst->type));
+        return GGML_STATUS_FAILED;
+    }
+    const ggml_type_traits* traits = out_f32 ? ggml_get_type_traits(src0->type) : nullptr;
+    if (out_f32 && src0->type != GGML_TYPE_F32 && (!traits || !traits->to_float)) {
+        LOG_ERROR("ple_cache: unsupported dequant type " << ggml_type_name(src0->type));
+        return GGML_STATUS_FAILED;
+    }
+
+    std::vector<uint8_t> raw_out;
+    if (out_f32) {
+        tmp_out_f32_.resize(n_ids * static_cast<size_t>(ne0));
+    } else {
+        raw_out.resize(n_ids * row_bytes_);
+    }
+
+    constexpr size_t kWaveMax = 64;
+    std::vector<aio_req_t>  reqs;
+    std::vector<aio_req_t*> done(kWaveMax, nullptr);
+    std::vector<size_t>     span_buf_off;
+
+    size_t s_idx = 0;
+    uint64_t total_reads = 0;
+    uint64_t total_bytes = 0;
+
+    while (s_idx < spans.size()) {
+        const size_t wave_n = std::min(kWaveMax, spans.size() - s_idx);
+        size_t wave_bytes = 0;
+        span_buf_off.resize(wave_n);
+        for (size_t w = 0; w < wave_n; ++w) {
+            span_buf_off[w] = wave_bytes;
+            wave_bytes += static_cast<size_t>(spans[s_idx + w].aligned_len);
+        }
+        if (!ensure_staging(wave_bytes)) {
+            LOG_ERROR("ple_cache: staging buffer resize failed for " << wave_bytes << " bytes");
+            return GGML_STATUS_FAILED;
+        }
+
+        reqs.assign(wave_n, aio_req_t{});
+        for (size_t w = 0; w < wave_n; ++w) {
+            const span_t& sp = spans[s_idx + w];
+            reqs[w].file        = shards_[sp.shard_idx];
+            reqs[w].file_offset = sp.aligned_off;
+            reqs[w].aligned_buf = staging_ + span_buf_off[w];
+            reqs[w].aligned_len = static_cast<uint32_t>(sp.aligned_len);
+            reqs[w].user_data   = reinterpret_cast<void*>(w);
+        }
+
+        const int32_t submitted = dio_->submit_batch(reqs.data(), static_cast<uint32_t>(wave_n));
+        if (submitted != static_cast<int32_t>(wave_n)) {
+            LOG_ERROR("ple_cache: DIO submit_batch returned " << submitted << " expected " << wave_n);
+            return GGML_STATUS_FAILED;
+        }
+
+        size_t completed = 0;
+        while (completed < wave_n) {
+            const uint32_t rem = static_cast<uint32_t>(wave_n - completed);
+            const uint32_t got = dio_->wait_events(done.data(), rem, 1u, 0xFFFFFFFFu);
+            if (got == 0) {
+                LOG_ERROR("ple_cache: DIO wait_events returned 0");
+                return GGML_STATUS_FAILED;
+            }
+            for (uint32_t e = 0; e < got; ++e) {
+                if (!done[e] || done[e]->error_code != 0) {
+                    LOG_ERROR("ple_cache: DIO read error code=" << (done[e] ? done[e]->error_code : -1));
+                    return GGML_STATUS_FAILED;
+                }
+            }
+            completed += static_cast<size_t>(got);
+        }
+
+        total_reads += wave_n;
+        total_bytes += wave_bytes;
+
+        for (size_t w = 0; w < wave_n; ++w) {
+            const span_t& sp = spans[s_idx + w];
+            const uint8_t* base = staging_ + span_buf_off[w];
+            for (size_t k = 0; k < sp.item_count; ++k) {
+                const direct_item_t& it = items[sp.first_item + k];
+                const uint8_t* raw = base + static_cast<size_t>(it.file_off - sp.aligned_off);
+                if (out_f32) {
+                    float* out_row = tmp_out_f32_.data() + it.out_idx * static_cast<size_t>(ne0);
+                    if (src0->type == GGML_TYPE_F32) {
+                        std::memcpy(out_row, raw, static_cast<size_t>(ne0) * sizeof(float));
+                    } else {
+                        traits->to_float(raw, out_row, ne0);
+                    }
+                } else {
+                    std::memcpy(raw_out.data() + it.out_idx * row_bytes_, raw, row_bytes_);
+                }
+            }
+        }
+        s_idx += wave_n;
+    }
+
+    if (out_f32) {
+        ggml_backend_tensor_set(dst, tmp_out_f32_.data(), 0, tmp_out_f32_.size() * sizeof(float));
+    } else {
+        ggml_backend_tensor_set(dst, raw_out.data(), 0, raw_out.size());
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    const uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+    total_lookups_.fetch_add(n_ids, std::memory_order_relaxed);
+    cache_misses_.fetch_add(n_ids, std::memory_order_relaxed);
+    dio_reads_.fetch_add(total_reads, std::memory_order_relaxed);
+    dio_bytes_.fetch_add(total_bytes, std::memory_order_relaxed);
+    dio_ns_.fetch_add(ns, std::memory_order_relaxed);
     return GGML_STATUS_SUCCESS;
 }
 
