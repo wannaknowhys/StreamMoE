@@ -2641,18 +2641,22 @@ void expert_scheduler::unpin(const expert_handle_t& h) {
 
 // ---- global scheduler thread (multi-level cache controller) ----------------
 
+static std::atomic<bool> g_global_sched_alive{false};
+
 global_expert_scheduler& global_expert_scheduler::instance() {
     static global_expert_scheduler g;
     return g;
 }
 
 global_expert_scheduler::~global_expert_scheduler() {
+    g_global_sched_alive.store(false, std::memory_order_release);
     { std::lock_guard<std::mutex> lk(mtx_); running_.store(false, std::memory_order_release); }
     notify_work();
     if (worker_.joinable()) worker_.join();
 }
 
 void global_expert_scheduler::register_scheduler(expert_scheduler* s) {
+    g_global_sched_alive.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lk(mtx_);
     schedulers_.push_back(s);
     // One worker for the process lifetime: started on first registration and
@@ -2666,6 +2670,7 @@ void global_expert_scheduler::register_scheduler(expert_scheduler* s) {
 }
 
 void global_expert_scheduler::unregister_scheduler(expert_scheduler* s) {
+    if (!g_global_sched_alive.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(mtx_);
     schedulers_.erase(std::remove(schedulers_.begin(), schedulers_.end(), s), schedulers_.end());
     // worker keeps running (idle when no pools are registered) until process exit.

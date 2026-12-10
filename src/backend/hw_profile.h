@@ -4,6 +4,7 @@
 // Persisted under ~/.stream_moe/hw_profile.json (model-agnostic, shared across models).
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -61,6 +62,7 @@ public:
     }
 
     void load_once() {
+        if (!alive_flag().load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lk(mtx_);
         if (loaded_) return;
         loaded_ = true;
@@ -69,6 +71,7 @@ public:
     }
 
     void flush() {
+        if (!alive_flag().load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lk(mtx_);
         if (!dirty_) return;
         if (path_.empty()) path_ = profile_path();
@@ -221,7 +224,28 @@ public:
     }
 
 private:
-    hw_profile_store() = default;
+    static std::atomic<bool>& alive_flag() {
+        static std::atomic<bool> alive{false};
+        return alive;
+    }
+
+    hw_profile_store() {
+        alive_flag().store(true, std::memory_order_release);
+    }
+
+    ~hw_profile_store() {
+        // Flush before clearing alive_flag so profiles are persisted even if
+        // atexit destroys hw_profile_store before g_pools / expert_scheduler.
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (dirty_) {
+                if (path_.empty()) path_ = profile_path();
+                save_unlocked();
+                dirty_ = false;
+            }
+        }
+        alive_flag().store(false, std::memory_order_release);
+    }
 
     static bool is_cpu_name(const std::string& dev) {
         return dev == "CPU" || dev == "RAM" || dev.rfind("CPU", 0) == 0;
