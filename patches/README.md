@@ -36,6 +36,7 @@
   - `src/llama-context.cpp` / `src/llama-context.h`（route-b 5 锚点 + prefill 导出 10 锚点）
   - `src/llama-kv-cache.cpp` / `src/llama-kv-cache-dsv4.cpp` / `src/llama-memory-recurrent.cpp`
 - `src/models/dflash.cpp` / `src/models/gemma4.cpp`（DSpark / Gemma4 兼容修复）
+- `ggml/src/ggml-alloc.c`（`ggml_gallocr_needs_realloc` 补齐 `graph->leafs` 尺寸校验，修复 Qwen4 QSA `kpool` 扩容导致 MTP leaf 缓冲越界覆写）
 - `ggml/src/ggml-backend.cpp`（未引用 leaf 回退 CPU）
 - `ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp` / `soft_max_large3.comp`（归约 bug 修复）
 - **基线验真（2026-12-09）**：干净 worktree `f280b2698` 按序 apply 三份 patch，全部 31 个改动文件与工作区逐字节一致（0 diff）。 / `src/llama-kv-cache.h`（prefill `get_v_storage` 锚点）
