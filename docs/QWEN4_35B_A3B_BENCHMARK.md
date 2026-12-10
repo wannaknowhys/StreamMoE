@@ -172,3 +172,30 @@ llama-server.exe -m N:\AI_LLM\Qwen4-35B-A3B\UD-Q4_K_XL\Qwen4-35B-A3B-UD-Q4_K_XL-
    - **以 KV 换取更大 `CUDA0` 专家池**：例如 Qwen4 释放 `~1.8–2.1 GiB` 显存后可将专家池从 `9216` 扩至 `11264`，8K/32K 下 Decode 步延迟仅增加 `+0.5% / +5.5%`，8K 实际解码吞吐（`19.49 t/s`）甚至反超 `9216` 下的 `KV:CUDA0`（`17.59 t/s`）。
    - **Dense 权重极占显存的模型（如 DeepSeek-V4-Flash `14 GB` dense）**：长上下文时显存无法同时容纳 dense 与全部压缩 KV，必须将长增长部分卸到 `KV:RAM`。
 3. **整体评价**：`KV:RAM` 的性能代价（Prefill 约 `-16%~-22%`，Decode 约 `-11%~-19%`；若把省下的显存补给专家池，Decode 几乎无损）**完全在可接受范围内**，且在 P100 上 `KV:RAM (q8_0)` 还能规避 CUDA q8_0 的轻微精度偏差。
+
+## 7. `256K` 上下文窗口（`KV:RAM`）压测与 NIAH 召回验证
+
+使用可复用基准脚本 `benchmark/long_ctx_niah_bench.js`（从仓库 `src/` 与 `docs/` 拼接精确 token 长度干草堆，在头 10%、中 50%、尾 90% 嵌入 3 组 Codename+Auth 探针），在 **`-c 262144`（256K 分配）**、`--dense-placement C1:CUDA0,C2:CUDA0,KV:RAM`、`-ctk q8_0 -ctv q8_0 --ple-cache direct --spec-type draft-mtp` 下实测：
+
+### 7.1 `CUDA0` 专家池上限边界（`256K` + `draft-mtp`）
+- `CUDA0:11264`：在 `256K` 下触发 **`CUDA error: out of memory`**。原因：MTP 1 层 F16 草稿 KV+Indexer 在 `256K` 下膨胀至 `640 MiB`（128K 为 `320 MiB`），叠加计算缓冲后超出 `11264` 剩余的 `1,276 MiB` 空闲显存。
+- **`CUDA0:10240,RAM:8192`（稳定上限）**：`256K` + `draft-mtp` 全程稳定，`pin` 命中率保持 `93.5%`，峰值显存 `15,299–15,355 MiB`（剩余 **`933–989 MiB`** 安全缓冲）。
+
+### 7.2 `256K` 分配下冷启动吞吐、内存与 NIAH 召回实测
+
+| 测试模式 | 目标上下文 | 实测 Prompt | Prefill 速度（耗时） | MTP Decode | MTP 接受率 / 步长 | `pin` 命中率 | 峰值 VRAM（剩余） | 进程 RAM WS | NIAH 召回 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `/completion`（吞吐压测） | **8K** | `8,128` | `73.12 t/s` (`111.2s`) | **`24.35 t/s`** | — | — | `15,325 MiB` (`963 MiB`) | `14,102.3 MiB` | `4/6`（无 chat 模板续写代码） |
+| `/completion`（吞吐压测） | **32K** | `32,700` | **`78.14 t/s`** (`418.5s`) | **`19.28 t/s`** | `67.02%` (`mean=2.97`) | `93.7%` (`CUDA0 56.6%`) | `15,331 MiB` (`957 MiB`) | `14,557.1 MiB` | `2/6`（无 chat 模板续写代码） |
+| `/completion`（吞吐压测） | **64K** | `65,469` | **`75.00 t/s`** (`872.9s`) | **`16.46 t/s`** | `64.58%` (`mean=2.94`) | `93.5%` (`CUDA0 55.7%`) | `15,355 MiB` (`933 MiB`) | `15,376.3 MiB` | `0/6`（无 chat 模板续写代码） |
+| `/v1/chat/completions`（NIAH） | **8K** | `8,150` | `68.44 t/s` (`119.1s`) | **`24.44 t/s`** | — | — | `15,299 MiB` (`989 MiB`) | `14,156.7 MiB` | **`6/6`（100% 通过）** |
+| `/v1/chat/completions`（NIAH） | **16K** | `16,339` | `72.80 t/s` (`224.4s`) | **`25.08 t/s`** | — | — | `15,299 MiB` (`989 MiB`) | `14,604.5 MiB` | **`6/6`（100% 通过）** |
+| `/v1/chat/completions`（NIAH） | **256K（满窗）** | **`261,901`** | **`54.65 t/s`** (`4,792.4s`, `79.9m`) | **`14.48 t/s`** | `94.44%` (`mean=3.83`, `[1,0,0,17]`) | `93.7%` (`CUDA0 53.7%`) | `15,607 MiB` (`681 MiB`) | `15,226.2 MiB` | **`6/6`（100% 通过）** |
+
+### 7.3 `256K` 满窗实测要点
+1. **满窗 261,901 tokens 100% 召回**：头部（~26K）、中部（~131K）、尾部（~236K）三组随机 Codename + Auth 全部逐字符精确提取（`6/6`，`truncated = 0`），验证 `C1:CUDA0 + KV:RAM`（`q8_0`）+ DeltaNet 循环态留 `CUDA0` + MTP 投机解码在 `256K` 满载下全链路数值与语义完全正确。
+2. **吞吐与资源完全可控**：整段 256K 冷填充均速 **`54.65 t/s`**（耗时 `79.9` 分钟），满窗后 MTP Decode 仍保持 **`14.48 t/s`**（单步验证 `264.8 ms`），`graphs reused = 17`、`graph reallocs = 0 / 0`，`pin` 命中率 `93.7%`（`pref = 56.9%`）。
+3. **显存与内存水位极稳**：峰值 VRAM 仅 **`15,607 MiB`**（仍余 `681 MiB` 安全裕量），进程 RAM WorkingSet 仅 **`15,226.2 MiB`（`14.87 GiB`）**。复现命令：
+```bash
+node benchmark/long_ctx_niah_bench.js --model N:/AI_LLM/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --ctx 262144 --tiers 262144 --dense-placement C1:CUDA0,C2:CUDA0,KV:RAM --expert-pools CUDA0:10240,RAM:8192
+```
