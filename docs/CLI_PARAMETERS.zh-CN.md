@@ -17,7 +17,7 @@ StreamMoE Route B 采用正交的 **`[作用域] × [资源维度]`** 命名体�
 | 资源维度 | 主模型 | 草稿模型 | 格式 | 语义 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Route B 总开关** | `--expert-backend` | *(共用)* | flag | 启用 StreamMoE Route B 后端（指定 `--expert-pools` 时自动启用） |
-| **Dense + KV 放置** | `--dense-placement` | `--draft-dense-placement` | `C1:<dev>,C2:<dev>[,KV:<dev>]` | `C1` = 逐层 dense 权重；`C2`（别名 `GLOBAL`）= 输出与词嵌入 dense 权重；`KV` = KV Cache（省略时默认跟随 `C1`）。`<dev>` = `RAM` \| `CPU` \| `Vulkan0` \| `CUDA0` \| ... 留空 = 全部在 CPU |
+| **Dense + KV 放置** | `--dense-placement` | `--draft-dense-placement` | `C1:<dev>,C2:<dev>[,KV:<dev>]` | `C1` = 逐层 dense 权重；`C2`（别名 `GLOBAL`）= 输出与词嵌入 dense 权重；`KV` = 随 `n_ctx` 增长的 O(`n_ctx`) 长缓存（全注意力 KV、`swa_full`、DSV4 `csa`/`hca`/`lid`，省略时默认跟随 `C1`）；小尺寸固定 O(1) 状态（DeltaNet/SSM 递归状态、非全量 SWA KV、DSV4 `comp_state`）始终跟随 `C1`。`<dev>` = `RAM` \| `CPU` \| `Vulkan0` \| `CUDA0` \| ... 留空 = 全部在 CPU |
 | **MoE 专家池** | `--expert-pools` | `--draft-expert-pools` | `<DEV>:<MB>[,...]` | 多层专家常驻池（如 `RAM:71680,Vulkan0:5120`）。`0` = 自动（主模型 RAM 为可用内存 75%；草稿 RAM 为全常驻不驱逐） |
 | **多分片文件** | `--expert-files` | — | `path1;path2;...` | 分号分隔的额外 v2/v3-chunk 分片文件（软 RAID0） |
 

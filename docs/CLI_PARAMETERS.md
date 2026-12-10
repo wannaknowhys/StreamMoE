@@ -17,7 +17,7 @@ StreamMoE uses an orthogonal **`[scope] x [resource]`** CLI design for Route B p
 | Resource Dimension | Main Model | Draft Model | Format | Semantics |
 | :--- | :--- | :--- | :--- | :--- |
 | **Route B Opt-in** | `--expert-backend` | *(shared)* | flag | Enables StreamMoE Route B backend (also auto-enabled when `--expert-pools` is specified). |
-| **Dense + KV Placement** | `--dense-placement` | `--draft-dense-placement` | `C1:<dev>,C2:<dev>[,KV:<dev>]` | `C1` = per-layer dense weights; `C2` (alias `GLOBAL`) = output & embedding dense weights; `KV` = KV cache (defaults to `C1` when omitted). `<dev>` = `RAM` \| `CPU` \| `Vulkan0` \| `CUDA0` \| ... Empty = all dense on CPU. |
+| **Dense + KV Placement** | `--dense-placement` | `--draft-dense-placement` | `C1:<dev>,C2:<dev>[,KV:<dev>]` | `C1` = per-layer dense weights; `C2` (alias `GLOBAL`) = output & embedding dense weights; `KV` = long-growing O(`n_ctx`) KV caches (full-attention KV, `swa_full`, DSV4 `csa`/`hca`/`lid`; defaults to `C1` when omitted). Small fixed-size O(1) states (DeltaNet/SSM recurrent state, non-full SWA KV, DSV4 `comp_state`) always follow `C1`. `<dev>` = `RAM` \| `CPU` \| `Vulkan0` \| `CUDA0` \| ... Empty = all dense on CPU. |
 | **MoE Expert Pools** | `--expert-pools` | `--draft-expert-pools` | `<DEV>:<MB>[,...]` | Multi-tier expert residency pools (e.g. `RAM:71680,Vulkan0:5120`). `0` = auto (main RAM: 75% free RAM; draft RAM: full resident, no eviction). |
 | **Multi-file Shards** | `--expert-files` | — | `path1;path2;...` | Semicolon-separated extra v2/v3-chunk strip files beyond `-m` (soft-RAID0). |
 

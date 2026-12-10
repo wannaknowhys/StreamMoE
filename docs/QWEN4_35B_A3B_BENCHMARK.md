@@ -150,3 +150,25 @@ llama-server.exe -m N:\AI_LLM\Qwen4-35B-A3B\UD-Q4_K_XL\Qwen4-35B-A3B-UD-Q4_K_XL-
 | **32K**（`+25,092`） | `KV:RAM + CUDA0:11264` | `80.32 t/s` (`312.4s`, `-16.0%`) | `18.00 t/s` | `160.3 ms` (`+5.5%`) | `15,757 MiB` |
 | **64K**（`+33,284`） | `KV:CUDA0 + CUDA0:9216` | `86.38 t/s` (`385.3s`) | `17.01 t/s` | `155.6 ms` | `15,891 MiB` |
 | **64K**（`+33,284`） | `KV:RAM + CUDA0:9216` | `67.01 t/s` (`496.7s`, `-22.4%`) | `15.23 t/s` | `185.3 ms` (`+19.1%`) | `13,707 MiB` |
+
+### 6.4 `KV` 放置选择与影响评估（全模型通用策略）
+
+#### 策略规则：小固定跟 `C1`，长增长受 `KV:<dev>` 控制
+- **跟随 `C1`（O(1) 固定大小）**：DeltaNet/SSM 递归状态（`llama_memory_recurrent`）、非全量滑动窗口 SWA（`llama_kv_cache` 固定窗口）、DeepSeek V4 压缩滚动状态（`llama_dsv4_comp_state`）。
+- **受 `KV:<dev>` 控制（O(`n_ctx`) 长增长）**：全注意力 KV（`llama_kv_cache`）、`swa_full`、DeepSeek V4 `csa`/`hca`/`lid` 缓存；省略 `KV:` 时默认跟随 `C1`。
+
+#### 全模型通用化验证汇总（`C1:CUDA0 + KV:RAM`）
+| 模型 | 架构特性 | 实测缓冲放置 | 正确性与稳定性 | 吞吐影响（vs `KV:CUDA0`） |
+| :--- | :--- | :--- | :--- | :--- |
+| **Qwen4-35B-A3B** (`UD-Q4_K_XL`) | DeltaNet + Full Attn | RS (`63.09 MiB`) 留 `CUDA0`；Full KV 移至 `CPU` | 6K 3-Needle 100% 一致；`q8_0` 数值更近 `f16`；`reallocs=0/0` | Prefill `-16%~-22%`；同池 Decode `-12%~-19%`，腾显存扩池（`9G->11G`）后 Decode `+0.5%~+5.5%` |
+| **Gemma 4 26B-A4B** (`Q4_K_M`) | Hybrid SWA + Full Attn | SWA (`159.38 MiB` `q8_0`) 留 `CUDA0`；Full KV (`85 MiB`) 移至 `CPU` | `-fa on` 输出逐字符一致；`-fa off` (`f16`) 正常通过，`reallocs=0/0` | `-fa on` (`8K` 短测): `10.6 / 17.5 t/s` vs `10.2 / 17.8 t/s`（几乎无损） |
+| **DeepSeek-V4-Flash-0731** (`Q8_K_XL`) | SWA + CSA/HCA + Lightning Indexer | SWA (`32.25 MiB`) + `comp_state` (`11.64 MiB`) 留 `CUDA0`；`csa/hca/lid` (`57.5 MiB`) 移至 `CPU` | `LIGHTNING_INDEXER` + `TOP_K` + `CONCAT` + `FA` 在 CPU 正常执行，`reallocs=0/0` | `C1:CUDA0,C2:RAM`: `1.9 / 2.4 t/s` vs `2.2 / 2.8 t/s`（`-14%`） |
+| **OLMoE-1B-7B** (`Q4_K_M`) | 纯 Full Attn | Full KV 全移至 `CPU` | `-fa on` 与 `-fa off`（未融合 MHA）均正常生成 | `-fa on`: `28.4 / 77.8 t/s` vs `25.5 / 87.7 t/s`（Decode `-11%`） |
+
+#### 选型建议与总体结论（影响完全在可接受范围内）
+1. **默认推荐 `KV:CUDA0`（省略 `KV:`）**：当 `C1 + C2 + KV + 专家池` 显存余量充足时（如 Qwen4-35B-A3B 在 `128K` 下配 `CUDA0:8704`），`KV:CUDA0` 无跨设备激活中继开销，Prefill 快 `~16–22%`、Decode 延迟低 `~12–19%`。
+2. **建议切换 `KV:RAM` 的三种场景**：
+   - **超大上下文（`>128K` 至 `1M`）或多槽位并发**：避免 KV 撑爆 16 GB VRAM。
+   - **以 KV 换取更大 `CUDA0` 专家池**：例如 Qwen4 释放 `~1.8–2.1 GiB` 显存后可将专家池从 `9216` 扩至 `11264`，8K/32K 下 Decode 步延迟仅增加 `+0.5% / +5.5%`，8K 实际解码吞吐（`19.49 t/s`）甚至反超 `9216` 下的 `KV:CUDA0`（`17.59 t/s`）。
+   - **Dense 权重极占显存的模型（如 DeepSeek-V4-Flash `14 GB` dense）**：长上下文时显存无法同时容纳 dense 与全部压缩 KV，必须将长增长部分卸到 `KV:RAM`。
+3. **整体评价**：`KV:RAM` 的性能代价（Prefill 约 `-16%~-22%`，Decode 约 `-11%~-19%`；若把省下的显存补给专家池，Decode 几乎无损）**完全在可接受范围内**，且在 P100 上 `KV:RAM (q8_0)` 还能规避 CUDA q8_0 的轻微精度偏差。

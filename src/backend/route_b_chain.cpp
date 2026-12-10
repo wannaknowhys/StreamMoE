@@ -1541,18 +1541,98 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                             }
                         }
                     };
+                    auto try_reanchor_to_dev = [&](ggml_backend_dev_t ldev) {
+                        if (ldev && ldev != physical && ldev != ggml_backend_get_device(our_backend)) {
+                            const bool l_is_cpu = (ggml_backend_dev_type(ldev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+                            const char * lname = ggml_backend_dev_name(ldev);
+                            if ((l_is_cpu || (lname && route_b_device_backend(lname))) &&
+                                ggml_backend_dev_supports_op(ldev, nd)) {
+                                physical = ldev;
+                                g_node_physical[nd] = ldev;
+                            }
+                        }
+                    };
+                    auto leaf_dev_of = [&](const ggml_tensor * leaf) -> ggml_backend_dev_t {
+                        while (leaf && leaf->view_src) leaf = leaf->view_src;
+                        if (!leaf || leaf->op != GGML_OP_NONE || !leaf->buffer || !leaf->buffer->buft) return nullptr;
+                        ggml_backend_dev_t ldev = ggml_backend_buft_get_device(leaf->buffer->buft);
+                        return ldev ? ldev : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                    };
+                    auto unwrap_src = [&](const ggml_tensor * t) -> const ggml_tensor * {
+                        while (t && t->view_src) t = t->view_src;
+                        return t;
+                    };
+
                     if ((nd->op == GGML_OP_MUL_MAT || nd->op == GGML_OP_GET_ROWS) && !stream_moe_is_ple_node(nd)) {
                         try_reanchor_to_leaf(nd->src[0]);
+                        // Unfused MHA: MUL_MAT reading CONCAT/CONT KV-anchored tensors
+                        if (nd->op == GGML_OP_MUL_MAT) {
+                            const ggml_tensor * s0 = unwrap_src(nd->src[0]);
+                            if (s0 && (s0->op == GGML_OP_CONCAT || s0->op == GGML_OP_CONT)) {
+                                if (auto * sdev = route_b_op_physical(s0)) {
+                                    try_reanchor_to_dev(sdev);
+                                }
+                            }
+                        }
                     }
                     // Re-anchor in-place buffer writes (e.g. SET_ROWS/CPY into a RAM KV cache)
-                    // and FLASH_ATTN_EXT reading a pre-allocated KV buffer to the buffer's owning
-                    // device so C1:GPU + KV:RAM relays only small activations instead of KV cache.
+                    // and KV-consuming ops (FLASH_ATTN_EXT, LIGHTNING_INDEXER, CONCAT, unfused MHA)
+                    // to the KV buffer's owning device so C1:GPU + KV:RAM relays only small activations.
                     if (nd->view_src) {
                         try_reanchor_to_leaf(nd->view_src);
                     } else if (nd->op == GGML_OP_CPY) {
                         try_reanchor_to_leaf(nd->src[1]);
+                    } else if (nd->op == GGML_OP_LIGHTNING_INDEXER) {
+                        try_reanchor_to_leaf(nd->src[1]);
+                    } else if (nd->op == GGML_OP_TOP_K) {
+                        const ggml_tensor * s0 = unwrap_src(nd->src[0]);
+                        if (s0 && s0->op == GGML_OP_LIGHTNING_INDEXER) {
+                            if (auto * sdev = route_b_op_physical(s0)) {
+                                try_reanchor_to_dev(sdev);
+                            }
+                        }
+                    } else if (nd->op == GGML_OP_CONT) {
+                        if (auto * ldev = leaf_dev_of(nd->src[0])) {
+                            try_reanchor_to_dev(ldev);
+                        } else {
+                            const ggml_tensor * s0 = unwrap_src(nd->src[0]);
+                            if (s0 && s0->op == GGML_OP_TOP_K) {
+                                if (auto * sdev = route_b_op_physical(s0)) {
+                                    try_reanchor_to_dev(sdev);
+                                }
+                            }
+                        }
+                    } else if (nd->op == GGML_OP_CONCAT) {
+                        // Move CONCAT to the KV device when an operand is a pre-allocated KV leaf
+                        // (e.g. deepseek4 raw_k + csa_k/hca_k). Computed small gathers (e.g. deepseek41
+                        // gather=true) have op != NONE and remain on C1.
+                        ggml_backend_dev_t d0 = leaf_dev_of(nd->src[0]);
+                        ggml_backend_dev_t d1 = leaf_dev_of(nd->src[1]);
+                        if (d1 && d1 != physical) {
+                            if (!d0 || d0 == physical || ggml_nbytes(nd->src[1]) >= ggml_nbytes(nd->src[0])) {
+                                try_reanchor_to_dev(d1);
+                            }
+                        } else if (d0 && d0 != physical && (!d1 || ggml_nbytes(nd->src[0]) > ggml_nbytes(nd->src[1]))) {
+                            try_reanchor_to_dev(d0);
+                        }
                     } else if (nd->op == GGML_OP_FLASH_ATTN_EXT) {
                         try_reanchor_to_leaf(nd->src[1]);
+                        if (physical == (kv.first >= 0 && size_t(kv.first) < physical_layers.size() ? physical_layers[kv.first] : physical)) {
+                            const ggml_tensor * s1 = unwrap_src(nd->src[1]);
+                            if (s1 && s1->op == GGML_OP_CONCAT) {
+                                if (auto * sdev = route_b_op_physical(s1)) {
+                                    try_reanchor_to_dev(sdev);
+                                }
+                            }
+                        }
+                    } else if (nd->op == GGML_OP_SOFT_MAX) {
+                        // Unfused MHA: keep SOFT_MAX on the KV device when consuming a KV-anchored Q*K matmul
+                        const ggml_tensor * s0 = unwrap_src(nd->src[0]);
+                        if (s0 && s0->op == GGML_OP_MUL_MAT) {
+                            if (auto * sdev = route_b_op_physical(s0)) {
+                                try_reanchor_to_dev(sdev);
+                            }
+                        }
                     }
                     if (!physical || physical == ggml_backend_get_device(our_backend)) {
                         GGML_ABORT("RouteB: unknown physical device for '%s' (%s)", nd->name, ggml_op_name(nd->op));

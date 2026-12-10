@@ -63,7 +63,7 @@ index 06efd7d9f..824b38acb 100644
          }
          barrier();
 diff --git a/src/llama-kv-cache-dsv4.cpp b/src/llama-kv-cache-dsv4.cpp
-index 93ff4cf42..a8ea56d9c 100644
+index 93ff4cf42..fa2cae5b9 100644
 --- a/src/llama-kv-cache-dsv4.cpp
 +++ b/src/llama-kv-cache-dsv4.cpp
 @@ -972,8 +972,12 @@ llama_dsv4_comp_state::llama_dsv4_comp_state(
@@ -71,31 +71,37 @@ index 93ff4cf42..a8ea56d9c 100644
          ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
  
 +        if (!offload && model.route_b_enabled() &&
-+                ggml_backend_dev_type(model.dev_kv_physical(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                ggml_backend_dev_type(model.dev_layer_physical(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
 +            throw std::runtime_error("RouteB: --no-kv-offload conflicts with GPU KV compressor state at layer " + std::to_string(il));
 +        }
          if (offload) {
 -            auto * dev = model.dev_layer(il);
-+            auto * dev = model.dev_kv_physical(il);
++            auto * dev = model.dev_layer_physical(il);
              buft = ggml_backend_dev_buffer_type(dev);
  
              dev_name = ggml_backend_dev_name(dev);
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index e7e5894b4..5ae5067ac 100644
+index e7e5894b4..6ce6e9da5 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -214,11 +214,11 @@ llama_kv_cache::llama_kv_cache(
+@@ -213,12 +213,17 @@ llama_kv_cache::llama_kv_cache(
+ 
          ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
  
++        // Fixed-size SWA caches (bounded by n_swa) stay with C1; long-growing caches follow KV:<dev>.
++        const bool is_fixed_swa = (swa_type != LLAMA_SWA_TYPE_NONE && n_swa > 0 &&
++                kv_size <= GGML_PAD(n_swa * n_stream + 4096, 256));
++        auto * target_dev = is_fixed_swa ? model.dev_layer_physical(il) : model.dev_kv_physical(il);
++
          if (!offload && model.route_b_enabled() &&
 -                ggml_backend_dev_type(model.dev_layer_physical(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
 -            throw std::runtime_error("RouteB: --no-kv-offload conflicts with GPU C1 placement at layer " + std::to_string(il));
-+                ggml_backend_dev_type(model.dev_kv_physical(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                ggml_backend_dev_type(target_dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
 +            throw std::runtime_error("RouteB: --no-kv-offload conflicts with GPU KV placement at layer " + std::to_string(il));
          }
          if (offload) {
 -            auto * dev = model.dev_layer_physical(il);
-+            auto * dev = model.dev_kv_physical(il);
++            auto * dev = target_dev;
              buft = ggml_backend_dev_buffer_type(dev);
  
              dev_name = ggml_backend_dev_name(dev);
