@@ -123,6 +123,7 @@ public:
 
         auto* file = new dio_file_t();
         file->raw_handle = hFile;
+        file->is_direct  = true;
         file->file_size  = static_cast<uint64_t>(size.QuadPart);
         file->path_w     = path_w;
         file->path_u8    = wstring_to_utf8(path_w);

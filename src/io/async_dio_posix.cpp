@@ -98,6 +98,10 @@ public:
         file->raw_handle = reinterpret_cast<void*>(static_cast<intptr_t>(fd + 1));
         file->file_size  = static_cast<uint64_t>(st.st_size);
         file->path_u8    = path_u8;
+        file->is_direct  = used_direct;
+        if (used_direct) {
+            LOG_INFO("Opened '" << path_u8 << "' with O_DIRECT");
+        }
 
         {
             std::lock_guard<std::mutex> lock(files_mutex_);
@@ -400,7 +404,9 @@ public:
     int32_t submit_batch(aio_req_t* reqs, uint32_t count) override {
         if (!reqs || count == 0) return 0;
 
-        std::lock_guard<std::mutex> lock(ring_mutex_);
+        // SQ and CQ rings are independent; only lock sq_mutex_ during submission
+        // so a concurrent waiter thread blocked on wait_events() cannot stall submits.
+        std::lock_guard<std::mutex> lock(sq_mutex_);
         int32_t total_submitted = 0;
         uint32_t idx = 0;
 
@@ -416,7 +422,10 @@ public:
                 if (fd < 0) {
                     req.error_code   = EBADF;
                     req.is_completed = true;
-                    immediate_completed_.push_back(&req);
+                    {
+                        std::lock_guard<std::mutex> imm_lock(immediate_mutex_);
+                        immediate_completed_.push_back(&req);
+                    }
                     total_submitted++;
                     idx++;
                     continue;
@@ -435,23 +444,32 @@ public:
 
             if (queued_this_round == 0) {
                 if (idx < count) {
-                    // SQ full with nothing queued in this round; flush and retry once.
+                    // SQ full with nothing queued in this round; flush and check space without consuming an SQE.
                     int ret = io_uring_submit(&ring_);
                     if (ret < 0) {
                         return total_submitted > 0 ? total_submitted : ret;
                     }
-                    if (!io_uring_get_sqe(&ring_)) {
+                    if (io_uring_sq_space_left(&ring_) == 0) {
                         break;
                     }
                 }
                 continue;
             }
 
-            int ret = io_uring_submit(&ring_);
-            if (ret < 0) {
-                return total_submitted > 0 ? total_submitted : ret;
+            uint32_t pending = queued_this_round;
+            while (pending > 0) {
+                int ret = io_uring_submit(&ring_);
+                if (ret < 0) {
+                    return total_submitted > 0 ? total_submitted : ret;
+                }
+                if (ret == 0) {
+                    return total_submitted;
+                }
+                total_submitted += ret;
+                pending = (static_cast<uint32_t>(ret) < pending)
+                              ? (pending - static_cast<uint32_t>(ret))
+                              : 0;
             }
-            total_submitted += static_cast<int32_t>(queued_this_round);
         }
 
         return total_submitted;
@@ -461,16 +479,19 @@ public:
                          uint32_t min_complete, uint32_t timeout_ms) override {
         if (!out_completed || max_events == 0) return 0;
 
-        std::lock_guard<std::mutex> lock(ring_mutex_);
         uint32_t total = 0;
-
-        while (total < max_events && !immediate_completed_.empty()) {
-            out_completed[total++] = immediate_completed_.front();
-            immediate_completed_.pop_front();
+        {
+            std::lock_guard<std::mutex> imm_lock(immediate_mutex_);
+            while (total < max_events && !immediate_completed_.empty()) {
+                out_completed[total++] = immediate_completed_.front();
+                immediate_completed_.pop_front();
+            }
         }
         if (total >= max_events) {
             return total;
         }
+
+        std::lock_guard<std::mutex> lock(cq_mutex_);
 
         auto harvest_ready = [&]() {
             struct io_uring_cqe* cqe = nullptr;
@@ -505,7 +526,17 @@ public:
                 struct __kernel_timespec ts;
                 ts.tv_sec  = static_cast<__kernel_time64_t>(timeout_ms / 1000u);
                 ts.tv_nsec = static_cast<long long>((timeout_ms % 1000u) * 1000000u);
-                ret = io_uring_wait_cqe_timeout(&ring_, &cqe, &ts);
+                // On kernels >= 5.11 (IORING_FEAT_EXT_ARG), wait_cqe_timeout does not touch the SQ ring.
+                // On older kernels, liburing submits an internal timeout SQE, so guard SQ access.
+#if defined(IORING_FEAT_EXT_ARG)
+                if ((ring_.features & IORING_FEAT_EXT_ARG) != 0) {
+                    ret = io_uring_wait_cqe_timeout(&ring_, &cqe, &ts);
+                } else
+#endif
+                {
+                    std::lock_guard<std::mutex> sq_lock(sq_mutex_);
+                    ret = io_uring_wait_cqe_timeout(&ring_, &cqe, &ts);
+                }
             }
 
             if (ret == -EINTR) {
@@ -523,7 +554,9 @@ public:
 private:
     struct io_uring         ring_{};
     uint32_t                max_in_flight_ = 1024;
-    std::mutex              ring_mutex_;
+    std::mutex              sq_mutex_;
+    std::mutex              cq_mutex_;
+    std::mutex              immediate_mutex_;
     std::deque<aio_req_t*>  immediate_completed_;
 };
 #endif // STREAM_MOE_HAVE_IO_URING

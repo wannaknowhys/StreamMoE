@@ -57,7 +57,13 @@ endif
 
 GGML_VULKAN ?= OFF
 GGML_CUDA ?= OFF
+CMAKE_CUDA_ARCHITECTURES ?=
 LLAMA_BUILD_TOOLS ?= ON
+
+LLAMA_TARGETS := llama ggml-cpu \
+	$(if $(filter ON,$(GGML_CUDA)),ggml-cuda,) \
+	$(if $(filter ON,$(GGML_VULKAN)),ggml-vulkan,) \
+	$(if $(filter ON,$(LLAMA_BUILD_TOOLS)),llama-cli llama-server,)
 
 .PHONY: apply-patches llamalibs test convert clean help
 
@@ -84,8 +90,9 @@ llamalibs: apply-patches
 		-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=$(LLAMA_BUILD_TOOLS) \
 		-DLLAMA_ALL_WARNINGS=OFF -DLLAMA_CURL=OFF -DGGML_OPENMP=ON \
 		-DGGML_VULKAN=$(GGML_VULKAN) -DGGML_CUDA=$(GGML_CUDA) \
+		$(if $(CMAKE_CUDA_ARCHITECTURES),-DCMAKE_CUDA_ARCHITECTURES="$(CMAKE_CUDA_ARCHITECTURES)",) \
 		-DSTREAM_MOE_FEATURES="$(STREAM_MOE_FEATURES)"
-	$(CMAKE) --build $(LLAMA_BUILD) -j $(NPROC) --target llama ggml-cpu $(if $(filter ON,$(LLAMA_BUILD_TOOLS)),llama-cli llama-server,)
+	$(CMAKE) --build $(LLAMA_BUILD) -j $(NPROC) --target $(LLAMA_TARGETS)
 	@echo "[+] llamalibs done for tag $(TAG) (shared=$(STREAM_MOE_SHARED), dl=$(STREAM_MOE_BACKEND_DL))"
 
 test:
@@ -111,4 +118,4 @@ clean:
 	@echo "[+] Clean complete."
 
 help:
-	@echo "make apply-patches | llamalibs | test | convert | clean  [TAG=StreamMoE] [GGML_VULKAN=ON] [GGML_CUDA=ON]"
+	@echo "make apply-patches | llamalibs | test | convert | clean  [TAG=StreamMoE] [GGML_VULKAN=ON] [GGML_CUDA=ON] [CMAKE_CUDA_ARCHITECTURES=60]"

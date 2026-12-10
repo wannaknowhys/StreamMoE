@@ -12,6 +12,7 @@ struct dio_file_t {
     uint64_t     file_size  = 0;
     std::wstring path_w;
     std::string  path_u8;
+    bool         is_direct  = false;
 };
 
 struct aio_req_t;
