@@ -3231,7 +3231,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                         const size_t off = static_cast<size_t>(
                             static_cast<const uint8_t *>(t.result->data) -
                             static_cast<const uint8_t *>(ggml_backend_buffer_get_base(t.arena)));
-                        std::memcpy(moe_out->data, t.arena_map + off, acc_bytes);
+                        ggml_backend_tensor_set(moe_out, t.arena_map + off, 0, acc_bytes);
                     } else {
                         ggml_backend_tensor_get(t.result, moe_out->data, 0, acc_bytes);
                     }
@@ -3249,7 +3249,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     // ELIDED: accumulated directly into moe_out in-place on same device
                 } else if (moe_out_host) {
                     if (t.arena_map && t.acc->buffer == t.arena && acc_bytes <= 65536) {
-                        std::memcpy(moe_out->data, t.arena_map + t.acc_off, acc_bytes);
+                        ggml_backend_tensor_set(moe_out, t.arena_map + t.acc_off, 0, acc_bytes);
                     } else {
                         ggml_backend_tensor_get(t.acc, moe_out->data, 0, acc_bytes);
                     }

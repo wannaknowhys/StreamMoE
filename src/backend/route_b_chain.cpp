@@ -2015,16 +2015,27 @@ static int name_layer_suffix(const char * name) {
                 const ggml_tensor * src = gf->nodes[i]->src[s];
                 if (src) consumers[src].push_back(i);
             }
+        // An unowned node must execute at or before its EARLIEST consumer (MIN),
+        // not its latest consumer (MAX); otherwise shared cross-layer tensors
+        // (e.g. Qwen4/DSV4.1 ple_embd or shared index reshapes) get placed in a
+        // later layer and earlier consumers read uninitialized arena memory.
+        std::vector<char> from_consumer(N, 0);
+        constexpr int kInfLayer = 1 << 30;
         bool ch = true;
         while (ch) {
             ch = false;
-            for (int i = 0; i < N; ++i) {
-                if (lay[i] >= 0 || gf->nodes[i]->op == GGML_OP_NONE) continue;
-                int best = -1;
+            for (int i = N - 1; i >= 0; --i) {
+                if (gf->nodes[i]->op == GGML_OP_NONE) continue;
+                if (lay[i] >= 0 && !from_consumer[i]) continue;
+                int best = (lay[i] >= 0) ? lay[i] : kInfLayer;
                 auto it = consumers.find(gf->nodes[i]);
                 if (it != consumers.end())
-                    for (int c : it->second) if (lay[c] >= 0) best = std::max(best, lay[c]);
-                if (best >= 0) { lay[i] = best; ch = true; }
+                    for (int c : it->second) if (lay[c] >= 0) best = std::min(best, lay[c]);
+                if (best < kInfLayer && best != lay[i]) {
+                    lay[i] = best;
+                    from_consumer[i] = 1;
+                    ch = true;
+                }
             }
         }
     }
