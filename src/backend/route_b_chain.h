@@ -45,8 +45,12 @@ bool moe_chain_assign_backend(struct ggml_cgraph * gf, ggml_backend_sched_t sche
 void   moe_chain_set_full_alloc(size_t layer_sum_bytes);
 void * moe_chain_fullalloc_buffer(size_t need_bytes);
 
-void route_b_activate_state(const void * key);
+// Activate model-level state (`model_key`) and per-context chain state (`ctx_key`).
+// Passing ctx_key == nullptr selects model_key for both (used during model setup).
+void route_b_activate_state(const void * model_key, const void * ctx_key = nullptr);
 const void * route_b_active_key();
+// Release per-context chain state and its arena buffers when a STREAMMOE backend is freed.
+void route_b_release_chain_state(const void * ctx_key);
 void route_b_begin_graph();
 void route_b_on_node(const ggml_tensor * node, int il, ggml_backend_dev_t physical);
 int route_b_official_layer(const ggml_tensor * node);

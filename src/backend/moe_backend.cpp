@@ -224,6 +224,7 @@ ggml_backend_t moe_dev_init_backend(ggml_backend_dev_t dev, const char*) {
     }
     backend->iface.get_name = [](ggml_backend_t) { return "STREAMMOE"; };
     backend->iface.free     = [](ggml_backend_t b) {
+        route_b_release_chain_state(b);
         auto* c = static_cast<moe_backend_ctx*>(b->context);
         if (c->cpu) ggml_backend_free(c->cpu);
         delete c;
@@ -260,7 +261,7 @@ ggml_backend_t moe_dev_init_backend(ggml_backend_dev_t dev, const char*) {
                     if (bnd.sched == sched) { bctx->buft = bnd.buft; break; }
                 }
             }
-            if (bctx->buft) route_b_activate_state(bctx->buft);
+            if (bctx->buft) route_b_activate_state(bctx->buft, b);
         }
         if (!sched) {
             LOG_ERROR("stream_moe: graph_compute without a scheduler (expert backend not wired)");

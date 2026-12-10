@@ -1,5 +1,9 @@
     if (model.route_b_enabled()) {
-        stream_moe::route_b_activate_state(model.route_b_key());
+        ggml_backend_t stmoe_be = nullptr;
+        for (auto & b : backends) {
+            if (std::strcmp(ggml_backend_name(b.get()), "STREAMMOE") == 0) { stmoe_be = b.get(); break; }
+        }
+        stream_moe::route_b_activate_state(model.route_b_key(), stmoe_be);
         stream_moe::route_b_arm_warmup(model.route_b_key());
         std::vector<ggml_backend_dev_t> physical_layers;
         for (int il = 0; il < model.hparams.n_layer_all; ++il) {
@@ -15,11 +19,8 @@
             }
         }
         stream_moe::moe_chain_verify_graph(gf);
-        for (auto & b : backends) {
-            if (std::strcmp(ggml_backend_name(b.get()), "STREAMMOE") == 0) {
-                stream_moe::moe_chain_assign_backend(gf, sched.get(), b.get(), physical_layers,
-                    split_only && (cparams.auto_fa || cparams.auto_fkvr || cparams.auto_fhc || cparams.auto_ftkm));
-                break;
-            }
+        if (stmoe_be) {
+            stream_moe::moe_chain_assign_backend(gf, sched.get(), stmoe_be, physical_layers,
+                split_only && (cparams.auto_fa || cparams.auto_fkvr || cparams.auto_fhc || cparams.auto_ftkm));
         }
     }

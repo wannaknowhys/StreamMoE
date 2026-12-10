@@ -68,15 +68,19 @@ struct route_b_chain_state_t {
     std::map<int, std::vector<ggml_tensor*>> layer_nodes_all;
     std::unordered_map<const ggml_tensor*, int> official_layer;
     std::map<int, moe_layer_plan_t> layer_plan;
-    std::vector<std::string> expert_pool_devs;
 };
 
-static const void * g_active_state_key = nullptr;
+static const void * g_active_model_key = nullptr;
+static const void * g_active_chain_key = nullptr;
+static std::unordered_map<const void *, std::vector<std::string>> g_model_expert_pool_devs;
 static std::unordered_map<const void *, std::unique_ptr<route_b_chain_state_t>> g_chain_states;
 static route_b_chain_state_t & st() {
-    auto & ptr = g_chain_states[g_active_state_key];
+    auto & ptr = g_chain_states[g_active_chain_key];
     if (!ptr) ptr = std::make_unique<route_b_chain_state_t>();
     return *ptr;
+}
+static std::vector<std::string> & model_expert_pool_devs() {
+    return g_model_expert_pool_devs[g_active_model_key];
 }
 
 #define g_fullalloc_buf      (st().fullalloc_buf)
@@ -100,7 +104,7 @@ static route_b_chain_state_t & st() {
 #define g_layer_nodes_all    (st().layer_nodes_all)
 #define g_official_layer     (st().official_layer)
 #define g_layer_plan         (st().layer_plan)
-#define g_expert_pool_devs   (st().expert_pool_devs)
+#define g_expert_pool_devs   (model_expert_pool_devs())
 
 bool chain_is_alias_op(const ggml_tensor * n);   // defined later in this file
 bool chain_is_view_op(const ggml_tensor * n);    // defined later in this file
@@ -1104,8 +1108,34 @@ void * moe_chain_fullalloc_buffer(size_t need_bytes) {
     return g_fullalloc_buf;
 }
 
-void route_b_activate_state(const void * key) { g_active_state_key = key; }
-const void * route_b_active_key() { return g_active_state_key; }
+void route_b_activate_state(const void * model_key, const void * ctx_key) {
+    g_active_model_key = model_key;
+    g_active_chain_key = ctx_key ? ctx_key : model_key;
+}
+const void * route_b_active_key() { return g_active_model_key; }
+void route_b_release_chain_state(const void * ctx_key) {
+    if (!ctx_key) return;
+    auto it = g_chain_states.find(ctx_key);
+    if (it != g_chain_states.end() && it->second) {
+        auto & s = *it->second;
+        if (s.relay_ctx) { ggml_free(s.relay_ctx); s.relay_ctx = nullptr; }
+        for (auto & kv : s.plans) {
+            if (kv.second.buf) {
+                ggml_backend_buffer_free(kv.second.buf);
+                kv.second.buf = nullptr;
+            }
+        }
+        s.arena = nullptr;
+        if (s.fullalloc_buf) {
+            aligned_free_ptr(s.fullalloc_buf);
+            s.fullalloc_buf = nullptr;
+        }
+        g_chain_states.erase(it);
+    }
+    if (g_active_chain_key == ctx_key) {
+        g_active_chain_key = g_active_model_key;
+    }
+}
 
 void route_b_begin_graph() {
     g_official_layer.clear();
