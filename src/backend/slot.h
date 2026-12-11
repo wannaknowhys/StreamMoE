@@ -124,12 +124,15 @@ struct slot_meta {
         slot_wake_all(&word);
     }
 
-    // READY -> EVICTING: stop new pins. Returns true if this thread won the CAS.
+    // READY(ref=0) -> EVICTING(ref=0): atomically reject eviction if any pin
+    // raced in after the victim scan, preventing AB-BA deadlock between
+    // worker_loop (spinning on refcount) and pin_layer (waiting on demand load).
     bool begin_evict() {
         uint64_t w = word.load(std::memory_order_acquire);
         while (true) {
             if (slot_word_state(w) != SLOT_READY) return false;
-            uint64_t nw = slot_word(SLOT_EVICTING, slot_word_refcount(w), slot_word_generation(w));
+            if (slot_word_refcount(w) != 0) return false;
+            uint64_t nw = slot_word(SLOT_EVICTING, 0, slot_word_generation(w));
             if (word.compare_exchange_weak(w, nw, std::memory_order_acq_rel, std::memory_order_acquire)) return true;
         }
     }
