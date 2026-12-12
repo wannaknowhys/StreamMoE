@@ -7,13 +7,18 @@
     // the env. Track the running maximum so a later smaller pool never shrinks
     // an earlier larger cap. (Sizes come in MB.)
     static size_t stmoe_vk_force_max_mb = 0;
+#ifdef _WIN32
+#define STMOE_SET_ENV(k, v) ::_putenv_s((k), (v))
+#else
+#define STMOE_SET_ENV(k, v) ::setenv((k), (v), 1)
+#endif
 #define STMOE_VK_FORCE_MAX(mb) do { \
         size_t _mb = (size_t)(mb) + 256u; \
         if (_mb < 3072u) _mb = 3072u; \
         if (_mb > stmoe_vk_force_max_mb) { \
             stmoe_vk_force_max_mb = _mb; \
-            char _buf[32]; ::snprintf(_buf, sizeof _buf, "%zu", _mb * 1024ull * 1024ull); \
-            ::_putenv_s("GGML_VK_FORCE_MAX_BUFFER_SIZE", _buf); \
+            char _buf[32]; ::snprintf(_buf, sizeof _buf, "%llu", (unsigned long long)_mb * 1024ull * 1024ull); \
+            STMOE_SET_ENV("GGML_VK_FORCE_MAX_BUFFER_SIZE", _buf); \
         } \
     } while (0)
 #define STMOE_VK_FORCE_MAX_DENSE(val) do { \

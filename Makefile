@@ -60,7 +60,8 @@ GGML_CUDA ?= OFF
 CMAKE_CUDA_ARCHITECTURES ?=
 LLAMA_BUILD_TOOLS ?= ON
 
-LLAMA_TARGETS := llama ggml-cpu \
+LLAMA_TARGETS := llama \
+	$(if $(filter OFF,$(GGML_CPU_ALL_VARIANTS)),ggml-cpu,) \
 	$(if $(filter ON,$(GGML_CUDA)),ggml-cuda,) \
 	$(if $(filter ON,$(GGML_VULKAN)),ggml-vulkan,) \
 	$(if $(filter ON,$(LLAMA_BUILD_TOOLS)),llama-cli llama-server,)

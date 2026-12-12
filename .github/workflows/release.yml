@@ -78,8 +78,7 @@ jobs:
             CMAKE_CUDA_ARCHITECTURES="$ARCH_ARG" \
             GGML_CPU_ALL_VARIANTS=ON \
             LLAMA_BUILD_TOOLS=ON \
-            NPROC="$BUILD_NPROC" \
-            LLAMA_TARGETS="llama llama-cli llama-server"
+            NPROC="$BUILD_NPROC"
 
       - name: Run unit tests
         run: |
