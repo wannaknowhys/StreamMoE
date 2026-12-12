@@ -486,9 +486,15 @@ static bool test_scheduler_nine_markov_prefetch() {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
-    TEST_ASSERT(pin_one(0, 0), "pin L0E0");
-    TEST_ASSERT(pin_one(0, 1), "pin L0E1 (demotes cold slot 9)");
-    TEST_ASSERT(pin_one(0, 3), "pin L0E3 (fills VRAM slot 9, hotter than L1E2)");
+    // Evict cold sole L1E0 from VRAM and wait for its async demote to finish releasing the slot,
+    // so hot L0E3 deterministically takes the freed VRAM slot instead of falling back to RAM.
+    TEST_ASSERT(pin_one(0, 1), "pin L0E1 (triggers async demote of cold L1E0 from VRAM)");
+    for (int i = 0; i < 200 && sched.slot_in_pool(1, 0, 0) < 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    TEST_ASSERT(sched.slot_in_pool(1, 0, 0) >= 0, "L1E0 demoted to RAM, freeing its VRAM slot");
+    TEST_ASSERT(pin_one(0, 3), "pin L0E3 (fills freed VRAM slot, hotter than L1E2)");
+    TEST_ASSERT(sched.slot_in_pool(0, 3, 1) >= 0, "L0E3 resident in VRAM (pool 1)");
     TEST_ASSERT(pin_one(0, 2), "pin L0E2 (evicts replicated L1E2 at zero demote cost)");
     TEST_ASSERT(sched.nine_zero_cost_evicts() >= 1, "NINE zero-cost overwrite triggered");
     TEST_ASSERT(sched.slot_in_pool(1, 2, 0) >= 0, "L1E2 RAM replica still intact after VRAM overwrite");
