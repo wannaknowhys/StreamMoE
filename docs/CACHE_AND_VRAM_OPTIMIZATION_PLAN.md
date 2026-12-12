@@ -78,6 +78,8 @@
   - Relax H2D promotion rate cap during cold-start / burst windows while keeping steady-state PCIe move rate `< 0.3%`, so `CUDA0` hit rate converges rapidly to the `85-92%` steady ceiling instead of lingering at `~43%` on short sessions.
 
 ### Phase 4: Constrained-RAM / Multi-Tier & Cleanup
-- [ ] **4.1 Verify exclusive VRAM -> RAM demotion & admission filter under limited RAM (`RAM` < remaining experts)**
-  - Ensure evicted hot VRAM experts demote cleanly to RAM (instead of dropping to SSD) and cold SSD reads do not thrash RAM.
-- [ ] **4.2 Clean up temporary trace scripts / keep `STREAM_MOE_DUMP_IDS` clean & documented, update `docs/QWEN4_35B_A3B_BENCHMARK.md`**
+- [x] **4.1 Verify exclusive VRAM -> RAM demotion & admission filter under limited RAM (`RAM` < remaining experts)**
+  - Converted `Qwen4-35B-A3B-UD-Q4_K_XL` to single-file GGUF v3 (`33.75 GiB`, `42.0s`) and ran the full 28-step DSH 66K replay with `CUDA0:8192,RAM:6144` (`14 GB` total pool = `68.5%` of `20.4 GB` experts): completed in **`942.8s`** (`1.88x` faster than Task 1.3 `1774.5s` despite `<50%` RAM), holding **`94.40%` pin hit rate** (`CUDA0: 78.7%` avg / `86.5%` step 28, `RAM: 15.7%`), `23.51 t/s` decode, `156.7 t/s` prefill, confirming clean VRAM->RAM demotion without cold-SSD thrashing.
+  - Also A/B-tested `-ub 512` + `CUDA0:9600,RAM:24576` (`692.7s`, `CUDA0` hit `+5.2 pp` to `80.9%` / `89.3%`, peak VRAM `15,881 MiB`): per-step MTP latency improved `-3.7%` (`98.3 -> 94.7 ms/vf`) at `-9.2%` prefill cost, diagnosing fixed per-layer host sync + mixed CPU tail rounds as the remaining decode gap vs Strata.
+- [x] **4.2 Clean up temporary trace scripts / keep `STREAM_MOE_DUMP_IDS` clean & documented, update `docs/QWEN4_35B_A3B_BENCHMARK.md`**
+  - Removed temporary Phase 1–4 bench/probe/patch scripts and `50 MB` `qwen4_ids.bin` trace dump from `temp/`; documented `STREAM_MOE_DUMP_IDS` in `docs/CLI_PARAMETERS.md` and `docs/CLI_PARAMETERS.zh-CN.md`; added Section 10 to `docs/QWEN4_35B_A3B_BENCHMARK.md`.

@@ -29,6 +29,9 @@ StreamMoE Route B 采用正交的 **`[作用域] × [资源维度]`** 命名体�
 | `--export-dir` | `DIR` | 导出 prefill / embedding / top-4 logits（`STREAM_MOE_PREFILL_EXPORT`） |
 | `--prefill-from` | `PATH` | prefill-only 模式：读取 `.bin`/`.txt`，灌入并导出 KV 后退出 |
 
+**调试环境变量**：
+- `STREAM_MOE_DUMP_IDS=<path>`：将每步路由命中的专家 ID 以二进制 `SMID` v1 格式（头部含 `magic="SMID"`、`version=1`、`n_layer`、`n_expert`）落盘，用于离线缓存策略回放模拟；未设置或为空时零开销关闭。
+
 ## 3. 校验与运行时行为
 
 1. **主模型互斥**：启用 `--expert-backend` 后，拒绝标准 llama.cpp 主模型放置参数（`-ngl`、`--device`、`--main-gpu`、`--split-mode`、`--tensor-split`、`--cpu-moe`、`-ncmoe`、`-ot`、`--kv-offload`、`--op-offload`、`--no-host`、`--fit on`）。

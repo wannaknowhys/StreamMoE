@@ -29,6 +29,9 @@ StreamMoE uses an orthogonal **`[scope] x [resource]`** CLI design for Route B p
 | `--export-dir` | `DIR` | Export prefill/embedding/top-4 logits (`STREAM_MOE_PREFILL_EXPORT`). |
 | `--prefill-from` | `PATH` | Prefill-only mode: load tokens (`.bin` u32 array or `.txt`), prefill KV, export, and exit. |
 
+**Environment variables (diagnostic)**:
+- `STREAM_MOE_DUMP_IDS=<path>`: Writes a binary `SMID` v1 routing trace (`magic="SMID"`, `version=1`, `n_layer`, `n_expert`, followed by per-step routed expert IDs) for offline cache policy simulation. Unset or empty disables dumping with zero overhead.
+
 ## 3. Validation & Runtime Behavior
 
 1. **Main model exclusivity**: Under `--expert-backend`, standard llama.cpp main-model placement flags (`-ngl`, `--device`, `--main-gpu`, `--split-mode`, `--tensor-split`, `--cpu-moe`, `-ncmoe`, `-ot`, `--kv-offload`, `--op-offload`, `--no-host`, `--fit on`) are rejected.
