@@ -126,7 +126,48 @@ Because `ggml_backend_tensor_set_async` is queued on the same backend stream rig
 
 ---
 
-## 6. Verification Plan (Post-Implementation)
+## 6. Decode Sync/Graph Overhead & Phased Implementation Order
+
+### 6.1 Root-Cause Breakdown of Fixed Per-Layer Overhead (`~45-50 ms/vf`)
+
+On Qwen4-35B-A3B (`40` main + `3` MTP = `43` layers), the `~45-50 ms/vf` fixed scheduling and host-sync overhead ([`QWEN4_35B_A3B_BENCHMARK.md`](QWEN4_35B_A3B_BENCHMARK.md) §10.3) equals `~1.05-1.16 ms/layer`. Source inspection across `src/backend/minigraph_exec.cpp` and `third_party/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu` isolates three concrete contributors:
+
+1. **Hidden synchronous `cudaStreamSynchronize` calls (`4-7/layer`, `~180-300/vf`)**:
+   - Upstream CUDA buffer operations (`ggml_backend_cuda_buffer_memset_tensor`, `ggml_backend_cuda_buffer_set_tensor`, and `ggml_backend_cuda_buffer_get_tensor`) each call `cudaStreamSynchronize(cudaStreamPerThread)`.
+   - Even with 100% VRAM hits and zero CPU rounds, a single layer triggers:
+     - **Router ID readback**: `host_image` calls `ggml_backend_tensor_get_async` + `ggml_backend_synchronize(be)` (`+1` hard sync, starting GPU idle bubble).
+     - **Synchronous `t.acc` zeroing**: `minigraph_exec.cpp` calls `ggml_backend_tensor_memset(t.acc, 0, 0, acc_bytes)` when `arena_map == nullptr` (CUDA), including unnecessarily when `direct_out == true` (`!direct_out && single_dev_target && ...` falls into the `else` branch) (`+1` hard sync).
+     - **Synchronous control-plane leaf uploads**: `bucket_upload_leaf` uses `tensor_write_host` (`ggml_backend_tensor_set`), issuing `1-4` sequential hard syncs per GPU round (`ids_leaf`, plus `cur` gather indices, routing weight gather indices, and `SET_ROWS` scatter indices when not `tok_full`/`cell_full`/`direct_out`) (`+1` to `+4` hard syncs).
+     - **Layer-end synchronization & Tier-2 break fallback**: `ggml_backend_synchronize(t.be)` at layer end (`+1` hard sync); when mixed CPU+GPU execution breaks Tier-2 fusion, `exec_fused_tail_and_head` -> `run_dense_subgraph` -> `ggml_backend_graph_compute` adds another host sync (`+1` hard sync).
+2. **CUDA Graph 0% hit rate & wasted compatibility checks**:
+   - `ggml-cuda.cu` keys graphs by `cgraph->nodes[0]` pointer (`ggml_cuda_graph_get_key`) and requires identical node/src `data`, `ne`, and `nb` across two consecutive warmup calls before capture (`ggml_cuda_graph_update_required`).
+   - Rebuilding `t.gf` via `ggml_new_graph_custom` + `ggml_new_tensor_*` on every layer changes `nodes[0]` per layer, forcing `~1,200+` individual kernel launches/vf (`43 layers * ~30 ops`) plus wasted `ggml_cuda_graph_check_compability` and per-node `memcpy`/`memcmp` property scans.
+3. **Host-side serial bubble while GPU is idle**:
+   - Between `host_image` sync and `ggml_backend_graph_compute_async`, GPU sits idle while the host runs `pin_layer`, `build_mix_plan`, per-layer container allocations (`std::vector`, `std::unordered_map`, `std::unordered_set`), `select_relays` scans over `route_b_relays()`, and the synchronous `bucket_upload_leaf` calls above.
+
+### 6.2 Phased Implementation Order
+
+1. **Phase 1 — Async Control-Plane Uploads & Sync Elimination (`src/backend/minigraph_exec.cpp`)** *(lowest risk, foundation for Phase 2)*:
+   - Skip `t.acc` allocation/zeroing when `direct_out == true`.
+   - Replace synchronous `ggml_backend_tensor_memset` on small decode `t.acc` with stream-ordered async zeroing on `t.be` (avoiding `cudaStreamPerThread` + `cudaStreamSynchronize`).
+   - Replace per-leaf synchronous `bucket_upload_leaf` (`tensor_write_host`) with pinned-staging (`g_pinned_h2d`) stream-ordered `ggml_backend_tensor_set_async` coalesced into a single contiguous slice of `t.stage` right before `ggml_backend_graph_compute_async`, cutting `3-5` hard syncs/layer down to `0` before compute.
+   - Trim host-side serial bubble overhead (index `route_b_relays()` by layer instead of scanning every call; reuse `thread_local` scratch containers).
+2. **Phase 2 — Decode-Time Tail Scratch-Slot DMA (`src/backend/scheduler.h/.cpp`, `src/backend/minigraph_exec.cpp`)** *(builds directly on Phase 1)*:
+   - Implement §§2–5 of this document (`n_total >= 32` + triple cap, strict scheduler boundary, `pin_layer()` reuse, per-column `ggml_backend_tensor_set_async`, atomic `scratch_busy` RAII guard, `hw_profile_store` gate, anti-pollution skip of `record_compute_sample`).
+   - Restores `single_dev_target == true` and Tier-2 `[MoE(L) + Tail(L) + Head(L+1)]` fusion, eliminating both the `~15-20 ms/vf` mixed CPU tail tax and the extra `exec_fused_tail_and_head` sync—leaving **1 `host_image` sync + 1 batched async submission per GPU layer**.
+3. **Phase 3 — Fixed-Topology Decode Graph Reuse & Native CUDA Graph Capture** *(medium/long-term ceiling)*:
+   - Persist per-`(layer, n_t)` `ggml_context` + `ggml_cgraph` for steady decode shapes (such as `n_t = 1` or MTP `n_t = 4`) with fixed `w3d->ne[2] = n_slots + n_scratch` and invariant `stage`/`arena` offsets and `ggml_tensor*` addresses.
+   - Refresh only dynamic buffer contents (`ids_slot`, staged scratch expert weights) via `ggml_backend_tensor_set_async` without changing node pointers or tensor shapes, enabling `ggml-cuda` native CUDA Graph capture and replay of `[MoE(L) + Tail(L) + Head(L+1)]` (`~1,200+` individual kernel launches/vf down toward `~43` `cudaGraphLaunch` calls/vf).
+
+### 6.3 Build & Profiling Strategy
+
+- **Do not pre-compile `StreamMoE_dump_dbg` for a pre-change timer baseline**: the Phase 1 and Phase 2 bottlenecks are directly verified in source and already anchored by the `~98.3 ms/vf` baseline in [`QWEN4_35B_A3B_BENCHMARK.md`](QWEN4_35B_A3B_BENCHMARK.md) (`STREAM_MOE_TMR` in existing dbg builds also currently buckets `n_t == 1` as decode while sending MTP `n_t = 4` into `*_pre`).
+- **Implement Phase 1 + Phase 2 together, then compile once**: land both phases cleanly (optionally widening `#ifdef STREAM_MOE_TEMP` `STREAM_MOE_TMR` decode checks from `n_t == 1` to `n_t <= 8` in passing), run a single synchronized `.\build.bat llamalibs dual` (updating `StreamMoE`, `StreamMoE_dump`, and `upstream_dump` together), and run regression + decode benchmarks.
+- **Defer dbg / `nsys` profiling until after Phase 1 + Phase 2**: only build `StreamMoE_dump_dbg` (`STREAM_MOE_TMR=1`) or capture an `nsys` timeline afterwards if fine-grained millisecond accounting is needed before starting Phase 3.
+
+---
+
+## 7. Verification Plan (Post-Implementation)
 
 After implementation (and synced `.\build.bat llamalibs dual` build), verify against existing StreamMoE gates:
 
