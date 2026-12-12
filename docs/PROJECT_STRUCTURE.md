@@ -46,6 +46,7 @@ StreamMoE/
 | `DEVICE_FOLD_HEAD_FUSION.md` / `.zh-CN.md`                   | 设备侧 fold（multi-target 去 host fold）+ 每层单图融合（scratch parity + head fusion）的设计与正确性门禁                                   |
 | `ROUTE_B_LAYER_OWNERSHIP.md` / `.zh-CN.md`                   | route B 整层拥有（整层执行、设备本地 buffer、C1 动态搬运、ids join 静态前缀/动态后缀、里程碑 L1-L5）                                     |
 | `GRAPH_PARTITION.md` / `.zh-CN.md`                           | 整图分区（`STREAM_MOE_TMP_GRAPH_DUMP` 全图 dump、C1/gating/专家闭包/C2 四区域、接缝 external leaves、buft 标记、同设备接缝与 C1 闭包化） |
+| `DECODE_SCRATCH_SLOT_DMA.md` / `.zh-CN.md`                   | Decode 阶段主池尾部 Scratch SoA 槽抢先 DMA（三重上限、`ggml_backend_tensor_set_async`、`scratch_busy` 并发保护与画像防污染） |
 | `BENCHMARK.md` / `.zh-CN.md`                                 | 布局吞吐基准（`tools/run_bench.js`：cold/steady、jsonl 多轮、原版对比、结果结构）                                                        |
 | `CLI_PARAMETERS.md` / `.zh-CN.md`                            | 统一 CLI 参数规范（`--dense-placement`、`--expert-pools`、`--ple-cache`、草稿模型参数及上游 `--cache-ram` 说明）                         |
 | `QWEN4_35B_A3B_BENCHMARK.md`                                 | Qwen4-35B-A3B 实测基准报告（128K/256K/1M、双槽并发、`KV:RAM` 与 Phase 1–4 优化对比）                                                     |
