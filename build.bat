@@ -1,5 +1,6 @@
 @echo off
 setlocal enabledelayedexpansion
+set VSCMD_SKIP_SENDTELEMETRY=1
 set "STREAMMOE_SCRIPT_CL=!CL! /DSTREAMMOE_BUILD_VIA_SCRIPT=1"
 set "CL=!STREAMMOE_SCRIPT_CL!"
 rem =====================================================================
