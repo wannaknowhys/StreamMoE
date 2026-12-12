@@ -108,6 +108,13 @@ void route_b_dump_node_bin(int layer, const char * name, const char * op,
 // Debug: start a new ubatch (bumps the bin-dump subdirectory index).
 void route_b_begin_ubatch();
 
+// Return the active chain's device buffer and its within-layer scratch window
+// [off_scratch, off_scratch + scratch_size) on device `dev_name`.
+bool route_b_device_scratch_window(const char * dev_name,
+                                   ggml_backend_buffer_t * out_buf,
+                                   size_t * out_off_scratch,
+                                   size_t * out_scratch_size);
+
 // Debug: monotonic build counter (incremented by layout_arena per graph build),
 // so per-build dumps can be told apart.
 int route_b_build_id();

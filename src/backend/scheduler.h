@@ -25,6 +25,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -449,7 +450,11 @@ private:
     // NINE background promotion (scheduler thread only): copy a READY lower-tier
     // replica into `dst_pool` with keep_src=true without blocking demand work.
     bool promote_expert_nine(uint32_t layer, uint32_t expert, uint32_t dst_pool,
-                             uint32_t protect_layer, double min_cand_val = -1.0);
+                             uint32_t protect_layer, double min_cand_val = -1.0,
+                             double admit_margin = 1.15);
+    // Reactive hit-driven RAM->VRAM promotion using long-horizon Decayed-LFU.
+    void maybe_promote_reactive(uint32_t layer, uint32_t n_t,
+                                const uint16_t* experts, uint16_t n_active);
     // Proactive cross-layer prefetch (RAM->VRAM promotion + SSD->LLC async DIO)
     // driven by dynamic layer lag T_layer(B) and BBR-style SSD lag-knee control.
     void maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
@@ -634,6 +639,7 @@ private:
     // Preallocated lock-free telemetry ring + scheduler-thread scratch state
     telemetry_ring          telemetry_;
     std::vector<uint16_t>   drain_exp_buf_;
+    std::vector<double>     lfu_snap_;
     std::vector<uint16_t>   drain_cnt_buf_;
     std::vector<uint16_t>   prev_layer_exp_buf_;
     uint16_t                drain_tok_buf_[TELEMETRY_MARKOV_SLAB_ELEMS]{};
@@ -698,6 +704,9 @@ private:
     uint64_t                last_pf_tel_tsc_ = 0;
     uint64_t                last_pf_refill_tsc_ = 0;
     bool                    has_last_pf_ctx_ = false;
+
+    FILE*                   ids_dump_fp_ = nullptr;
+    uint64_t                ids_dump_records_ = 0;
 
     expert_stats_tracker    stats_;
 };

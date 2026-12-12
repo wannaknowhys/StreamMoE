@@ -473,16 +473,104 @@ static bool test_scheduler_nine_markov_prefetch() {
     TEST_ASSERT(sched.prefetch_hits() >= 1, "prefetch hit accounted");
 
     // 5. Disable prefetch and force eviction of L1E2 from VRAM -> must trigger NINE zero-cost overwrite!
+    // Warm L0E3 above L1E2's Decayed-LFU score so once L0E3 fills the second VRAM slot,
+    // pinning L0E2 must evict replicated L1E2 as the lowest-value VRAM victim.
     sched.set_prefetch_enabled(false);
+    {
+        const uint16_t l0_e3[1] = { 3 };
+        const uint64_t ev_before = sched.telemetry_events();
+        for (uint32_t seq = 10; seq <= 21; ++seq) {
+            sched.publish_layer_ids(0, seq, 1, 10000 + seq, l0_e3, ones, 1);
+        }
+        for (int i = 0; i < 200 && sched.telemetry_events() < ev_before + 12; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
     TEST_ASSERT(pin_one(0, 0), "pin L0E0");
-    TEST_ASSERT(pin_one(0, 1), "pin L0E1");
-    TEST_ASSERT(pin_one(0, 3), "pin L0E3 (evicts replicated L1E2 at zero demote cost)");
+    TEST_ASSERT(pin_one(0, 1), "pin L0E1 (demotes cold slot 9)");
+    TEST_ASSERT(pin_one(0, 3), "pin L0E3 (fills VRAM slot 9, hotter than L1E2)");
+    TEST_ASSERT(pin_one(0, 2), "pin L0E2 (evicts replicated L1E2 at zero demote cost)");
     TEST_ASSERT(sched.nine_zero_cost_evicts() >= 1, "NINE zero-cost overwrite triggered");
     TEST_ASSERT(sched.slot_in_pool(1, 2, 0) >= 0, "L1E2 RAM replica still intact after VRAM overwrite");
 
     sched.stop();
     dio->close_file(f);
     std::printf("[+] test_scheduler_nine_markov_prefetch PASSED\n"); std::fflush(stdout);
+    return true;
+}
+
+static bool test_scheduler_llc_evicts_replica_before_sole() {
+    if (!write_test_file()) return false;
+    auto dio = async_dio_engine::create(64);
+    TEST_ASSERT(dio != nullptr, "DIO engine created");
+    dio_file_t* f = dio->open_file(TMP_FILE);
+    TEST_ASSERT(f != nullptr, "open test file");
+
+    moe_model_topology_t topo = build_topo();
+    topo.n_expert_used = 1;
+    // 2 VRAM slots (pool 1) + 2 RAM slots (pool 0) -> 4 total slots for 4+ experts
+    std::vector<uint8_t> vram_buf(2 * EXPERT_BYTES, 0);
+    vram_region_t r1{ 1, 0, vram_buf.data(), true, 2, nullptr };
+
+    expert_scheduler sched;
+    TEST_ASSERT(sched.init(topo, *dio, {f}, 2 * EXPERT_BYTES, {r1}), "init 2+2 tier pool");
+    sched.set_prefetch_enabled(false);
+    sched.start();
+
+    auto pin_one = [&](uint32_t l, uint32_t e) -> bool {
+        uint64_t need[BITMAP_WORDS] = { 0 };
+        expert_scheduler::bit_set(need, e);
+        batch_await_t aw;
+        expert_handle_t h{};
+        const int32_t np = sched.pin_layer(l, need, aw, &h, 1);
+        if (np != 1 || !h.pinned) return false;
+        sched.unpin(h);
+        return true;
+    };
+
+    // Load L1E2, L1E0 into VRAM, then L1E1 -> L1E2 demotes to RAM (pool 0)
+    TEST_ASSERT(pin_one(1, 2), "load L1E2");
+    TEST_ASSERT(pin_one(1, 0), "load L1E0");
+    TEST_ASSERT(pin_one(1, 1), "load L1E1 (demotes L1E2 to RAM)");
+    for (int i = 0; i < 200 && sched.slot_in_pool(1, 2, 0) < 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    TEST_ASSERT(sched.slot_in_pool(1, 2, 0) >= 0, "L1E2 in RAM");
+
+    // Warm L0E0 -> L1E2 Markov and trigger NINE prefetch of L1E2 into VRAM (keeps RAM replica)
+    const uint16_t l0_e[1] = { 0 };
+    const uint16_t l1_e[1] = { 2 };
+    const uint16_t ones[1] = { 1 };
+    for (uint32_t seq = 1; seq <= 8; ++seq) {
+        sched.publish_layer_ids(0, seq, 1, 100 + seq, l0_e, ones, 1);
+        sched.publish_layer_ids(1, seq, 1, 200 + seq, l1_e, ones, 1);
+    }
+    for (int i = 0; i < 200 && sched.telemetry_events() < 16; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    sched.set_prefetch_enabled(true);
+    sched.publish_layer_ids(0, 9, 1, 900, l0_e, ones, 1);
+    for (int i = 0; i < 300 && sched.slot_in_pool(1, 2, 1) < 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    TEST_ASSERT(sched.slot_in_pool(1, 2, 1) >= 0 && sched.slot_in_pool(1, 2, 0) >= 0,
+                "L1E2 replicated in both VRAM and RAM");
+
+    // Disable prefetch, touch L1E2 (hot, replicated) and put a cold sole expert in the 2nd RAM slot.
+    // Loading another expert that forces RAM eviction must drop L1E2's redundant RAM replica
+    // rather than evicting a cold sole copy to disk.
+    sched.set_prefetch_enabled(false);
+    TEST_ASSERT(pin_one(1, 2), "touch hot replicated L1E2");
+    TEST_ASSERT(pin_one(0, 1), "pin cold L0E1 (fills RAM/demotes)");
+    TEST_ASSERT(pin_one(0, 2), "pin cold L0E2 (fills remaining RAM slot)");
+    TEST_ASSERT(pin_one(0, 3), "pin cold L0E3 (forces RAM eviction -> must drop L1E2 replica first)");
+    // L1E2 must still be in VRAM, and its redundant RAM replica must have been dropped
+    TEST_ASSERT(sched.slot_in_pool(1, 2, 1) >= 0, "hot L1E2 still resident in VRAM");
+    TEST_ASSERT(sched.slot_in_pool(1, 2, 0) < 0, "redundant L1E2 RAM replica evicted before sole copies");
+
+    sched.stop();
+    dio->close_file(f);
+    std::printf("[+] test_scheduler_llc_evicts_replica_before_sole PASSED\n"); std::fflush(stdout);
     return true;
 }
 
@@ -495,6 +583,7 @@ int main() {
     ok = test_scheduler_two_hop_cross_device_bounce() && ok;
     ok = test_est2_and_markov_persistence() && ok;
     ok = test_scheduler_nine_markov_prefetch() && ok;
+    ok = test_scheduler_llc_evicts_replica_before_sole() && ok;
     if (ok) { std::printf("ALL SCHEDULER TESTS PASSED\n"); return 0; }
     std::printf("SOME SCHEDULER TESTS FAILED\n");
     return 1;

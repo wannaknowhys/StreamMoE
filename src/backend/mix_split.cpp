@@ -25,6 +25,7 @@ struct peel_bounds_t {
 peel_bounds_t peel_bounds(const std::vector<uint32_t>& bucket) {
     peel_bounds_t b;
     std::vector<uint32_t> counts;
+    counts.reserve(bucket.size());
     for (uint32_t c = 1; c < bucket.size(); ++c) {
         if (bucket[c] != 0) counts.push_back(c);
     }
@@ -54,57 +55,43 @@ mix_plan_t build_mix_plan(const int32_t* ids, uint32_t n_expert_used, uint32_t n
     plan.n_tokens      = n_tokens;
     plan.n_pools       = n_pools;
 
-    if (!ids || n_tokens == 0 || n_expert_used == 0 || !expert_pool) return plan;
+    if (!ids || n_tokens == 0 || n_expert_used == 0 || !expert_pool || n_pools == 0) return plan;
 
-    // Per (pool, token) list of routed experts: slots[k] of token t whose
-    // expert lives in pool p. Prefer compact storage: one vector per pool of
-    // (token, k) pairs ordered as encountered (t ascending, k ascending), plus
-    // per-(pool,token) counts for peeling.
-    struct pool_token_hits_t {
-        std::vector<uint32_t> ks;   // original k per hit
-        std::vector<uint32_t> ts;   // original t per hit (aligned with ks)
-    };
-    std::vector<pool_token_hits_t> pool_hits(static_cast<size_t>(n_pools));
-
-    std::vector<std::vector<uint32_t>> hit_count(
-        static_cast<size_t>(n_pools), std::vector<uint32_t>(n_tokens, 0));
+    // Flat storage for per-(pool, token) routed slot indices (k) and hit counts.
+    // Avoids O(n_pools * n_tokens) nested vector allocations per layer.
+    const size_t stride_tok  = static_cast<size_t>(n_expert_used);
+    const size_t stride_pool = static_cast<size_t>(n_tokens) * stride_tok;
+    std::vector<uint32_t> hit_count(static_cast<size_t>(n_pools) * n_tokens, 0);
+    std::vector<uint32_t> ks_flat(static_cast<size_t>(n_pools) * stride_pool);
 
     for (uint32_t t = 0; t < n_tokens; ++t) {
+        const size_t t_off = static_cast<size_t>(t) * stride_tok;
         for (uint32_t k = 0; k < n_expert_used; ++k) {
-            const int32_t e = ids[static_cast<size_t>(t) * n_expert_used + k];
+            const int32_t e = ids[t_off + k];
             if (e < 0 || static_cast<uint32_t>(e) >= n_expert) continue;
             const int32_t p = expert_pool[e];
             if (p < 0 || static_cast<uint32_t>(p) >= n_pools) continue;
             const size_t pi = static_cast<size_t>(p);
-            pool_hits[pi].ks.push_back(k);
-            pool_hits[pi].ts.push_back(t);
-            hit_count[pi][t]++;
+            const uint32_t pos = hit_count[pi * n_tokens + t]++;
+            ks_flat[pi * stride_pool + t_off + pos] = k;
         }
     }
 
+    std::vector<uint32_t> bucket(static_cast<size_t>(n_expert_used) + 1, 0);
+    std::vector<uint32_t> active;
+    active.reserve(n_tokens);
+
     for (uint32_t p = 0; p < n_pools; ++p) {
         const size_t pi = static_cast<size_t>(p);
-        // bucket histogram for this pool
-        std::vector<uint32_t> bucket(static_cast<size_t>(n_expert_used) + 1, 0);
+        const uint32_t* hc = hit_count.data() + pi * n_tokens;
+        const uint32_t* ks_pool = ks_flat.data() + pi * stride_pool;
+
+        std::fill(bucket.begin(), bucket.end(), 0);
         for (uint32_t t = 0; t < n_tokens; ++t) {
-            const uint32_t c = hit_count[pi][t];
+            const uint32_t c = hc[t];
             if (c > n_expert_used) continue;   // defensive
             bucket[c]++;
         }
-        // The pool's per-token hits, in (t, k) order, grouped by count value:
-        // reorder hits so rounds can slice contiguous runs. We rebuild as a
-        // vector of (token, k) sorted by (hit_count desc, t asc, k asc) so the
-        // peel rounds consume from the front.
-        std::vector<uint32_t> order(n_tokens);
-        for (uint32_t t = 0; t < n_tokens; ++t) order[t] = t;
-        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-            return hit_count[pi][a] > hit_count[pi][b];
-        });
-
-        // Build a per-token sorted k list for fast slicing.
-        std::vector<std::vector<uint32_t>> ks_of(n_tokens);
-        const auto & ph = pool_hits[pi];
-        for (size_t i = 0; i < ph.ts.size(); ++i) ks_of[ph.ts[i]].push_back(ph.ks[i]);
 
         const peel_bounds_t bounds = peel_bounds(bucket);
         if (bounds.v.size() <= 1) continue;   // all-zero bucket: no work for this pool
@@ -115,10 +102,9 @@ mix_plan_t build_mix_plan(const int32_t* ids, uint32_t n_expert_used, uint32_t n
         for (size_t j = 1; j < bounds.v.size(); ++j) {
             const uint32_t w = bounds.w[j - 1];
             const uint32_t vj = bounds.v[j];
-            // tokens with count >= vj
-            std::vector<uint32_t> active;
+            active.clear();
             for (uint32_t t = 0; t < n_tokens; ++t) {
-                if (hit_count[pi][t] >= vj) active.push_back(t);
+                if (hc[t] >= vj) active.push_back(t);
             }
             if (active.empty() || w == 0) continue;
             const uint32_t off = static_cast<uint32_t>(out_ids.size());
@@ -129,10 +115,11 @@ mix_plan_t build_mix_plan(const int32_t* ids, uint32_t n_expert_used, uint32_t n
             // its ks slice [v[j-1], v[j]) are this round's slots.
             const uint32_t vprev = bounds.v[j - 1];
             for (const uint32_t t : active) {
-                const auto & ks = ks_of[t];
+                const size_t t_off = static_cast<size_t>(t) * stride_tok;
+                const uint32_t* ks = ks_pool + t_off;
                 for (uint32_t s = vprev; s < vj; ++s) {
                     const uint32_t k = ks[s];
-                    out_ids.push_back(ids[static_cast<size_t>(t) * n_expert_used + k]);
+                    out_ids.push_back(ids[t_off + k]);
                     out_scatter.push_back({ t, k });
                 }
             }

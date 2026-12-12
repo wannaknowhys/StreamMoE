@@ -33,10 +33,19 @@ static size_t pack_interval(const std::vector<ggml_tensor*> & nodes,
                             ggml_backend_buffer_type_t buft = nullptr);
 
 namespace {
+struct shared_dev_buf_t {
+    ggml_backend_buffer_t buf = nullptr;
+    size_t                cap = 0;
+    uint64_t              gen = 0;
+};
+static std::unordered_map<std::string, shared_dev_buf_t> g_shared_dev_bufs;
+
 struct region_plan_t {
     std::string dev;
     ggml_backend_buffer_t buf = nullptr;
     size_t cap = 0;
+    uint64_t buf_gen = 0;
+    bool owns_buf = true;
     size_t off_carryN = 0, off_sync = 0, off_scratch = 0, off_xfer = 0;
     size_t carry1_size = 0, carryN_size = 0, sync_size = 0, scratch_size = 0, xfer_size = 0;
     size_t need = 0;
@@ -589,15 +598,17 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     for (auto & pkv : plans) {
         auto git = g_plans.find(pkv.first);
         if (git != g_plans.end()) {
-            pkv.second.buf = git->second.buf;
-            pkv.second.cap = git->second.cap;
+            pkv.second.buf      = git->second.buf;
+            pkv.second.cap      = git->second.cap;
+            pkv.second.buf_gen  = git->second.buf_gen;
+            pkv.second.owns_buf = git->second.owns_buf;
             git->second.buf = nullptr;
             git->second.cap = 0;
         }
     }
     for (auto & gkv : g_plans) {
         if (gkv.second.buf) {
-            ggml_backend_buffer_free(gkv.second.buf);
+            if (gkv.second.owns_buf) ggml_backend_buffer_free(gkv.second.buf);
             gkv.second.buf = nullptr;
             gkv.second.cap = 0;
         }
@@ -838,10 +849,53 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         plan.off_scratch = plan.off_sync + plan.sync_size;
         plan.off_xfer   = plan.off_scratch + plan.scratch_size;
         plan.need = plan.off_xfer + plan.xfer_size + 4096;
-        if (plan.need > plan.cap) {
+        if (!D.empty()) {
+            // Share one grow-only device scratch buffer across all contexts
+            // (e.g. Main + Draft MTP) on the same physical device.
+            plan.owns_buf = false;
+            auto & sb = g_shared_dev_bufs[D];
+            if (plan.need > sb.cap) {
+                if (sb.buf) ggml_backend_buffer_free(sb.buf);
+                sb.buf = plan_buft ? ggml_backend_buft_alloc_buffer(plan_buft, plan.need) : nullptr;
+                sb.cap = sb.buf ? plan.need : 0;
+                ++sb.gen;
+            }
+            plan.buf     = sb.buf;
+            plan.cap     = sb.cap;
+            plan.buf_gen = sb.gen;
+            if (!plan.buf && plan.need > 0) {
+                const char * dname = D.c_str();
+                const char * bname = plan_buft ? ggml_backend_buft_name(plan_buft) : "null";
+                const double mib = 1024.0 * 1024.0;
+                fprintf(stderr,
+                        "[stream_moe] ERROR: shared arena allocation failed on %s (buft=%s, n_tok=%lld): "
+                        "need=%.1f MiB (carry1=%.1f, carryN=%.1f, sync=%.1f, scratch=%.1f, xfer=%.1f MiB)\n",
+                        dname, bname, (long long) n_tok,
+                        plan.need / mib, plan.carry1_size / mib, plan.carryN_size / mib,
+                        plan.sync_size / mib, plan.scratch_size / mib, plan.xfer_size / mib);
+                GGML_ABORT("RouteB: arena allocation failed on %s (need=%.1f MiB); "
+                           "reduce -ub, -c, or expert pool size to fit device memory",
+                           dname, plan.need / mib);
+            }
+        } else if (plan.need > plan.cap) {
+            plan.owns_buf = true;
             if (plan.buf) ggml_backend_buffer_free(plan.buf);
             plan.buf = plan_buft ? ggml_backend_buft_alloc_buffer(plan_buft, plan.need) : nullptr;
             plan.cap = plan.buf ? plan.need : 0;
+            if (!plan.buf && plan.need > 0) {
+                const char * dname = D.empty() ? "CPU(host)" : D.c_str();
+                const char * bname = plan_buft ? ggml_backend_buft_name(plan_buft) : "null";
+                const double mib = 1024.0 * 1024.0;
+                fprintf(stderr,
+                        "[stream_moe] ERROR: arena allocation failed on %s (buft=%s, n_tok=%lld): "
+                        "need=%.1f MiB (carry1=%.1f, carryN=%.1f, sync=%.1f, scratch=%.1f, xfer=%.1f MiB)\n",
+                        dname, bname, (long long) n_tok,
+                        plan.need / mib, plan.carry1_size / mib, plan.carryN_size / mib,
+                        plan.sync_size / mib, plan.scratch_size / mib, plan.xfer_size / mib);
+                GGML_ABORT("RouteB: arena allocation failed on %s (need=%.1f MiB); "
+                           "reduce -ub, -c, or expert pool size to fit device memory",
+                           dname, plan.need / mib);
+            }
         }
     }
 
@@ -983,6 +1037,17 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                         s.first->name ? s.first->name : "(anon)",
                         route_b_official_layer(s.first), ggml_nbytes(s.first));
         }
+        fprintf(stderr, "  ---- relays (%zu total, showing >= 1 MiB) ----\n", g_relays.size());
+        for (const auto & r : g_relays) {
+            const size_t nb = r.src ? ggml_nbytes(r.src) : 0;
+            if (nb < (1u << 20)) continue;
+            auto dit = dev_of.find(r.dst);
+            const char * ddev = (dit != dev_of.end() && !dit->second.empty()) ? dit->second.c_str() : "CPU(host)";
+            fprintf(stderr, "    relay -> %-9s L%-3d stg=%d sz=%-10zu (%.1f MiB) src=%-28s op=%s\n",
+                    ddev, r.layer, r.stage, nb, (double) nb / (1024.0 * 1024.0),
+                    (r.src && r.src->name) ? r.src->name : "(anon)",
+                    r.src ? ggml_op_name(r.src->op) : "?");
+        }
     }
     // second pass: nodes whose output aliases another tensor (view/in-place)
     // follow the view_src chain to the root's data + accumulated offsets.
@@ -1121,7 +1186,7 @@ void route_b_release_chain_state(const void * ctx_key) {
         if (s.relay_ctx) { ggml_free(s.relay_ctx); s.relay_ctx = nullptr; }
         for (auto & kv : s.plans) {
             if (kv.second.buf) {
-                ggml_backend_buffer_free(kv.second.buf);
+                if (kv.second.owns_buf) ggml_backend_buffer_free(kv.second.buf);
                 kv.second.buf = nullptr;
             }
         }
@@ -1131,6 +1196,16 @@ void route_b_release_chain_state(const void * ctx_key) {
             s.fullalloc_buf = nullptr;
         }
         g_chain_states.erase(it);
+        if (g_chain_states.empty()) {
+            for (auto & skv : g_shared_dev_bufs) {
+                if (skv.second.buf) {
+                    ggml_backend_buffer_free(skv.second.buf);
+                    skv.second.buf = nullptr;
+                    skv.second.cap = 0;
+                }
+            }
+            g_shared_dev_bufs.clear();
+        }
     }
     if (g_active_chain_key == ctx_key) {
         g_active_chain_key = g_active_model_key;
@@ -1225,7 +1300,87 @@ void route_b_set_export_retained(const std::vector<const ggml_tensor*> & ts) {
 }
 #endif
 
+static void route_b_ensure_plan_bindings() {
+    bool any_rebound = false;
+    for (auto & kv : g_plans) {
+        const std::string & D = kv.first;
+        region_plan_t & plan = kv.second;
+        if (D.empty() || plan.owns_buf) continue;
+        auto sit = g_shared_dev_bufs.find(D);
+        if (sit == g_shared_dev_bufs.end() || !sit->second.buf) continue;
+        const shared_dev_buf_t & sb = sit->second;
+        if (plan.buf == sb.buf && plan.buf_gen == sb.gen) continue;
+        plan.buf     = sb.buf;
+        plan.cap     = sb.cap;
+        plan.buf_gen = sb.gen;
+        any_rebound  = true;
+    }
+    if (!any_rebound) return;
+
+    // Rebind captured nodes, views, and relay shells to the grown shared buffer.
+    for (auto & kv : g_layer_nodes) {
+        for (ggml_tensor * nd : kv.second) {
+            if (!nd) continue;
+            if (nd->view_src) {
+                if (nd->view_src->buffer) {
+                    nd->buffer = nd->view_src->buffer;
+                    nd->data   = static_cast<char *>(nd->view_src->data) + nd->view_offs;
+                }
+                continue;
+            }
+            auto dit = g_node_dev.find(nd);
+            if (dit == g_node_dev.end() || dit->second.empty()) continue;
+            auto pit = g_plans.find(dit->second);
+            if (pit == g_plans.end() || !pit->second.buf) continue;
+            region_plan_t & plan = pit->second;
+            char * base = static_cast<char *>(ggml_backend_buffer_get_base(plan.buf));
+            nd->buffer = plan.buf;
+            auto c1i = plan.carry1_off.find(nd);
+            if (c1i != plan.carry1_off.end()) { nd->data = base + c1i->second; continue; }
+            auto cNi = plan.carryN_off.find(nd);
+            if (cNi != plan.carryN_off.end()) { nd->data = base + plan.off_carryN + cNi->second; continue; }
+            auto si = plan.sync_off.find(nd);
+            if (si != plan.sync_off.end()) { nd->data = base + plan.off_sync + si->second; continue; }
+            auto mit = plan.scratch_off.find(nd);
+            if (mit != plan.scratch_off.end()) { nd->data = base + plan.off_scratch + mit->second; continue; }
+        }
+    }
+    for (const route_b_relay_t & r : g_relays) {
+        auto dit = g_node_dev.find(r.dst);
+        if (dit == g_node_dev.end() || dit->second.empty()) continue;
+        auto pit = g_plans.find(dit->second);
+        if (pit == g_plans.end() || !pit->second.buf) continue;
+        region_plan_t & plan = pit->second;
+        char * rbase = static_cast<char *>(ggml_backend_buffer_get_base(plan.buf));
+        r.dst->buffer = plan.buf;
+        auto xi = plan.xfer_off.find(r.dst);
+        if (xi != plan.xfer_off.end()) r.dst->data = rbase + plan.off_xfer + xi->second;
+    }
+    for (ggml_tensor * v : g_relay_views) {
+        if (!v || !v->view_src) continue;
+        v->buffer = v->view_src->buffer;
+        if (v->view_src->data || v->view_src->buffer) {
+            v->data = static_cast<char *>(v->view_src->data) + v->view_offs;
+        }
+    }
+}
+
+bool route_b_device_scratch_window(const char * dev_name,
+                                   ggml_backend_buffer_t * out_buf,
+                                   size_t * out_off_scratch,
+                                   size_t * out_scratch_size) {
+    if (!dev_name || !*dev_name) return false;
+    auto pit = g_plans.find(dev_name);
+    if (pit == g_plans.end() || !pit->second.buf) return false;
+    const region_plan_t & plan = pit->second;
+    if (out_buf)          *out_buf          = plan.buf;
+    if (out_off_scratch)  *out_off_scratch  = plan.off_scratch;
+    if (out_scratch_size) *out_scratch_size = plan.scratch_size;
+    return true;
+}
+
 void route_b_begin_ubatch() {
+    route_b_ensure_plan_bindings();
 #ifdef STREAM_MOE_TEMP
     ++g_dump_ubatch;
 #endif
@@ -1467,6 +1622,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     {
         std::map<int, std::vector<ggml_tensor*>> & all = g_layer_nodes_all;
         g_layer_nodes.clear();
+        std::unordered_set<const ggml_tensor *> kv_gather_chain;
         for (auto & kv : all) {
             for (auto * nd : kv.second) {
                 auto * physical = route_b_op_physical(nd);
@@ -1565,6 +1721,13 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
 
                     if ((nd->op == GGML_OP_MUL_MAT || nd->op == GGML_OP_GET_ROWS) && !stream_moe_is_ple_node(nd)) {
                         try_reanchor_to_leaf(nd->src[0]);
+                        if (nd->op == GGML_OP_GET_ROWS) {
+                            const ggml_tensor * leaf = unwrap_src(nd->src[0]);
+                            if (leaf && leaf->op == GGML_OP_NONE && leaf->buffer &&
+                                ggml_backend_buffer_get_usage(leaf->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                                kv_gather_chain.insert(nd);
+                            }
+                        }
                         // Unfused MHA: MUL_MAT reading CONCAT/CONT KV-anchored tensors
                         if (nd->op == GGML_OP_MUL_MAT) {
                             const ggml_tensor * s0 = unwrap_src(nd->src[0]);
@@ -1584,6 +1747,14 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                         try_reanchor_to_leaf(nd->src[1]);
                     } else if (nd->op == GGML_OP_LIGHTNING_INDEXER) {
                         try_reanchor_to_leaf(nd->src[1]);
+                        // Qwen4 QSA: pooled indexer_k is produced by a KV-anchored GET_ROWS
+                        // (not a raw KV leaf), so follow its producer's physical device.
+                        const ggml_tensor * s1 = unwrap_src(nd->src[1]);
+                        if (s1 && s1->op != GGML_OP_NONE) {
+                            if (auto * sdev = route_b_op_physical(s1)) {
+                                try_reanchor_to_dev(sdev);
+                            }
+                        }
                     } else if (nd->op == GGML_OP_TOP_K) {
                         const ggml_tensor * s0 = unwrap_src(nd->src[0]);
                         if (s0 && s0->op == GGML_OP_LIGHTNING_INDEXER) {
@@ -1591,12 +1762,32 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                                 try_reanchor_to_dev(sdev);
                             }
                         }
-                    } else if (nd->op == GGML_OP_CONT) {
-                        if (auto * ldev = leaf_dev_of(nd->src[0])) {
-                            try_reanchor_to_dev(ldev);
-                        } else {
-                            const ggml_tensor * s0 = unwrap_src(nd->src[0]);
-                            if (s0 && s0->op == GGML_OP_TOP_K) {
+                    } else if (nd->op == GGML_OP_TOP_K_MASK) {
+                        // Keep fused sparse-attention mask generation on the same device as
+                        // TOP_K / LIGHTNING_INDEXER so the [n_kv, ub] mask does not bounce
+                        // through GPU VRAM when KV is on RAM.
+                        const ggml_tensor * s1 = unwrap_src(nd->src[1]);
+                        if (s1 && s1->op == GGML_OP_TOP_K) {
+                            if (auto * sdev = route_b_op_physical(s1)) {
+                                try_reanchor_to_dev(sdev);
+                            }
+                        }
+                    } else if (nd->op == GGML_OP_CONT || nd->op == GGML_OP_ADD || nd->op == GGML_OP_SCALE ||
+                               nd->op == GGML_OP_RMS_NORM || nd->op == GGML_OP_MUL || nd->op == GGML_OP_ROPE ||
+                               nd->op == GGML_OP_SOFT_MAX || nd->op == GGML_OP_SUM_ROWS) {
+                        const ggml_tensor * s0 = unwrap_src(nd->src[0]);
+                        if (s0 && kv_gather_chain.count(s0)) {
+                            // Keep KV-cache pooling chains (e.g. QSA kpool_cache.gather_key_gate ->
+                            // CONT/ADD/SCALE/RMS_NORM/MUL/ROPE -> scatter_pooled) on the KV device
+                            // instead of relaying a ~1 GiB reserve-time gather tensor to GPU.
+                            if (auto * sdev = route_b_op_physical(s0)) {
+                                try_reanchor_to_dev(sdev);
+                                if (physical == sdev) kv_gather_chain.insert(nd);
+                            }
+                        } else if (nd->op == GGML_OP_CONT) {
+                            if (auto * ldev = leaf_dev_of(nd->src[0])) {
+                                try_reanchor_to_dev(ldev);
+                            } else if (s0 && s0->op == GGML_OP_TOP_K) {
                                 if (auto * sdev = route_b_op_physical(s0)) {
                                     try_reanchor_to_dev(sdev);
                                 }

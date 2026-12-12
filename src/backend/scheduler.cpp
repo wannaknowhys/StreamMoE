@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 
 // Per-expert / per-event diagnostics (move, load, alloc, evict, pin ticks) are
 // temporary debug output: compiled only under STREAM_MOE_TEMP (the
@@ -32,6 +33,11 @@ expert_scheduler::~expert_scheduler() {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 #endif
     stop();
+    if (ids_dump_fp_) {
+        std::fflush(ids_dump_fp_);
+        std::fclose(ids_dump_fp_);
+        ids_dump_fp_ = nullptr;
+    }
 #ifdef STREAM_MOE_TEMP
     // Exit-time slot leak audit: after stop() the scheduler thread is gone and
     // llama contexts (which hold the exec pins) are already destroyed, so every
@@ -329,6 +335,23 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
         }
         LOG_INFO("  group " << gi << " tiers: [" << tdesc << "] (LLC="
                  << (group_tiers_[gi].empty() ? "none" : ("pool " + std::to_string(group_tiers_[gi].back()))) << ")");
+    }
+    if (const char* dump_path = std::getenv("STREAM_MOE_DUMP_IDS"); dump_path && dump_path[0] != '\0') {
+        ids_dump_fp_ = std::fopen(dump_path, "wb");
+        if (ids_dump_fp_) {
+            struct {
+                char     magic[4];
+                uint32_t version;
+                uint32_t n_layer;
+                uint32_t n_expert;
+            } fh = { {'S', 'M', 'I', 'D'}, 1u, topo.n_layer, topo.n_expert };
+            std::fwrite(&fh, sizeof(fh), 1, ids_dump_fp_);
+            std::fflush(ids_dump_fp_);
+            LOG_INFO("Expert routing IDs trace dumping enabled -> " << dump_path
+                     << " (n_layer=" << topo.n_layer << ", n_expert=" << topo.n_expert << ")");
+        } else {
+            LOG_ERROR("Failed to open STREAM_MOE_DUMP_IDS path: " << dump_path);
+        }
     }
     return true;
 }
@@ -918,6 +941,8 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
         return false;
     };
 
+    const bool is_non_llc = (lower_tier_hint != UINT32_MAX);
+    stats_.snapshot_lfu_scores(lfu_snap_);
     double victim_val = std::numeric_limits<double>::infinity();
     const int max_pass = (min_cand_val >= 0.0) ? 1 : 2;
     for (int pass = 0; pass < max_pass && victim < 0; ++pass) {
@@ -928,9 +953,6 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
             if (!allow_fresh && protect_layer != UINT32_MAX && L_u == protect_layer) continue;
             uint32_t d_mod = (u_pos + n_g_layers - pos) % n_g_layers;
             if (d_mod == 0) d_mod = n_g_layers;
-            // Belady value-density distance penalty (d_mod^0.85): evicts just-finished L-1
-            // (d_mod = N-1) before upcoming layers, resisting scan thrashing on large batches
-            // while still preserving globally hot experts on small-batch decode.
             const double dist_denom = std::pow(static_cast<double>(d_mod), 0.50);
             const uint32_t b_eff = std::max<uint32_t>(1u, last_pf_nt_);
             const double sole_cost = sole_miss_cost();
@@ -940,28 +962,39 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
                 const uint64_t w = slots_[s].load();
                 if (slot_word_state(w) != SLOT_READY || slot_word_refcount(w) != 0) continue;
                 const uint64_t last = dir_->last_used(L_u, e);
-                if (!allow_fresh && last == 0) continue;
-                const double p_stat = stats_.get_combined_prob(L_u, e);
-                double p_hit = 0.0;
-                if (p_stat > 0.0) {
-                    p_hit = (b_eff == 1u)
-                        ? p_stat
-                        : (1.0 - std::pow(1.0 - std::min(p_stat, 0.999), static_cast<double>(b_eff)));
-                } else if (b_eff >= 16u) {
-                    p_hit = 0.5;
-                } else {
+                if (!allow_fresh && last == 0 && (s < prefetched_slot_.size() && prefetched_slot_[s])) continue;
+                double val = 0.0;
+                if (is_non_llc) {
+                    // VRAM residency: rank directly by long-horizon Decayed-LFU across all layers
+                    // with recency tie-break and mild preference to overwrite replicated copies.
+                    const size_t idx = static_cast<size_t>(L_u) * topo_->n_expert + e;
+                    const double lfu = (idx < lfu_snap_.size()) ? lfu_snap_[idx] : 0.0;
                     const uint64_t recency = (cur > last) ? (cur - last) : 0;
-                    p_hit = 1.0 / (1.0 + static_cast<double>(recency));
-                }
-                double miss_cost = sole_cost;
-                if (lower_tier_hint != UINT32_MAX) {
-                    // Non-LLC (VRAM) eviction overwrites a replicated copy (0.5) or demotes
-                    // a sole copy to RAM via DMA (1.0), rather than incurring an SSD miss.
-                    miss_cost = has_replica_in_lower(L_u, e) ? 0.25 : 1.0;
+                    const double base = lfu + 1e-6 / (1.0 + static_cast<double>(recency));
+                    const double miss_cost = has_replica_in_lower(L_u, e) ? 1.0 : 1.25;
+                    val = base * miss_cost;
                 } else if (has_replica_in_higher(L_u, e)) {
-                    miss_cost = 0.5;
+                    // Redundant LLC replica of an upper-tier expert: strictly lower priority than
+                    // any sole copy so RAM never evicts a unique expert to disk while duplicates exist.
+                    // Among duplicates, evict the hottest upper-tier expert first (least likely to demote).
+                    const size_t idx = static_cast<size_t>(L_u) * topo_->n_expert + e;
+                    const double lfu = (idx < lfu_snap_.size()) ? lfu_snap_[idx] : 0.0;
+                    val = 1e-9 / (1.0 + lfu);
+                } else {
+                    const double p_stat = stats_.get_combined_prob(L_u, e);
+                    double p_hit = 0.0;
+                    if (p_stat > 0.0) {
+                        p_hit = (b_eff == 1u)
+                            ? p_stat
+                            : (1.0 - std::pow(1.0 - std::min(p_stat, 0.999), static_cast<double>(b_eff)));
+                    } else if (b_eff >= 16u) {
+                        p_hit = 0.5;
+                    } else {
+                        const uint64_t recency = (cur > last) ? (cur - last) : 0;
+                        p_hit = 1.0 / (1.0 + static_cast<double>(recency));
+                    }
+                    val = std::max(1e-6, (p_hit * sole_cost) / dist_denom);
                 }
-                const double val = (p_hit * miss_cost) / dist_denom;
                 if (val < best_val) {
                     best_val = val;
                     victim = static_cast<int32_t>(s);
@@ -1731,6 +1764,38 @@ bool expert_scheduler::drain_telemetry() {
             stats_.record_layer_batch(hdr.layer, hdr.n_t,
                                       drain_exp_buf_.data(), drain_cnt_buf_.data(),
                                       hdr.n_active);
+            if (ids_dump_fp_) {
+                const uint16_t n_act = (hdr.n_active <= buf_cap)
+                    ? hdr.n_active : static_cast<uint16_t>(buf_cap);
+                const uint32_t dump_mk_elems = static_cast<uint32_t>(hdr.markov_n_tok) * static_cast<uint32_t>(hdr.markov_k);
+                const bool has_mk = (dump_mk_elems > 0 && dump_mk_elems <= TELEMETRY_MARKOV_SLAB_ELEMS);
+                struct {
+                    uint32_t batch_seq;
+                    uint32_t n_t;
+                    uint16_t layer;
+                    uint16_t n_active;
+                    uint16_t markov_n_tok;
+                    uint16_t markov_k;
+                } rec = {
+                    hdr.batch_seq,
+                    hdr.n_t,
+                    static_cast<uint16_t>(hdr.layer),
+                    n_act,
+                    static_cast<uint16_t>(has_mk ? hdr.markov_n_tok : 0),
+                    static_cast<uint16_t>(has_mk ? hdr.markov_k : 0)
+                };
+                std::fwrite(&rec, sizeof(rec), 1, ids_dump_fp_);
+                if (n_act > 0) {
+                    std::fwrite(drain_exp_buf_.data(), sizeof(uint16_t), n_act, ids_dump_fp_);
+                    std::fwrite(drain_cnt_buf_.data(), sizeof(uint16_t), n_act, ids_dump_fp_);
+                }
+                if (has_mk) {
+                    std::fwrite(drain_tok_buf_, sizeof(uint16_t), dump_mk_elems, ids_dump_fp_);
+                }
+                if ((++ids_dump_records_ & 255u) == 0u) {
+                    std::fflush(ids_dump_fp_);
+                }
+            }
             // Advance global token counter once per ubatch (not once per layer)
             if (!has_token_batch_seq_ || hdr.batch_seq != last_token_batch_seq_) {
                 has_token_batch_seq_ = true;
@@ -1793,8 +1858,9 @@ bool expert_scheduler::drain_telemetry() {
             last_pf_nt_ = hdr.n_t;
             last_pf_tel_tsc_ = now;
             has_last_pf_ctx_ = true;
-            // Proactive cross-layer prefetch for ANY batch size B = hdr.n_t
+            // Reactive hit-driven RAM->VRAM promotion + proactive cross-layer prefetch
             path_a_moves_this_layer_ = 0;
+            maybe_promote_reactive(hdr.layer, hdr.n_t, drain_exp_buf_.data(), n_copy);
             maybe_prefetch_ahead(hdr.layer, hdr.n_t, drain_exp_buf_.data(), n_copy);
         } else if (hdr.kind == TELEMETRY_LAYER_TIMING) {
             if (hdr.tsc_b >= hdr.tsc_a && hdr.tsc_c >= hdr.tsc_b) {
@@ -1921,7 +1987,8 @@ void expert_scheduler::update_ssd_prefetch_cap() {
 }
 
 bool expert_scheduler::promote_expert_nine(uint32_t layer, uint32_t expert, uint32_t dst_pool,
-                                           uint32_t protect_layer, double min_cand_val) {
+                                           uint32_t protect_layer, double min_cand_val,
+                                           double admit_margin) {
     const uint32_t gidx = group_of(layer);
     if (gidx == static_cast<uint32_t>(-1)) return false;
     const expert_state dst_st = dir_->state(layer, expert, dst_pool);
@@ -1941,7 +2008,7 @@ bool expert_scheduler::promote_expert_nine(uint32_t layer, uint32_t expert, uint
     }
     if (src_slot == SLOT_UNASSIGNED) return false;
 
-    const int32_t dst_slot = alloc_or_evict(layer, expert, dst_pool, protect_layer, min_cand_val);
+    const int32_t dst_slot = alloc_or_evict(layer, expert, dst_pool, protect_layer, min_cand_val, admit_margin);
     if (dst_slot < 0) return false;
 
     if (submit_move(layer, expert, src_pool, src_slot, dst_pool, static_cast<uint32_t>(dst_slot),
@@ -1958,6 +2025,84 @@ bool expert_scheduler::promote_expert_nine(uint32_t layer, uint32_t expert, uint
     dir_->transition(layer, expert, dst_pool, EXPERT_ABSENT, SLOT_UNASSIGNED);
     slots_[dst_slot].release_to_empty();
     return false;
+}
+
+void expert_scheduler::maybe_promote_reactive(uint32_t layer, uint32_t n_t,
+                                              const uint16_t* experts, uint16_t n_active) {
+    if (!prefetch_enabled_.load(std::memory_order_relaxed)) return;
+    if (active_present_ || !topo_ || !experts || n_active == 0) return;
+    const uint32_t gidx = group_of(layer);
+    if (gidx >= group_tiers_.size() || group_tiers_[gidx].size() < 2) return;
+
+    const uint32_t dst_pool = group_tiers_[gidx][0];
+    static constexpr uint32_t MAX_REACTIVE_IF = 12u;
+    const uint32_t cur_if = moves_in_flight_.load(std::memory_order_relaxed);
+    if (cur_if >= MAX_REACTIVE_IF) return;
+
+    const uint32_t B = std::max<uint32_t>(1u, n_t);
+    const double exp_mb = group_expert_mb(gidx);
+    const uint32_t n_exp_used = std::max<uint32_t>(1u, topo_->n_expert_used);
+    const uint32_t expected_active = std::min<uint32_t>(topo_->n_expert, B * n_exp_used);
+    const double avg_tok_per_exp = std::max(1.0,
+        static_cast<double>(B * n_exp_used) / static_cast<double>(std::max<uint32_t>(1u, expected_active)));
+    const std::string dev_name = pool_device_name(dst_pool);
+    const bool dev_faster = hw_profile_store::instance().is_dev_faster_than_cpu(dev_name, exp_mb, avg_tok_per_exp);
+    if (!dev_faster && !pool_has_free_slot(gidx, dst_pool)) return;
+
+    const uint32_t per_layer_cap = (B >= 16u) ? 12u : 8u;
+    const uint32_t k_lim = std::min<uint32_t>(per_layer_cap, MAX_REACTIVE_IF - cur_if);
+    if (k_lim == 0u) return;
+
+    uint32_t top_e[12];
+    double   top_s[12];
+    uint32_t n_cand = 0;
+
+    for (uint16_t i = 0; i < n_active; ++i) {
+        const uint32_t e = experts[i];
+        if (e >= topo_->n_expert) continue;
+        const expert_state dst_st = dir_->state(layer, e, dst_pool);
+        if (dst_st == EXPERT_READY || dst_st == EXPERT_LOADING || dst_st == EXPERT_MOVING_IN) continue;
+        bool in_lower = false;
+        for (uint32_t lp = next_tier_pool(gidx, dst_pool); lp != UINT32_MAX; lp = next_tier_pool(gidx, lp)) {
+            if (dir_->find(layer, e, lp) != SLOT_UNASSIGNED) { in_lower = true; break; }
+        }
+        if (!in_lower) continue;
+
+        const double score = stats_.get_lfu_score(layer, e);
+        if (score <= 0.0 && dev_faster) continue;
+
+        if (n_cand < k_lim) {
+            uint32_t pos = n_cand++;
+            while (pos > 0 && score > top_s[pos - 1]) {
+                top_s[pos] = top_s[pos - 1];
+                top_e[pos] = top_e[pos - 1];
+                --pos;
+            }
+            top_s[pos] = score;
+            top_e[pos] = e;
+        } else if (score > top_s[k_lim - 1]) {
+            uint32_t pos = k_lim - 1;
+            while (pos > 0 && score > top_s[pos - 1]) {
+                top_s[pos] = top_s[pos - 1];
+                top_e[pos] = top_e[pos - 1];
+                --pos;
+            }
+            top_s[pos] = score;
+            top_e[pos] = e;
+        }
+    }
+
+    const uint32_t protect_L = (topo_->groups[gidx].layers.size() > 1)
+        ? ((layer + 1u) % topo_->n_layer)
+        : UINT32_MAX;
+    for (uint32_t i = 0; i < n_cand; ++i) {
+        if (moves_in_flight_.load(std::memory_order_relaxed) >= MAX_REACTIVE_IF) break;
+        const double min_val = dev_faster ? top_s[i] : 0.0;
+        if (!promote_expert_nine(layer, top_e[i], dst_pool, protect_L, min_val, 1.12)) {
+            break; // sorted descending: remaining candidates also fail hysteresis
+        }
+        ++path_a_moves_this_layer_;
+    }
 }
 
 void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
@@ -2015,10 +2160,11 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
             // amortized against DMA cost. When GPU is slower than CPU (t_dev >= t_cpu),
             // promo_scale = 0.0 -> fills free VRAM slots once (expanding total cache capacity),
             // then never evicts/thrashes existing VRAM residents.
+            // Long-horizon residency amortizes DMA across many reuses; when GPU is faster than
+            // CPU, do not penalize promotion by single-use DMA cost.
             double promo_scale = 0.0;
             if (t_cpu_exp > t_dev_exp && t_cpu_exp > 0.0) {
-                const double net_save = t_cpu_exp - t_dev_exp;
-                promo_scale = std::min(1.0, net_save / (0.25 * t_cpu_exp + 0.50 * t_dma_ns));
+                promo_scale = 1.0;
             }
             // Keep single-layer GPU work well below Windows WDDM 2s TDR timeout
             // (<= 350 ms) and below CPU's layer window when the GPU is slower than CPU.
@@ -2026,9 +2172,9 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
             const uint32_t tdr_exp_cap = (t_dev_exp > 0.0)
                 ? static_cast<uint32_t>(std::floor(tdr_budget_ns / t_dev_exp))
                 : vram_slots;
-            const double eff_r_gpu = (!dev_faster && t_dev_exp > 0.0)
-                ? (r_gpu * (t_dev_exp / (t_dev_exp + t_dma_ns)))
-                : r_gpu;
+            const double eff_r_gpu = dev_faster
+                ? 1.0
+                : ((t_dev_exp > 0.0) ? (r_gpu * (t_dev_exp / (t_dev_exp + t_dma_ns))) : r_gpu);
             const uint32_t target_gpu_exp = (eff_r_gpu > 0.0)
                 ? std::min<uint32_t>(std::min<uint32_t>(vram_slots, tdr_exp_cap),
                     static_cast<uint32_t>(std::floor(eff_r_gpu * static_cast<double>(expected_active))))
@@ -2147,9 +2293,12 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                         if (gpu_work >= target_gpu_work) break;
                         if (path_a_moves_this_layer_ >= layer_move_cap) break;
                         if (moves_in_flight_.load(std::memory_order_relaxed) >= max_move_if) break;
-                        const double cand_val = (top_p[i] * promo_scale) / dist_denom;
-                        if (!promote_expert_nine(L, top_e[i], dst_pool, protect_L, cand_val)) {
-                            break;
+                        const double cand_lfu = stats_.get_lfu_score(L, top_e[i]);
+                        const double cand_val = (cand_lfu > 0.0)
+                            ? (cand_lfu * promo_scale)
+                            : ((top_p[i] * promo_scale) / dist_denom);
+                        if (!promote_expert_nine(L, top_e[i], dst_pool, protect_L, cand_val, 1.12)) {
+                            continue;
                         }
                         ++path_a_moves_this_layer_;
                         gpu_work += top_w[i];

@@ -112,6 +112,7 @@ bool expert_stats_tracker::init(const std::string& file_path, uint32_t n_layer, 
 
     global_counts_.assign(total_elements, 0);
     adaptive_scores_.assign(total_elements, 0.0);
+    lfu_scores_.assign(total_elements, 0.0);
     ema_scores_.assign(total_elements, 0.0f);
     max_adaptive_score_ = 0.0;
 
@@ -196,6 +197,7 @@ bool expert_stats_tracker::init(const std::string& file_path, uint32_t n_layer, 
     for (size_t i = 0; i < total_elements; ++i) {
         const double sc = static_cast<double>(global_counts_[i]) / static_cast<double>(max_count);
         adaptive_scores_[i] = sc;
+        lfu_scores_[i] = 64.0 * sc;
         if (sc > max_adaptive_score_) max_adaptive_score_ = sc;
     }
 
@@ -290,6 +292,7 @@ void expert_stats_tracker::record_access(uint32_t layer_idx, uint32_t expert_idx
     const size_t idx = index(layer_idx, expert_idx);
     global_counts_[idx]++;
     adaptive_scores_[idx] += 1.0;
+    lfu_scores_[idx] += 1.0;
     if (adaptive_scores_[idx] > max_adaptive_score_) {
         max_adaptive_score_ = adaptive_scores_[idx];
     }
@@ -318,6 +321,7 @@ void expert_stats_tracker::record_layer_batch(uint32_t layer_idx, uint32_t n_t,
         const size_t idx = base + e;
         global_counts_[idx] += c;
         adaptive_scores_[idx] += static_cast<double>(c);
+        lfu_scores_[idx] += static_cast<double>(c);
         if (adaptive_scores_[idx] > max_adaptive_score_) {
             max_adaptive_score_ = adaptive_scores_[idx];
         }
@@ -374,6 +378,11 @@ void expert_stats_tracker::notify_tokens_generated(uint32_t num_tokens) {
         score *= decay_factor;
     }
     max_adaptive_score_ *= decay_factor;
+    // Long-horizon Decayed-LFU (hl = 2048 tokens) for steady-state VRAM residency
+    const double lfu_decay = std::exp2(-static_cast<double>(num_tokens) / 2048.0);
+    for (double& score : lfu_scores_) {
+        score *= lfu_decay;
+    }
 
     if (tokens_since_last_sync_ >= sync_threshold_ && dirty_ && !file_path_.empty()) {
         if (write_est2_locked()) {
@@ -438,6 +447,17 @@ double expert_stats_tracker::score_next_layer_markov(uint32_t next_layer,
     }
     // Markov sum dominates when warmed up; base_prob smoothly breaks ties and covers cold start.
     return mscore + 0.01 * base_prob;
+}
+
+double expert_stats_tracker::get_lfu_score(uint32_t layer_idx, uint32_t expert_idx) const {
+    if (layer_idx >= n_layer_ || expert_idx >= n_expert_) return 0.0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    return lfu_scores_[index(layer_idx, expert_idx)];
+}
+
+void expert_stats_tracker::snapshot_lfu_scores(std::vector<double>& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out = lfu_scores_;
 }
 
 uint64_t expert_stats_tracker::get_global_count(uint32_t layer_idx, uint32_t expert_idx) const {

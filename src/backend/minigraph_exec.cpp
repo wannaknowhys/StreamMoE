@@ -1576,6 +1576,7 @@ struct device_target_t {
     ggml_backend_buffer_t  stage = nullptr;   // uploaded cur/ids/weights/scale
     uint8_t *              arena_map = nullptr;
     uint8_t *              stage_map = nullptr;
+    size_t                 arena_base_off = 0; // base offset inside arena buffer (0 or route_b scratch tail)
     size_t                 arena_used = 0;    // bump region (above result_bytes)
     size_t                 arena_size = 0;
     size_t                 stage_used = 0;
@@ -1584,7 +1585,9 @@ struct device_target_t {
     ggml_tensor *          acc = nullptr;     // device accumulator shell
     ggml_tensor *          result = nullptr;  // single-target direct output shell
     ggml_cgraph *          gf = nullptr;
+    ggml_tensor *          acc_cur = nullptr;        // latest chained view of acc for SET_ROWS / ADD_INPLACE
     bool                   moe_out_same_dev = false; // moe_out buffer is resident on this device
+    bool                   supports_set_rows = false; // backend supports GGML_OP_SET_ROWS (F32 + I32)
 };
 
 struct chain_ctx_t {
@@ -1619,6 +1622,15 @@ struct chain_ctx_t {
     // (docs/DEVICE_DENSE_CLOSURE.md 3.8). Freed at the layer end.
     std::vector<ggml_backend_buffer_t> owned;
     ggml_backend_buffer_type_t         cpu_buft = nullptr;
+    // Per-layer cache of D2H host copies for device-resident source leaves
+    // read by CPU rounds (avoids re-copying `cur` once per CPU round).
+    struct host_src_entry_t {
+        const ggml_tensor * src = nullptr;
+        uint8_t *           buf = nullptr;
+    };
+    static constexpr size_t k_host_src_cache_cap = 16;
+    host_src_entry_t host_src_cache[k_host_src_cache_cap]{};
+    size_t           host_src_cache_n = 0;
 };
 
 // Fold / exit helpers live after bucket_build_t (they need bind_fresh).
@@ -1751,6 +1763,17 @@ struct bucket_build_t {
                 cc.dev->arena_used = off + nbytes;
                 return;
             }
+        } else if (!cc.dev && cc.scratch && nbytes > 0) {
+            // Bump-allocate CPU temporaries out of pre-sized exec_scratch_t::f32
+            // (64-byte relative alignment) to avoid per-round OS heap allocs/faults.
+            const size_t nfloats = (nbytes + sizeof(float) - 1) / sizeof(float);
+            const size_t aligned = (cc.scratch->f32_used + 15u) & ~size_t(15u);
+            if (aligned + nfloats <= cc.scratch->f32.size()) {
+                t->buffer = nullptr;
+                t->data   = cc.scratch->f32.data() + aligned;
+                cc.scratch->f32_used = aligned + nfloats;
+                return;
+            }
         }
         ggml_backend_buffer_type_t bt = cc.dev
             ? ggml_backend_buffer_get_type(cc.dev->arena) : cc.cpu_buft;
@@ -1771,7 +1794,7 @@ struct bucket_build_t {
                 if (ex && ex->layout_ok && seq >= 0 &&
                     seq < (int64_t) ex->out_off.size() && ex->out_off[(size_t) seq] >= 0) {
                     t->buffer = cc.dev->arena;
-                    t->data   = stmoe_buffer_offset(cc.dev->arena, (size_t) ex->out_off[(size_t) seq]);
+                    t->data   = stmoe_buffer_offset(cc.dev->arena, cc.dev->arena_base_off + (size_t) ex->out_off[(size_t) seq]);
                     return;
                 }
             } else {
@@ -1878,9 +1901,21 @@ static ggml_tensor * bucket_source_leaf(chain_ctx_t & c, const ggml_tensor * src
     } else if (src_host) {
         l->data = const_cast<void *>(src->data);
     } else {
-        uint8_t * buf = c.scratch->abytes(bytes);
+        uint8_t * buf = nullptr;
+        for (size_t ci = 0; ci < c.host_src_cache_n; ++ci) {
+            if (c.host_src_cache[ci].src == src) {
+                buf = c.host_src_cache[ci].buf;
+                break;
+            }
+        }
+        if (!buf) {
+            buf = c.scratch->abytes(bytes);
+            tensor_read_host(src, buf, 0, bytes);
+            if (c.host_src_cache_n < chain_ctx_t::k_host_src_cache_cap) {
+                c.host_src_cache[c.host_src_cache_n++] = { src, buf };
+            }
+        }
         l->data = buf;
-        tensor_read_host(src, buf, 0, bytes);
     }
     return l;
 }
@@ -1889,12 +1924,19 @@ static ggml_tensor * bucket_source_leaf(chain_ctx_t & c, const ggml_tensor * src
 // weighted output [d_out, w_b, n_active] becomes a per-token column
 // [d_out, n_active]. Every intermediate/output is bound to the current target
 // (CPU heap/fullalloc or the device arena).
-static ggml_tensor * append_expert_fold(bucket_build_t & b, ggml_tensor * weighted, ggml_tensor * out_dest = nullptr) {
+static ggml_tensor * append_expert_fold(bucket_build_t & b, ggml_tensor * weighted, ggml_tensor * out_dest = nullptr, bool allow_zero_copy = true) {
     if (!weighted) return nullptr;
     chain_ctx_t & c = *b.c;
     const int64_t ne0 = weighted->ne[0];   // d_out
     const int64_t nw  = weighted->ne[1];   // w_b (experts per token)
     const int64_t nt  = weighted->ne[2];   // n_active tokens
+    if (nw == 1 && !out_dest && allow_zero_copy && ggml_is_contiguous(weighted)) {
+        // Zero-copy, zero-compute view: [d_out, 1, n_active] -> [d_out, n_active].
+        ggml_tensor * v = ggml_reshape_2d(c.ctx, weighted, ne0, nt);
+        if (!v) return nullptr;
+        ggml_build_forward_expand(c.gf, v);
+        return v;
+    }
     // Fold path by size (docs/WORK_IN_PROGRESS P1b, measured 2026-09-09): small
     // folds keep the SUM_ROWS reduction (3 ops, low fixed cost - decode); large
     // folds use the per-k view+add chain (upstream fold shape, no CONT/SUM_ROWS;
@@ -2250,7 +2292,9 @@ static ggml_tensor * append_op_bucket(bucket_build_t & b, ggml_tensor * nd) {
         if (!lf) return nullptr;
         cl->src[s] = lf;
     }
-    b.bind_fresh(cl, nf * sizeof(float), true);
+    const size_t cl_bytes = nf * sizeof(float);
+    const bool can_reuse_layout = (cl_bytes <= ggml_nbytes(nd));
+    b.bind_fresh(cl, cl_bytes, can_reuse_layout);
     ggml_build_forward_expand(c.gf, cl);
     b.twin_put(nd, cl);
     return cl;
@@ -2372,7 +2416,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         if (r.pool < buckets.size()) r.pool = buckets[r.pool].first;
     }
     const mix_round_t * rounds   = plan.rounds;
-    const uint32_t      n_rounds = plan.n_rounds;
+    uint32_t            n_rounds = plan.n_rounds;
 
     if (n_rounds == 0) {
         LOG_ERROR("stream_moe: chain_buckets empty round list L" << layer);
@@ -2483,8 +2527,199 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         device_target_t t;
         t.pool = r.pool;
         t.be   = dv->be;
+        {
+            ggml_tensor * probe_a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, 1);
+            ggml_tensor * probe_b  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, 1);
+            ggml_tensor * probe_c  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_tensor * probe_sr = ggml_set_rows(ctx, probe_a, probe_b, probe_c);
+            ggml_backend_dev_t bdev = ggml_backend_get_device(t.be);
+            t.supports_set_rows = bdev && ggml_backend_dev_supports_op(bdev, probe_sr);
+        }
         dev_targets.emplace(r.pool, t);
     }
+
+    // Pool-level round coalescing:
+    // - Device pools: group all hits by token t (ascending, unique) with width rounded up
+    //   to ggml-cuda mm_ids_helper fast-path specializations {2,4,6,8,10,16,32} and unused
+    //   slots padded with id = -1 (skipped in mmvq/mmq/cuBLAS, zero-filled dst, dedup_bcast=true).
+    // - CPU pool: flatten all hits into width = 1, n_active = total_cells (zero-copy fold +
+    //   direct C++ scatter-add into acc_d).
+    static thread_local std::vector<uint8_t>       tl_round_is_coalesced;
+    static thread_local std::vector<uint8_t>       tl_round_is_flat_cpu;
+    static thread_local std::vector<int32_t>       tl_coal_ids;
+    static thread_local std::vector<mix_scatter_t> tl_coal_scatter;
+    static thread_local std::vector<mix_round_t>   tl_coal_rounds;
+    static thread_local std::vector<uint32_t>      tl_tok_cnt;
+    static thread_local std::vector<uint32_t>      tl_tok_pos;
+    static thread_local std::vector<uint32_t>      tl_tok_cur;
+    auto & round_is_coalesced = tl_round_is_coalesced;
+    auto & round_is_flat_cpu  = tl_round_is_flat_cpu;
+    round_is_coalesced.clear();
+    round_is_flat_cpu.clear();
+    {
+        uint32_t pool_order_arr[16];
+        uint32_t pool_rcnt_arr[16] = {};
+        uint32_t n_pools_seen = 0;
+        auto find_pool_idx = [&](uint32_t pool) -> int {
+            for (uint32_t i = 0; i < n_pools_seen; ++i) {
+                if (pool_order_arr[i] == pool) return static_cast<int>(i);
+            }
+            return -1;
+        };
+        for (uint32_t ri = 0; ri < n_rounds; ++ri) {
+            const mix_round_t & r = rounds[ri];
+            if (r.width == 0 || r.n_active == 0) continue;
+            int idx = find_pool_idx(r.pool);
+            if (idx < 0 && n_pools_seen < 16) {
+                idx = static_cast<int>(n_pools_seen++);
+                pool_order_arr[idx] = r.pool;
+                pool_rcnt_arr[idx]  = 0;
+            }
+            if (idx >= 0) ++pool_rcnt_arr[idx];
+        }
+        auto pick_dev_width = [](uint32_t max_w) -> uint32_t {
+            static constexpr uint32_t kFastW[] = { 2, 4, 6, 8, 10, 16, 32 };
+            for (uint32_t w : kFastW) {
+                if (max_w <= w) return w;
+            }
+            return max_w;
+        };
+        auto can_coalesce_pool = [&](uint32_t pool) -> bool {
+            const int idx = find_pool_idx(pool);
+            return idx >= 0 && pool_rcnt_arr[idx] >= 2;
+        };
+        bool any_coalesced = false;
+        for (uint32_t pi = 0; pi < n_pools_seen; ++pi) {
+            if (pool_rcnt_arr[pi] >= 2) { any_coalesced = true; break; }
+        }
+        if (any_coalesced) {
+            auto & coal_ids     = tl_coal_ids;
+            auto & coal_scatter = tl_coal_scatter;
+            auto & coal_rounds  = tl_coal_rounds;
+            auto & tok_cnt      = tl_tok_cnt;
+            auto & tok_pos      = tl_tok_pos;
+            auto & tok_cur      = tl_tok_cur;
+            coal_ids.clear();
+            coal_scatter.clear();
+            coal_rounds.clear();
+            if (coal_ids.capacity() < (size_t) n_k * n_t + 64) {
+                coal_ids.reserve((size_t) n_k * n_t + 64);
+                coal_scatter.reserve((size_t) n_k * n_t + 64);
+            }
+            for (uint32_t pi = 0; pi < n_pools_seen; ++pi) {
+                const uint32_t p = pool_order_arr[pi];
+                if (!can_coalesce_pool(p)) {
+                    for (uint32_t ri = 0; ri < n_rounds; ++ri) {
+                        const mix_round_t & r = rounds[ri];
+                        if (r.pool != p || r.width == 0 || r.n_active == 0) continue;
+                        const uint32_t base_off = static_cast<uint32_t>(coal_ids.size());
+                        const size_t cells = (size_t) r.width * r.n_active;
+                        coal_ids.insert(coal_ids.end(),
+                                        sc.plan_ids.begin() + r.off,
+                                        sc.plan_ids.begin() + r.off + cells);
+                        coal_scatter.insert(coal_scatter.end(),
+                                            sc.plan_scatter.begin() + r.off,
+                                            sc.plan_scatter.begin() + r.off + cells);
+                        mix_round_t nr = r;
+                        nr.off = base_off;
+                        coal_rounds.push_back(nr);
+                        round_is_coalesced.push_back(0);
+                        round_is_flat_cpu.push_back(0);
+                    }
+                    continue;
+                }
+                const bool is_cpu = (p == 0) || !dev_targets.count(p);
+                const uint32_t base_off = static_cast<uint32_t>(coal_ids.size());
+                if (is_cpu) {
+                    for (uint32_t ri = 0; ri < n_rounds; ++ri) {
+                        const mix_round_t & r = rounds[ri];
+                        if (r.pool != p || r.width == 0 || r.n_active == 0) continue;
+                        for (uint32_t s = 0; s < r.width; ++s) {
+                            for (uint32_t a = 0; a < r.n_active; ++a) {
+                                const size_t idx = (size_t) r.off + (size_t) a * r.width + s;
+                                coal_ids.push_back(sc.plan_ids[idx]);
+                                coal_scatter.push_back(sc.plan_scatter[idx]);
+                            }
+                        }
+                    }
+                    const uint32_t total_cells = static_cast<uint32_t>(coal_ids.size()) - base_off;
+                    mix_round_t cr{};
+                    cr.pool     = p;
+                    cr.width    = 1;
+                    cr.n_active = total_cells;
+                    cr.off      = base_off;
+                    coal_rounds.push_back(cr);
+                    round_is_coalesced.push_back(1);
+                    round_is_flat_cpu.push_back(1);
+                } else {
+                    tok_cnt.assign(n_t, 0u);
+                    for (uint32_t ri = 0; ri < n_rounds; ++ri) {
+                        const mix_round_t & r = rounds[ri];
+                        if (r.pool != p || r.width == 0 || r.n_active == 0) continue;
+                        for (uint32_t a = 0; a < r.n_active; ++a) {
+                            const uint32_t t = sc.plan_scatter[(size_t) r.off + (size_t) a * r.width].t;
+                            tok_cnt[t] += r.width;
+                        }
+                    }
+                    uint32_t n_tok_active = 0;
+                    uint32_t max_w = 0;
+                    tok_pos.assign(n_t, UINT32_MAX);
+                    for (uint32_t t = 0; t < n_t; ++t) {
+                        if (tok_cnt[t] > 0) {
+                            tok_pos[t] = n_tok_active++;
+                            if (tok_cnt[t] > max_w) max_w = tok_cnt[t];
+                        }
+                    }
+                    const uint32_t coal_w = pick_dev_width(max_w);
+                    const size_t pad_cells = (size_t) n_tok_active * coal_w;
+                    coal_ids.resize(base_off + pad_cells, -1);
+                    coal_scatter.resize(base_off + pad_cells);
+                    for (uint32_t t = 0; t < n_t; ++t) {
+                        const uint32_t row = tok_pos[t];
+                        if (row == UINT32_MAX) continue;
+                        for (uint32_t s = 0; s < coal_w; ++s) {
+                            coal_scatter[base_off + (size_t) row * coal_w + s] = { t, 0u };
+                        }
+                    }
+                    tok_cur.assign(n_tok_active, 0u);
+                    for (uint32_t ri = 0; ri < n_rounds; ++ri) {
+                        const mix_round_t & r = rounds[ri];
+                        if (r.pool != p || r.width == 0 || r.n_active == 0) continue;
+                        for (uint32_t a = 0; a < r.n_active; ++a) {
+                            const uint32_t t = sc.plan_scatter[(size_t) r.off + (size_t) a * r.width].t;
+                            const uint32_t row = tok_pos[t];
+                            uint32_t & dst_s = tok_cur[row];
+                            for (uint32_t s = 0; s < r.width; ++s) {
+                                const size_t src_idx = (size_t) r.off + (size_t) a * r.width + s;
+                                const size_t dst_idx = base_off + (size_t) row * coal_w + dst_s++;
+                                coal_ids[dst_idx]     = sc.plan_ids[src_idx];
+                                coal_scatter[dst_idx] = sc.plan_scatter[src_idx];
+                            }
+                        }
+                    }
+                    mix_round_t cr{};
+                    cr.pool     = p;
+                    cr.width    = coal_w;
+                    cr.n_active = n_tok_active;
+                    cr.off      = base_off;
+                    coal_rounds.push_back(cr);
+                    round_is_coalesced.push_back(1);
+                    round_is_flat_cpu.push_back(0);
+                }
+            }
+            sc.plan_ids.swap(coal_ids);
+            sc.plan_scatter.swap(coal_scatter);
+            sc.plan_rounds.swap(coal_rounds);
+            rounds   = sc.plan_rounds.data();
+            n_rounds = static_cast<uint32_t>(sc.plan_rounds.size());
+        }
+    }
+    auto is_round_flat_cpu = [&](uint32_t ri) -> bool {
+        return ri < round_is_flat_cpu.size() && round_is_flat_cpu[ri] != 0;
+    };
+    auto is_round_coalesced = [&](uint32_t ri) -> bool {
+        return ri < round_is_coalesced.size() && round_is_coalesced[ri] != 0;
+    };
 
     const size_t acc_sz = (size_t)(d_out * n_t);
     const size_t acc_bytes = acc_sz * sizeof(float);
@@ -2496,7 +2731,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         stage_est += (size_t) d_in * n_t * sizeof(float)   // cur full source
                    + (size_t) n_k * n_t * sizeof(float)    // routing-weight flat source
                    + (size_t) n_expert * sizeof(float)     // per-expert scale table
-                   + cells * sizeof(int32_t) * 4 + 4096;   // ids + idx leaves
+                   + cells * sizeof(int32_t) * 6 + 8192;   // ids + idx leaves + rank slices
     }
     // External leaves uploaded to the device staging (bucket_ext_leaf ->
     // bucket_upload_leaf): every closure-node src whose unwrapped producer is
@@ -2556,6 +2791,25 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         }
         if (n_per_slot < 2) n_per_slot = 2;   // safety margin (tiny vs the fold)
     }
+    // Count non-slot-narrowed closure nodes (e.g. Gemma-4 REPEAT [1, n_expert, n_t])
+    // whose coalesced output can exceed their original layout slot when r.n_active > n_t.
+    size_t extra_per_active_f32 = 0;
+    for (const auto * cn : ex->compute) {
+        if (!cn || cn->op == GGML_OP_MUL_MAT_ID) continue;
+        const bool is_out = cn->name && strstr(cn->name, "ffn_moe_out") != nullptr;
+        if (is_out || (cn->op == GGML_OP_ADD && !(cn->name && strstr(cn->name, "ffn_moe_"))))
+            continue;
+        if (cn->ne[2] == (int64_t) n_t && !(cn->ne[1] == (int64_t) n_k && cn->ne[0] != (int64_t) n_k)) {
+            extra_per_active_f32 += (size_t) cn->ne[0] * (size_t) cn->ne[1] * (size_t) cn->ne[3];
+        }
+    }
+    uint32_t n_cpu_rounds = 0;
+    for (uint32_t ri = 0; ri < n_rounds; ++ri) {
+        const mix_round_t & r = rounds[ri];
+        if (r.width == 0 || r.n_active == 0) continue;
+        if (r.pool == 0 || !dev_targets.count(r.pool)) ++n_cpu_rounds;
+    }
+    bool has_cpu_round = (n_cpu_rounds > 0);
     // Executor scratch (P1-c): reserve the layer's exact i32/f32 need once so
     // the bump never reallocates a leaf's data pointer mid-build. CPU targets
     // fold into f32; device targets use their arena bump.
@@ -2565,28 +2819,34 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             const mix_round_t & r = rounds[ri];
             if (r.width == 0 || r.n_active == 0) continue;
             const size_t cells = (size_t) r.width * r.n_active;
-            i32_need += 2 * cells + 2 * r.n_active + (size_t) n_per_slot * cells;
+            i32_need += 2 * cells + 4 * r.n_active + (size_t) n_per_slot * cells;
             device_target_t * dt = nullptr;
             if (r.pool != 0) {
                 auto it = dev_targets.find(r.pool);
                 if (it != dev_targets.end()) dt = &it->second;
             }
             if (!dt) {
-                // CPU target: fold pc/s/acc + cur/per-slot gather outputs all
-                // land in the f32 scratch (bind_fresh(..., false)).
-                f32_need += cells * (size_t) d_out + 2 * (size_t) d_out * r.n_active
-                          + (size_t) d_in * r.n_active + (size_t) n_per_slot * cells;
+                // CPU target: when width == 1 && n_cpu_rounds == 1, append_expert_fold
+                // is zero-copy (no pc/s/acc buffers needed).
+                const bool zc_fold = (r.width == 1 && n_cpu_rounds == 1);
+                if (!zc_fold) {
+                    f32_need += cells * (size_t) d_out + 2 * (size_t) d_out * r.n_active;
+                }
+                if (r.n_active > n_t && extra_per_active_f32 > 0) {
+                    f32_need += extra_per_active_f32 * r.n_active + 64;
+                }
+                f32_need += (size_t) d_in * r.n_active + (size_t) n_per_slot * cells + 256;
             }
         }
         if (!ex->layout_ok) {
             // twins fall back to the f32 scratch when verify had no layout
-            for (const auto * cn : ex->compute) f32_need += (ggml_nbytes(cn) + 3) / 4;
+            for (const auto * cn : ex->compute) f32_need += (ggml_nbytes(cn) + 3) / 4 + 16;
         }
         sc.i32.resize(i32_need + 64);
         sc.f32.resize(f32_need + 64);
-        // Device-source leaves read on a CPU round get their own grow-only host
-        // block: one copy per reference per round (an upper bound on ext_ref).
-        sc.leaf_host.resize(ext_ref * (n_rounds ? n_rounds : 1) + 64);
+        // Device-source leaves read on CPU rounds are cached per unique src in
+        // chain_ctx_t::host_src_cache, so 2x ext_ref is a generous upper bound.
+        sc.leaf_host.resize(ext_ref * 2 + 64);
     }
     auto align128 = [](size_t x) { return (x + 127u) & ~size_t(127u); };
     std::unordered_map<uint32_t, size_t> pool_bump;
@@ -2594,22 +2854,19 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         const mix_round_t & r = rounds[ri];
         if (r.width == 0 || r.n_active == 0) continue;
         const size_t cells = (size_t) r.width * r.n_active;
-        size_t b = align128(cells * (size_t) d_out * sizeof(float))            // pc [w,d,nt]
-                 + align128((size_t) d_out * r.n_active * sizeof(float))       // s  [1,d,nt] / accA
-                 + align128((size_t) d_out * r.n_active * sizeof(float))       // acc[d,nt]   / accB
-                 + align128((size_t) d_out * n_t * sizeof(float))              // per_token scatter
-                 + align128((size_t) d_in * r.n_active * sizeof(float))        // cur gather
-                 + (size_t) n_per_slot * align128(cells * sizeof(float));      // per-slot gathers
-        pool_bump[r.pool] += b;
-    }
-    bool has_cpu_round = false;
-    for (uint32_t ri = 0; ri < n_rounds; ++ri) {
-        const mix_round_t & r = rounds[ri];
-        if (r.width == 0 || r.n_active == 0) continue;
-        if (r.pool == 0 || !dev_targets.count(r.pool)) {
-            has_cpu_round = true;
-            break;
+        size_t b = 0;
+        if (r.width > 1) {
+            b += align128(cells * (size_t) d_out * sizeof(float))            // pc [w,d,nt]
+               + align128((size_t) d_out * r.n_active * sizeof(float))       // s  [1,d,nt] / accA
+               + align128((size_t) d_out * r.n_active * sizeof(float));      // acc[d,nt]   / accB
         }
+        if (r.n_active > n_t && extra_per_active_f32 > 0) {
+            b += align128(extra_per_active_f32 * r.n_active * sizeof(float));
+        }
+        b += align128((size_t) d_out * n_t * sizeof(float))                  // old_rows scatter
+           + align128((size_t) d_in * r.n_active * sizeof(float))            // cur gather
+           + (size_t) n_per_slot * align128(cells * sizeof(float));          // per-slot gathers
+        pool_bump[r.pool] += b;
     }
     {
         uint64_t nr = 0, ndev = 0, ncpu = 0;
@@ -2625,7 +2882,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         g_perf_cpu_rounds.fetch_add(ncpu, std::memory_order_relaxed);
     }
     const bool single_dev_target = (dev_targets.size() == 1 && !has_cpu_round);
-    const bool single_target = (n_rounds == 1 &&
+    const bool single_target = (n_rounds == 1 && !is_round_coalesced(0) &&
                                 rounds[0].n_active == n_t && rounds[0].width == n_k);
     ggml_tensor * moe_out = nullptr;
     for (const auto * cn : ex->compute) {
@@ -2651,18 +2908,48 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
 
         device_exec_ctx_t * dv = stream_moe_backend_device_exec(t.pool);
         const size_t base = ex->layout_ok ? ((ex->result_bytes + 127u) & ~size_t(127u)) : 0;
-        t.acc_off    = base;
-        t.arena_used = base + acc_bytes;
-        const size_t arena_bytes = t.arena_used + pool_bump[t.pool];
-        if (!stream_moe_backend_device_ensure(t.pool, arena_bytes, stage_est)) {
-            LOG_ERROR("stream_moe: device arena/stage alloc failed pool " << t.pool);
-            return GGML_STATUS_FAILED;
+        const size_t moe_arena_bytes = base + acc_bytes + pool_bump[t.pool];
+
+        // 3-in-1 shared device scratch arena: if the active route_b_chain plan's
+        // within-layer scratch window has enough unused dead tail after layer L's
+        // live scratch [0..base), carve MoE t.arena directly out of plan.buf with
+        // zero extra device allocation.
+        ggml_backend_buffer_t rb_buf = nullptr;
+        size_t rb_off_scratch = 0, rb_scratch_size = 0;
+        const char * dev_name = (dv && dv->dev) ? ggml_backend_dev_name(dv->dev) : nullptr;
+        const bool can_carve_rb = dev_name &&
+            route_b_device_scratch_window(dev_name, &rb_buf, &rb_off_scratch, &rb_scratch_size) &&
+            rb_buf != nullptr && dv && ggml_backend_buffer_get_type(rb_buf) == dv->arena_buft &&
+            rb_scratch_size >= base + moe_arena_bytes;
+
+        if (can_carve_rb) {
+            if (!stream_moe_backend_device_ensure(t.pool, 0, stage_est)) {
+                LOG_ERROR("stream_moe: device stage alloc failed pool " << t.pool);
+                return GGML_STATUS_FAILED;
+            }
+            const size_t safe_tail_off = rb_off_scratch + base;
+            t.arena          = rb_buf;
+            t.arena_base_off = safe_tail_off;
+            t.acc_off        = safe_tail_off + base;
+            t.arena_used     = safe_tail_off + base + acc_bytes;
+            t.arena_size     = rb_off_scratch + rb_scratch_size;
+            t.arena_map      = static_cast<uint8_t *>(stmoe_dev_buffer_host_ptr(rb_buf));
+        } else {
+            if (!stream_moe_backend_device_ensure(t.pool, moe_arena_bytes, stage_est)) {
+                LOG_ERROR("stream_moe: device arena/stage alloc failed pool " << t.pool);
+                return GGML_STATUS_FAILED;
+            }
+            t.arena          = dv->arena;
+            t.arena_base_off = 0;
+            t.acc_off        = base;
+            t.arena_used     = base + acc_bytes;
+            t.arena_size     = dv->arena ? ggml_backend_buffer_get_size(dv->arena) : 0;
+            t.arena_map      = dv->arena_map;
         }
-        t.arena = dv->arena; t.stage = dv->stage;
-        t.arena_map = dv->arena_map; t.stage_map = dv->stage_map;
-        t.arena_size = dv->arena ? ggml_backend_buffer_get_size(dv->arena) : 0;
+        t.stage      = dv->stage;
+        t.stage_map  = dv->stage_map;
         t.stage_size = dv->stage ? ggml_backend_buffer_get_size(dv->stage) : 0;
-        t.gf = ggml_new_graph_custom(ctx, 4096, false);
+        t.gf = ggml_new_graph_custom(ctx, (n_t <= 8) ? 512 : 4096, false);
         t.acc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, n_t);
         t.acc->nb[0] = 4; t.acc->nb[1] = (size_t) d_out * 4;
         const bool moe_out_contiguous = moe_out && moe_out->data &&
@@ -2677,13 +2964,15 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         if (t.arena_map && t.acc->buffer == t.arena) {
             std::memset(t.arena_map + t.acc_off, 0, acc_bytes);
         } else {
-            const std::vector<float> zeros(acc_sz, 0.0f);   // zero acc_d on the device
-            ggml_backend_tensor_set(t.acc, zeros.data(), 0, acc_bytes);
+            ggml_backend_tensor_memset(t.acc, 0, 0, acc_bytes);
         }
+        t.acc_cur = t.acc;
     }
 
-    if (c.acc_d.size() < acc_sz) c.acc_d.assign(acc_sz, 0.0f);
-    std::fill(c.acc_d.begin(), c.acc_d.end(), 0.0f);
+    if (!direct_out && !single_dev_target) {
+        if (c.acc_d.size() < acc_sz) c.acc_d.resize(acc_sz);
+        std::memset(c.acc_d.data(), 0, acc_bytes);
+    }
 
 #ifdef STREAM_MOE_TEMP
     // ACC / SUM_ROWS micro-bench (STREAM_MOE_TMP_ACC_BENCH=1), min of 5, on the
@@ -2745,6 +3034,20 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     tmr_acc_t & _tt = (n_t == 1) ? g_tail_dec : g_tail_pre;
     auto _ch_t0 = std::chrono::steady_clock::now();
 #endif
+    std::vector<int32_t> slot_by_exp(n_expert, -1);
+    for (const auto & h : pins) {
+        if (h.pinned && h.layer == static_cast<uint32_t>(layer) && h.expert < n_expert) {
+            slot_by_exp[h.expert] = h.slot;
+        }
+    }
+    struct cpu_scatter_entry_t {
+        ggml_tensor *   per_token;
+        const int32_t * t_sorted;
+        uint32_t        n_active;
+    };
+    std::vector<cpu_scatter_entry_t> cpu_scatters;
+    cpu_scatters.reserve(n_rounds);
+
     ggml_tensor * cpu_result = nullptr;
     for (uint32_t ri = 0; ri < n_rounds; ++ri) {
         const mix_round_t & r = rounds[ri];
@@ -2757,25 +3060,50 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         if (!dt) has_cpu_round = true;
         c.dev = dt;
         c.gf  = dt ? dt->gf : gf_cpu;
+        const bool r_coalesced = is_round_coalesced(ri);
+        const bool r_flat_cpu  = is_round_flat_cpu(ri);
         b.r = &r;
         b.w_b = r.width; b.n_active = r.n_active;
-        b.tok_full  = (r.n_active == n_t);
-        b.cell_full = b.tok_full && (r.width == n_k);
+        b.tok_full  = (!r_flat_cpu) && (r.n_active == n_t);
+        b.cell_full = b.tok_full && (!r_coalesced) && (r.width == n_k);
 
-        // scatter_plan: t_round[a] = original token of round column a; order[i]
-        // = round column of tight column i; segs = acc arithmetic runs.
+        // Build tight column order: coalesced rounds keep identity order so
+        // rank-slice boundaries stay contiguous; non-coalesced fast scatter paths
+        // sort ascending by token index; backends without SET_ROWS use scatter_plan.
         b.t_round = reinterpret_cast<uint32_t *>(c.scratch->a32(r.n_active));
         for (uint32_t a = 0; a < r.n_active; ++a) {
             b.t_round[a] = b.scat(a, 0).t;
         }
-        scatter_plan_t sp = build_scatter_plan(b.t_round, r.n_active, n_t,
-                                               c.scratch->sp_order, c.scratch->sp_segs);
-        if (sp.n_order != r.n_active) {
-            LOG_ERROR("stream_moe: chain_buckets scatter_plan failed L" << layer
-                      << " round " << ri << " (n_active " << r.n_active << ")");
-            return GGML_STATUS_FAILED;
+        const bool use_fast_scatter = (!dt) || dt->supports_set_rows || direct_out || b.tok_full;
+        scatter_plan_t sp{};
+        if (r_coalesced) {
+            c.scratch->sp_order.resize(r.n_active);
+            for (uint32_t i = 0; i < r.n_active; ++i) {
+                c.scratch->sp_order[i] = i;
+            }
+            b.order = c.scratch->sp_order.data();
+        } else if (use_fast_scatter) {
+            c.scratch->sp_order.resize(r.n_active);
+            bool sorted = true;
+            for (uint32_t i = 0; i < r.n_active; ++i) {
+                c.scratch->sp_order[i] = i;
+                if (i > 0 && b.t_round[i - 1] > b.t_round[i]) sorted = false;
+            }
+            if (!sorted) {
+                std::sort(c.scratch->sp_order.begin(), c.scratch->sp_order.end(),
+                          [&](uint32_t a, uint32_t b_idx) { return b.t_round[a] < b.t_round[b_idx]; });
+            }
+            b.order = c.scratch->sp_order.data();
+        } else {
+            sp = build_scatter_plan(b.t_round, r.n_active, n_t,
+                                    c.scratch->sp_order, c.scratch->sp_segs);
+            if (sp.n_order != r.n_active) {
+                LOG_ERROR("stream_moe: chain_buckets scatter_plan failed L" << layer
+                          << " round " << ri << " (n_active " << r.n_active << ")");
+                return GGML_STATUS_FAILED;
+            }
+            b.order = sp.order;
         }
-        b.order = sp.order;
 
         // tight-order ids (expert id + pool-local slot id).
         const size_t n_cells = (size_t) r.width * r.n_active;
@@ -2789,8 +3117,14 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             const uint32_t a = b.order[i];
             for (uint32_t s = 0; s < r.width; ++s) {
                 const int32_t e = b.rid(a, s);
+                const size_t idx = (size_t) i * r.width + s;
+                if (e == -1 && r_coalesced && dt != nullptr) {
+                    b.ids_exp[idx]  = 0;
+                    b.ids_slot[idx] = -1;
+                    continue;
+                }
                 if (e < 0 || e >= static_cast<int32_t>(n_expert)) { ok = false; break; }
-                const int32_t slot = pin_slot(pins, (uint32_t) layer, (uint32_t) e);
+                const int32_t slot = slot_by_exp[static_cast<size_t>(e)];
                 if (slot < 0) { ok = false; break; }
                 const expert_scheduler::subpool_t * osp = c.sched->subpool_of_slot(slot);
                 if (!osp) { ok = false; break; }
@@ -2799,7 +3133,6 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     LOG_ERROR("stream_moe: mixed subpool in round L" << layer);
                     ok = false; break;
                 }
-                const size_t idx = (size_t) i * r.width + s;
                 b.ids_exp[idx]  = e;
                 b.ids_slot[idx] = slot - static_cast<int32_t>(osp->slot_begin);
             }
@@ -2823,7 +3156,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 out_dest = moe_out;
             }
         }
-        ggml_tensor * per_token = append_expert_fold(b, last, out_dest);
+        const bool allow_zc_fold = (dt != nullptr) || (n_cpu_rounds == 1);
+        ggml_tensor * per_token = append_expert_fold(b, last, out_dest, allow_zc_fold);
         if (!per_token) return GGML_STATUS_FAILED;
         if (per_token->ne[1] != (int64_t) r.n_active) {
             LOG_ERROR("stream_moe: chain_buckets fold width " << per_token->ne[1]
@@ -2841,24 +3175,46 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     b.bind_fresh(per_token, (size_t)(c.d_out * c.n_t) * sizeof(float), false);
                 }
             }
-        } else {
-            // acc_d[d_out, n_t] += per_token tight columns, one ggml_acc per run.
-            ggml_tensor * acc = nullptr;
-            if (dt) {
-                acc = dt->acc;
-            } else {
-                acc = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, c.d_out, c.n_t);
-                acc->nb[0] = 4; acc->nb[1] = (size_t)(c.d_out) * 4;
-                acc->data = c.acc_d.data();
+        } else if (!dt) {
+            // CPU round: expand per_token once and scatter-add into c.acc_d directly
+            // on the host after gf_cpu completes (eliminates thousands of GGML_OP_ACC
+            // graph nodes and OpenMP barriers per layer).
+            int32_t * t_sorted = c.scratch->a32(r.n_active);
+            for (uint32_t i = 0; i < r.n_active; ++i) {
+                t_sorted[i] = static_cast<int32_t>(b.t_round[b.order[i]]);
             }
+            ggml_build_forward_expand(c.gf, per_token);
+            cpu_scatters.push_back({ per_token, t_sorted, r.n_active });
+        } else if (b.tok_full) {
+            // Device round covering all n_t tokens in ascending order 0..n_t-1.
+            ggml_tensor * a = ggml_add_inplace(c.ctx, dt->acc_cur, per_token);
+            dt->acc_cur = a;
+            ggml_build_forward_expand(c.gf, a);
+        } else if (dt->supports_set_rows) {
+            int32_t * t_sorted = c.scratch->a32(r.n_active);
+            for (uint32_t i = 0; i < r.n_active; ++i) {
+                t_sorted[i] = static_cast<int32_t>(b.t_round[b.order[i]]);
+            }
+            // Device sparse scatter-add in 3 ops: GET_ROWS + ADD_INPLACE + SET_ROWS.
+            int64_t ine[4] = { (int64_t) r.n_active, 1, 1, 1 };
+            size_t  inb[4] = { 4, (size_t) r.n_active * 4, (size_t) r.n_active * 4,
+                               (size_t) r.n_active * 4 };
+            ggml_tensor * idx_leaf = bucket_upload_leaf(c, GGML_TYPE_I32, ine, inb, t_sorted);
+            ggml_tensor * old_rows = ggml_get_rows(c.ctx, dt->acc_cur, idx_leaf);
+            b.bind_fresh(old_rows, static_cast<size_t>(c.d_out) * r.n_active * sizeof(float), false);
+            ggml_tensor * sum_rows = ggml_add_inplace(c.ctx, old_rows, per_token);
+            ggml_tensor * sr = ggml_set_rows(c.ctx, dt->acc_cur, sum_rows, idx_leaf);
+            dt->acc_cur = sr;
+            ggml_build_forward_expand(c.gf, sr);
+        } else {
+            // Fallback for device backends without GGML_OP_SET_ROWS: acc_inplace per run.
+            ggml_tensor * acc = dt->acc;
             const size_t col = (size_t)(c.d_out) * 4;
             for (uint32_t si = 0; si < sp.n_segs; ++si) {
                 const scatter_seg_t & seg = sp.segs[si];
                 if (seg.len == 0) continue;
                 ggml_tensor * pv = ggml_view_2d(c.ctx, per_token, c.d_out, seg.len,
                                                 per_token->nb[1], (size_t) seg.src * per_token->nb[1]);
-                // nb2/nb3 must be > the 2D src1 element span: the vulkan ACC shader
-                // divides by them (the CPU kernel ignores them for a 2D src1).
                 ggml_tensor * a = ggml_acc_inplace(c.ctx, acc, pv,
                                                    (size_t) seg.delta * col, acc_bytes, acc_bytes,
                                                    (size_t) seg.dst * col);
@@ -3192,6 +3548,18 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             LOG_ERROR("stream_moe: CPU chain graph compute failed L" << layer);
             return GGML_STATUS_FAILED;
         }
+        for (const auto & cs : cpu_scatters) {
+            const uint8_t * src_base = static_cast<const uint8_t *>(cs.per_token->data);
+            if (!src_base) continue;
+            const size_t src_nb1 = cs.per_token->nb[1];
+            for (uint32_t i = 0; i < cs.n_active; ++i) {
+                float * dst = c.acc_d.data() + static_cast<size_t>(cs.t_sorted[i]) * c.d_out;
+                const float * row = reinterpret_cast<const float *>(src_base + static_cast<size_t>(i) * src_nb1);
+                for (int64_t j = 0; j < c.d_out; ++j) {
+                    dst[j] += row[j];
+                }
+            }
+        }
         if (c.sched && hw_cpu_tok_hits > 0.0 && hw_total_tok_hits > 0.0) {
             const double cpu_ns = std::chrono::duration<double, std::nano>(
                 std::chrono::steady_clock::now() - hw_cpu_t0).count();
@@ -3207,6 +3575,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     std::vector<const float *> accs;
     accs.reserve(1 + dev_targets.size());
     if (!direct_out) accs.push_back(c.acc_d.data());
+    bool gpu_folded = false;
     size_t di = 0;
     for (auto & kv : dev_targets) {
         device_target_t & t = kv.second;
@@ -3221,26 +3590,32 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         }
         _tt0 = std::chrono::steady_clock::now();
 #endif
+        const bool single_dev_target = (dev_targets.size() == 1 && !has_cpu_round);
+        const bool moe_out_same_dev = t.moe_out_same_dev;
+        const bool moe_out_contiguous_fast = moe_out && moe_out->data &&
+            moe_out->nb[0] == sizeof(float) && moe_out->nb[1] == (size_t) d_out * sizeof(float);
+        const bool can_async_gpu_fold = (!direct_out && !single_dev_target && dev_targets.size() == 1 &&
+            moe_out_same_dev && moe_out_contiguous_fast && t.acc && t.acc->data != moe_out->data);
         const auto hw_sync_t0 = std::chrono::steady_clock::now();
-        ggml_backend_synchronize(t.be);
-        if (c.sched && hw_total_tok_hits > 0.0 && !hw_dev_probed[t.pool]) {
-            const auto hw_sync_t1 = std::chrono::steady_clock::now();
-            auto it_sub = hw_dev_submit_t0.find(t.pool);
-            auto it_hit = hw_dev_tok_hits.find(t.pool);
-            if (it_sub != hw_dev_submit_t0.end() && it_hit != hw_dev_tok_hits.end() && it_hit->second > 0.0) {
-                const double sync_wait_ns = std::chrono::duration<double, std::nano>(hw_sync_t1 - hw_sync_t0).count();
-                const double dev_wall_ns  = std::chrono::duration<double, std::nano>(hw_sync_t1 - it_sub->second).count();
-                const bool exact_sample   = (gf_cpu->n_nodes == 0) || (sync_wait_ns >= 200'000.0);
-                const uint32_t dev_n_exp  = std::max<uint32_t>(1u, static_cast<uint32_t>(
-                    std::round(static_cast<double>(hw_layer_active_exp) * (it_hit->second / hw_total_tok_hits))));
-                c.sched->record_compute_sample(t.pool, dev_wall_ns, dev_n_exp, it_hit->second, layer, !exact_sample);
+        if (!can_async_gpu_fold) {
+            ggml_backend_synchronize(t.be);
+            if (c.sched && hw_total_tok_hits > 0.0 && !hw_dev_probed[t.pool]) {
+                const auto hw_sync_t1 = std::chrono::steady_clock::now();
+                auto it_sub = hw_dev_submit_t0.find(t.pool);
+                auto it_hit = hw_dev_tok_hits.find(t.pool);
+                if (it_sub != hw_dev_submit_t0.end() && it_hit != hw_dev_tok_hits.end() && it_hit->second > 0.0) {
+                    const double sync_wait_ns = std::chrono::duration<double, std::nano>(hw_sync_t1 - hw_sync_t0).count();
+                    const double dev_wall_ns  = std::chrono::duration<double, std::nano>(hw_sync_t1 - it_sub->second).count();
+                    const bool exact_sample   = (gf_cpu->n_nodes == 0) || (sync_wait_ns >= 200'000.0);
+                    const uint32_t dev_n_exp  = std::max<uint32_t>(1u, static_cast<uint32_t>(
+                        std::round(static_cast<double>(hw_layer_active_exp) * (it_hit->second / hw_total_tok_hits))));
+                    c.sched->record_compute_sample(t.pool, dev_wall_ns, dev_n_exp, it_hit->second, layer, !exact_sample);
+                }
             }
         }
 #ifdef STREAM_MOE_TEMP
         { g_tsync.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _tt0).count(); g_tsync.n++; _tt0 = std::chrono::steady_clock::now(); }
 #endif
-        const bool single_dev_target = (dev_targets.size() == 1 && !has_cpu_round);
-        const bool moe_out_same_dev = t.moe_out_same_dev;
         if (direct_out) {
             // single target: the device result IS the layer output
             if (t.result) {
@@ -3281,13 +3656,57 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 }
             }
         } else {
-            dev_accs[di].assign(acc_sz, 0.0f);
-            if (t.arena_map && t.acc && t.acc->buffer == t.arena && acc_bytes <= 65536) {
-                std::memcpy(dev_accs[di].data(), t.arena_map + t.acc_off, acc_bytes);
+            const bool moe_out_contiguous = moe_out && moe_out->data &&
+                moe_out->nb[0] == sizeof(float) && moe_out->nb[1] == (size_t) d_out * sizeof(float);
+            if (dev_targets.size() == 1 && moe_out_same_dev && moe_out_contiguous &&
+                t.acc && t.acc->data != moe_out->data) {
+                // Fast GPU-side fold: upload CPU acc directly into moe_out (1 H2D)
+                // and run 1-node GPU add_inplace(moe_out, t.acc), avoiding D2H + CPU fold + H2D.
+                ggml_tensor * moe_leaf = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, n_t);
+                moe_leaf->nb[0]  = sizeof(float);
+                moe_leaf->nb[1]  = static_cast<size_t>(d_out) * sizeof(float);
+                moe_leaf->buffer = moe_out->buffer;
+                moe_leaf->data   = moe_out->data;
+                ggml_backend_tensor_set_async(t.be, moe_leaf, c.acc_d.data(), 0, acc_bytes);
+
+                ggml_tensor * acc_leaf = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, n_t);
+                acc_leaf->nb[0]  = sizeof(float);
+                acc_leaf->nb[1]  = static_cast<size_t>(d_out) * sizeof(float);
+                acc_leaf->buffer = t.acc->buffer;
+                acc_leaf->data   = t.acc->data;
+
+                ggml_tensor * fold_add = ggml_add_inplace(ctx, moe_leaf, acc_leaf);
+                ggml_cgraph * gf_fold  = ggml_new_graph_custom(ctx, 16, false);
+                ggml_build_forward_expand(gf_fold, fold_add);
+                const ggml_status fst = ggml_backend_graph_compute_async(t.be, gf_fold);
+                if (fst != GGML_STATUS_SUCCESS) {
+                    LOG_ERROR("stream_moe: gpu mixed fold failed L" << layer);
+                    return fst;
+                }
+                ggml_backend_synchronize(t.be);
+                if (c.sched && hw_total_tok_hits > 0.0 && !hw_dev_probed[t.pool]) {
+                    const auto hw_sync_t1 = std::chrono::steady_clock::now();
+                    auto it_sub = hw_dev_submit_t0.find(t.pool);
+                    auto it_hit = hw_dev_tok_hits.find(t.pool);
+                    if (it_sub != hw_dev_submit_t0.end() && it_hit != hw_dev_tok_hits.end() && it_hit->second > 0.0) {
+                        const double sync_wait_ns = std::chrono::duration<double, std::nano>(hw_sync_t1 - hw_sync_t0).count();
+                        const double dev_wall_ns  = std::chrono::duration<double, std::nano>(hw_sync_t1 - it_sub->second).count();
+                        const bool exact_sample   = (gf_cpu->n_nodes == 0) || (sync_wait_ns >= 200'000.0);
+                        const uint32_t dev_n_exp  = std::max<uint32_t>(1u, static_cast<uint32_t>(
+                            std::round(static_cast<double>(hw_layer_active_exp) * (it_hit->second / hw_total_tok_hits))));
+                        c.sched->record_compute_sample(t.pool, dev_wall_ns, dev_n_exp, it_hit->second, layer, !exact_sample);
+                    }
+                }
+                gpu_folded = true;
             } else {
-                ggml_backend_tensor_get(t.acc, dev_accs[di].data(), 0, acc_bytes);
+                dev_accs[di].assign(acc_sz, 0.0f);
+                if (t.arena_map && t.acc && t.acc->buffer == t.arena && acc_bytes <= 65536) {
+                    std::memcpy(dev_accs[di].data(), t.arena_map + t.acc_off, acc_bytes);
+                } else {
+                    ggml_backend_tensor_get(t.acc, dev_accs[di].data(), 0, acc_bytes);
+                }
+                accs.push_back(dev_accs[di].data());
             }
-            accs.push_back(dev_accs[di].data());
         }
 #ifdef STREAM_MOE_TEMP
         { g_tread.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _tt0).count(); g_tread.n++; _tt0 = std::chrono::steady_clock::now(); }
@@ -3346,7 +3765,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
 #ifdef STREAM_MOE_TEMP
     _tt0 = std::chrono::steady_clock::now();
 #endif
-    if (!direct_out && !single_dev_target) {
+    if (!direct_out && !single_dev_target && !gpu_folded) {
         if (!layer_fold(ex, d_out, n_t, accs)) return GGML_STATUS_FAILED;
     }
 #ifdef STREAM_MOE_TEMP

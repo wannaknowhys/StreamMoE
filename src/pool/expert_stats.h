@@ -66,6 +66,9 @@ public:
     double   get_ema_score(uint32_t layer_idx, uint32_t expert_idx) const;
     // Blended EST1 + fast EMA probability proxy: 0.35 * ema + 0.65 * adaptive_freq
     double   get_combined_prob(uint32_t layer_idx, uint32_t expert_idx) const;
+    // Long-horizon Decayed-LFU score (hl=2048 tokens), directly comparable across layers
+    double   get_lfu_score(uint32_t layer_idx, uint32_t expert_idx) const;
+    void     snapshot_lfu_scores(std::vector<double>& out) const;
     // Score candidate expert in `next_layer` conditioned on `cur_experts` of `next_layer - 1`
     double   score_next_layer_markov(uint32_t next_layer,
                                      const uint16_t* cur_experts, uint32_t n_cur,
@@ -97,6 +100,7 @@ private:
     mutable std::mutex    mutex_;
     std::vector<uint64_t> global_counts_;      // Persisted long-term counts [L * E]
     std::vector<double>   adaptive_scores_;    // Decaying scores [L * E]
+    std::vector<double>   lfu_scores_;         // Long-horizon Decayed-LFU scores [L * E]
     double                max_adaptive_score_ = 0.0;
     std::vector<float>    ema_scores_;         // Per-layer fast EMA [L * E]
     std::vector<uint16_t> markov_counts_;      // Cross-layer T[l>=1][e_prev][e_cur]

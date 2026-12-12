@@ -634,11 +634,32 @@ device_exec_ctx_t* stream_moe_backend_device_exec(uint32_t pool) {
     return e;
 }
 
+struct shared_exec_buf_t {
+    ggml_backend_buffer_t arena     = nullptr;
+    size_t                arena_cap = 0;
+    uint8_t*              arena_map = nullptr;
+    ggml_backend_buffer_t stage     = nullptr;
+    size_t                stage_cap = 0;
+    uint8_t*              stage_map = nullptr;
+};
+static std::unordered_map<ggml_backend_dev_t, shared_exec_buf_t> g_shared_exec_bufs;
+
 bool stream_moe_backend_device_ensure(uint32_t pool, size_t arena_bytes, size_t stage_bytes) {
     auto* e = stream_moe_backend_device_exec(pool);
     if (!e || !e->be || !e->arena_buft || !e->stage_buft) return false;
-    if (!ensure_buffer(e->arena, e->arena_cap, e->arena_map, e->arena_buft, arena_bytes)) return false;
-    if (!ensure_buffer(e->stage, e->stage_cap, e->stage_map, e->stage_buft, stage_bytes)) return false;
+    auto& sb = g_shared_exec_bufs[e->dev];
+    if (arena_bytes > 0) {
+        if (!ensure_buffer(sb.arena, sb.arena_cap, sb.arena_map, e->arena_buft, arena_bytes)) return false;
+    }
+    if (stage_bytes > 0) {
+        if (!ensure_buffer(sb.stage, sb.stage_cap, sb.stage_map, e->stage_buft, stage_bytes)) return false;
+    }
+    e->arena     = sb.arena;
+    e->arena_cap = sb.arena_cap;
+    e->arena_map = sb.arena_map;
+    e->stage     = sb.stage;
+    e->stage_cap = sb.stage_cap;
+    e->stage_map = sb.stage_map;
     return true;
 }
 
