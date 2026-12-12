@@ -2,11 +2,13 @@
 
 [English](DENSE_PLACEMENT.md) | [简体中文](DENSE_PLACEMENT.zh-CN.md)
 
-> 状态：**Phase 1a 已落地**（2026-09-08）。route B 已接管专家放置；本文把 dense
-> 放置也变成显式的、参数控制的事情。**静态放置（Phase 1）是主路径；C1 动态迁移
+> 状态：**Phase 1a + `KV:<dev>` 分离放置已落地**（2026-09-08 / 2026-12-10）。route B 已接管专家放置；本文把 dense
+> 与 KV 放置也变成显式的、参数控制的事情。**静态放置（Phase 1）是主路径；C1 动态迁移
 > （Phase 2）是容量受限时的兜底。**
 >
-> 相关：`docs/STREAMMOE_GGUF_FORMAT.md` §3（C1/C2/C3/C4）、`docs/ROUTE_B_GPU_PHASE.md`
+> 相关：`docs/CLI_PARAMETERS.zh-CN.md`（`--dense-placement C1:<dev>,C2:<dev>[,KV:<dev>]`）、
+> `docs/QWEN4_35B_A3B_BENCHMARK.md` §6–§9（多模型 `C1:CUDA0 + KV:RAM` 实测）、
+> `docs/STREAMMOE_GGUF_FORMAT.md` §3（C1/C2/C3/C4）、`docs/ROUTE_B_GPU_PHASE.md`
 > §6（逐层 dense/KV）、`docs/M2_DEVICE_EXECUTOR.md` §7.8（最终 fold 跟随 dense）、
 > `docs/TODO.md` 阶段 7、`docs/EXPERT_MOVE_PIPELINE.md`（搬运机制）、
 > `docs/VRAM_DMA_MOVE.md`（设备带宽实测）。
@@ -17,10 +19,10 @@
 （`patches/route-b/common/stmoe_routeb_args.frag`）：专家池由 route B 放置，
 dense 放置则完全交给用户显式 `-ngl`（连续、从尾部开始，`llama-model.cpp:1455`）。
 
-本设计把 dense 放置变成与 `--moe-expert-pools` 同风格的一等参数控制项，四条规则：
+本设计把 dense 放置变成与 `--expert-pools` 同风格的一等参数控制项，四条规则：
 
 1. **C2 静态、永不迁移。**
-2. **C1 按层组织，允许在层粒度上拆分到不同设备；KV 跟随该层 C1。**
+2. **C1 按层组织，允许在层粒度上拆分到不同设备；固定 O(1) 状态跟随 C1，随 `n_ctx` 增长的 KV 缓存受 `KV:<dev>` 控制（省略时默认跟随 C1）。**
 3. **只有当 lag 比较认为值得时才迁移该层 C1，否则保持原位（惰性迁移）。**
 4. **`--expert-backend` 下 `-ngl` 直接报错退出**：route B 拥有 dense 放置权，
    dense 只通过 `--dense-placement` 表达。
@@ -55,11 +57,14 @@ C1 以"一层一个单位"组织，允许不同层分到不同设备。**不要�
 一个设备、shexp 放另一个，会把无权重算子的跨设备拷贝问题重新引入（见 §7）。
 层是原子放置单位。
 
-### 3.3 KV 跟随 C1
+### 3.3 KV 默认跟随 C1，长增长 KV 支持 `KV:<dev>` 独立放置
 
-KV cache 是该层 attention 产生并消费的层内状态，必须与该层同设备
-（`llama-kv-cache.cpp:215`：`offload_kqv` 打开时 `dev = model.dev_layer(il)`）。
-迁移 C1 层时 KV 随行，这份 KV 代价计入迁移成本（§4）。
+省略 `KV:` 时，KV Cache 默认跟随 C1（`dev = model.dev_layer_physical(il)`）。当 `--dense-placement` 显式指定 `KV:<dev>`（2026-12-10 已落地，`cf19e5c`/`080f69a`）时，按状态随上下文增长特性分流：
+
+- **跟随 `C1`（固定 O(1) 尺寸）**：DeltaNet/SSM 递归状态（`llama_memory_recurrent`）、非全量滑动窗口 SWA（`llama_kv_cache`）与 DeepSeek V4 压缩滚动状态（`llama_dsv4_comp_state`）。
+- **受 `KV:<dev>` 控制（随 `n_ctx` 线性增长 O(`n_ctx`)）**：全注意力 KV（`llama_kv_cache`）、`swa_full` 以及 DeepSeek V4 `csa`/`hca`/`lid` 缓存。
+
+这样可以把 C1 计算与小尺寸固定状态留在 GPU（`C1:CUDA0,C2:CUDA0`），同时把 `128K–1M` 长上下文的 KV 卸到内存（`KV:RAM`），在 Qwen4-35B-A3B、Gemma-4、DeepSeek-V4-Flash 与 OLMoE 上均已实测通过（见 `docs/QWEN4_35B_A3B_BENCHMARK.md` §6–§9）。
 
 ### 3.4 C1 不做带驱逐的池
 
@@ -113,21 +118,24 @@ route B 报警并退出。检测方式：`--expert-backend` 的 handler **不要
   spec  := item[,item...]
   item  := C1:<dev>            # 全部 C1 层（整体）
          | C2:<dev>            # 全部 C2（整体；别名 GLOBAL）
+         | KV:<dev>            # 随 n_ctx 增长的 KV 缓存（可选，省略时默认跟随 C1）
   dev   := RAM | CPU | Vulkan0 | CUDA0 | ...
 ```
 
-- 示例：`--dense-placement C1:Vulkan0,C2:Vulkan0`（dense 全上 GPU）、
-  `--dense-placement C2:Vulkan0,C1:RAM`（C2 上 GPU、C1 留 CPU）。
-- 不给 `--dense-placement` 时默认全部 dense 留 CPU（即现状，纯 RAM 遍不分配
-  GPU dense buffer）。
+- 示例：`--dense-placement C1:Vulkan0,C2:Vulkan0`（dense 与 KV 全上 GPU）、
+  `--dense-placement C1:CUDA0,C2:CUDA0,KV:RAM`（dense 与 O(1) 状态留 CUDA0，O(`n_ctx`) KV 放 RAM）、
+  `--dense-placement C2:Vulkan0,C1:RAM`（C2 上 GPU、C1 与 KV 留 CPU）。
+- 不给 `--dense-placement` 时默认全部 dense 留 CPU（纯 RAM 遍不分配 GPU dense buffer）。
 
-**已落地（2026-09-08）**：`--dense-placement C1:<dev>,C2:<dev>` 填
+**已落地（2026-09-08 / 2026-12-10）**：`--dense-placement C1:<dev>,C2:<dev>[,KV:<dev>]` 填
 `llama_model_params.dense_placement`；`get_layer_buft_list` 调
-`stream_moe::route_b_dense_device`（route-b 钩子在 `llama-model.cpp`）。
+`stream_moe::route_b_dense_device`（route-b 钩子在 `llama-model.cpp`），并由 `dev_layer_physical()` / `dev_kv()` 区分固定 C1 状态与长增长 KV。
 `--expert-backend` 下 `-ngl` 报错退出；设备名非法也报错退出。gemma-4-26B
 （129-token prefill-from）实测：默认与 `C1:RAM,C2:RAM` 逐字节 IDENTICAL；
 `C1:Vulkan0,C2:Vulkan0` 把 30 个 C1 + 1 个输出层放 Vulkan0，差异在已知后端噪声
-量级（hidden cos ~0.986）；`C1:RAM,C2:Vulkan0` / `C1:Vulkan0,C2:RAM` 差异 ~0.9999。
+量级（hidden cos ~0.986）；`C1:RAM,C2:Vulkan0` / `C1:Vulkan0,C2:RAM` 差异 ~0.9999；
+`C1:CUDA0,C2:CUDA0,KV:RAM` 在 P100 16G 上已实测验证至 256K NIAH 100% 召回与 1M 双槽位运行
+（`docs/QWEN4_35B_A3B_BENCHMARK.md` §6–§9）。
 DeepSeek 的 C1 放不进 RX590 8G（dense 11.66 GB > 8 GB）——目标是 P100 16G。
 
 **Phase 1b（后续）：逐层表。**

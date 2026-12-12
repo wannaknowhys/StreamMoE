@@ -1,7 +1,18 @@
 # StreamMoE 项目检查点 (CHECKPOINT.md)
 
 > **用途**：opencode 会话上下文被压缩/重开时，先读本文件 + `docs/PROJECT_STRUCTURE.md` + `patches/README.md` 恢复状态。
-> **最近更新**：2026-12-03（**后端动态 DLL 化（`StreamMoE` / `StreamMoE_dump`）+ `main -> StreamMoE` 别名 + `stmoe_backend_ext` C ABI 解耦**）。
+> **最近更新**：2026-12-12（**Phase 1–4 缓存/调度优化闭环 + `KV:<dev>` 分离放置 + `--ple-cache direct` + Qwen4 128K/256K/1M 实战基准 + `--cache-ram` 警示文档化**）。
+> **2026-12-12 补记（`KV:<dev>` + `--ple-cache direct` + Phase 1–4 优化闭环 + 上游 `3a4d30417` 同步）**：
+> - **vendored `llama.cpp` 升级至上游 `3a4d30417`**：3 patch 栈（`streammoe-macros.patch` + `tsc_timer.patch` + `route-b-inject.patch`，33 处修改 + 1 新增 `src/tsc_timer.h`），含 `ggml_gallocr_needs_realloc` 检查 `graph->leafs` 尺寸修复 Qwen4 MTP（`c9abd13`）。
+> - **零缓存 PLE 直读与 `KV:<dev>` 分离放置**：
+>   - 新增 `--ple-cache direct` / `RAM:0` 零缓存直读模式（`ff39d04`），省去 PLE/Engram RAM 缓存占用。
+>   - `--dense-placement` 扩展支持 `C1:<dev>,C2:<dev>[,KV:<dev>]`（`cf19e5c`、`080f69a`）：长增长 O(`n_ctx`) KV 缓存（全注意力 KV、`swa_full`、DSV4 `csa`/`hca`/`lid`）受 `KV:<dev>` 控制（省略时默认跟随 `C1`），而小尺寸固定 O(1) 状态（DeltaNet RS、非全量 SWA、DSV4 `comp_state`）始终留在 `C1`。跨 Qwen4-35B-A3B、Gemma-4、DeepSeek-V4-Flash、OLMoE 验证 `C1:CUDA0 + KV:RAM` 正确性与稳定性。
+> - **MTP 隔离、统计增强与并发稳定性**：
+>   - 修复共享模型 MTP 的上下文链隔离（`11965d5`）；HTTP `timings` 与 `run_bench` 暴露 `n_call_accept` 及逐请求 `draft_hits` 直方图（`13d6724`、`7642419`）。
+>   - 修复 `slot_meta::begin_evict()` 非原子 `refcount == 0` 引发的 AB-BA 死锁（`7df6ce5`），并为 `hw_profile_store` 与 `global_expert_scheduler` 加上 DLL 卸载 UAF 防护（`942b244`）。
+> - **Phase 1–4 缓存、Route-B 与调度优化（`d002415`）及 Qwen4 基准（`1019bf8`）**：
+>   - 落地独占式 VRAM/RAM 晋升降级、三合一共享 CUDA Scratch Arena、`mix_split` 每层压缩至 `<= 2` 轮、`c.acc_d` 精准清零与去同步、`.est` 冷预热槽可立即驱逐与 Markov 预取修复，并新增 `STREAM_MOE_DUMP_IDS` 诊断环境变量。
+>   - 完整实测记录（Qwen4 128K/256K NIAH、`-np 2 -kvu` 双槽位并发、85K DSH 1M 实战、Task 4.1 `CUDA0:8192,RAM:6144` 受限内存验证）见 [`docs/QWEN4_35B_A3B_BENCHMARK.md`](QWEN4_35B_A3B_BENCHMARK.md)；并在 README / `CLI_PARAMETERS` / `BENCHMARK` / Qwen4 报告补充上游 `llama-server` 默认 `--cache-ram 8192` 的内存预算提示。
 > **2026-12-03 补记（官方 `GGML_BACKEND_DL` 动态后端 DLL 化完成）**：
 > - **`StreamMoE` 与 `StreamMoE_dump` 切换为多 DLL 动态架构，`main` 别名合并至 `StreamMoE`**：
 >   - `build.bat` 为 `StreamMoE` 与 `StreamMoE_dump` 开启 `BUILD_SHARED_LIBS=ON`、`GGML_BACKEND_DL=ON`、`GGML_NATIVE=OFF`、`GGML_CPU_ALL_VARIANTS=ON` 与 `MultiThreadedDLL`（产出 `llama.dll`、`llama-common.dll`、`ggml.dll`、`ggml-base.dll`、`ggml-vulkan.dll`、`ggml-cuda.dll` 与 9 份 `ggml-cpu-*.dll` 运行时微架构分发插件）；其余 tag（`upstream_dump`、`upstream_vulkan_dump`、`StreamMoE_latest`、`StreamMoE_dump_dbg`、`StreamMoE_cuda`、`asan`）保持静态链接不变；`main` 直接别名重定向到 `StreamMoE`。
@@ -137,7 +148,7 @@ DeepSeek4 等 MoE 模型，**MoE 专家权重完全不走 mmap、走自研紧凑
 
 ### vendored patch 体系（2026-09-03 重构：frag 全主仓库 + features 宏机制）
 
-- **vendored HEAD = 纯上游 `f280b2698`**，工作区是 3 patch 叠加的未提交修改态（不是 clean）；2026-10-09 已重整为 macros → tsc_timer → route-b（2b 消除）。
+- **vendored HEAD = 纯上游 `3a4d30417`**（原 2026-09-03/10-09 重构基线为 `f280b2698`），工作区是 3 patch 叠加的未提交修改态（不是 clean）；2026-10-09 已重整为 macros → tsc_timer → route-b（2b 消除）。
 - **features 宏机制**：`build.bat llamalibs <tag>` 传 `-DSTREAM_MOE_FEATURES`（route_b / prefill_export / route_b,prefill_export）→ vendored 根 `CMakeLists.txt` features 块全局 `add_compile_definitions` + `include_directories`（主仓库 frag 目录）。**宏不拼 CXX_FLAGS**。宏对当次构建全部 target 生效（防静默丢弃）。
 - **frag 全在主仓库**（随主仓库 commit）：`patches/route-b/common/`、`patches/prefill-export/common/`、`patches/prefill-export/include/`——vendored `include/` 已清空。
 - **3 个 patch**（`patches/`，phase 结构，干净 worktree apply 验证逐字节一致）：

@@ -32,16 +32,16 @@
 
 ## 阶段 5：route B 完善与启动体验（2026-08-27 增补）
 
-- [ ] **彻底杜绝 mmap 的边界确认**：dense 权重 162GB > 128GB RAM，物理装载不可行——mmap 是 dense 唯一现实路径（专家已 100% 走池）。记录设计边界到 RESEARCH/README（澄清"杜绝 mmap"= 专家杜绝，dense 保持 mmap + OS 页缓存）。
+- [x] **彻底杜绝 mmap 的边界确认**：DeepSeek-V4-Flash 整模型约 162 GB（含 137–148 GB 专家权重）；其中 dense C1+C2 仅 ~11.66 GiB，可常驻 RAM/VRAM，专家权重已 100% 走 DIO 池。明确设计边界："去 mmap"= 专家权重（及 `--ple-cache`）走 DIO 池，dense 权重保持 llama.cpp mmap + OS 页缓存。
 - [x] **后台 `.est` 热度预热（默认开启，`--no-moe-warmup` 关闭）**：已落地（`fd2e43a`、`8253084`）。dense 加载完成后由 `stmoe_routeb_lctx_reserve.frag` 触发，按 `.est` 热度只填充空闲槽、遇真实推理立刻暂停（1s 冷却）、首次填满后永久退出且零污染运行时 prefetch/miss 统计。
 - [x] **deepseek 快速启动优化**：双盘 `v3chunk` RAID0（`D:`+`N:`）+ `dense_dio` 隔离 + 延后后台预热已落地；满配 `RAM:71680`（5,621 槽）+ `dspark` + `-c 49152` 实测 `/health` 就绪 **27.93 s**，就绪后 5 s 内（总计 **32.96 s**）70 GB 专家池 100% 热满。
 - [ ] **短程测试统一 `-c 8192`**（小模型 gemma/Qwen），见 `docs/SMOKE_TESTING.md`。
-- [ ] **KV 集合（multi-replica）**：`--kv-placement RAM,VRAM0,VRAM1` 语法已支持，但**只走第一个元素**（多元素 warning）。多副本镜像需 Phase B（多后端并行 attention）才合理——写放大 N×、读单份，纯镜像无收益；推荐实现路径为**按层分片/分层**（hot 层 VRAM，冷层 RAM，每层一份）。参数落地见 common.cpp `common_context_params_to_llama`。
+- [ ] **KV 放置与多副本/分层（`--kv-placement` 已由 `KV:<dev>` 取代）**：独立 `--kv-placement` 参数已移除，长增长 O(`n_ctx`) KV 统一经 `--dense-placement C1:<dev>,C2:<dev>[,KV:<dev>]` 指定（`cf19e5c`、`080f69a`）；多副本/按层分片（hot 层 VRAM、冷层 RAM）作为可选远期优化保留。
 
 ## 阶段 6：用户体验项（2026-08-27，用户想试，优先）
 
 - [x] **草稿推理（B11）**：`llama-server --model-draft N:\AI_LLM\DeepSeek-V4-Flash-0731\dspark-DeepSeek-V4-Flash-0731-Q8_0.gguf` 已跑通并统一 CLI（`--draft-expert-pools` / `--draft-dense-placement`），修复 draft `n_ubatch`/池门控/`fc_out` F32/跨设备权重重锚定（`cc57d27`、`dbb5a65`），产出 3 套推荐 spec（2.71–2.77 tok/s）。
-- [x] **GPU 加速**：`GGML_VULKAN=ON` 构建已就绪；**per-device 整链设备执行已落地**（2026-09-08，docs/M2_DEVICE_EXECUTOR.md §7.9）——VRAM 专家 round 真在 Vulkan 上算（mm→weightless→fold→acc_d），只回读 acc_d；`--moe-expert-pools RAM:N,Vulkan0:M`。
+- [x] **GPU 加速**：`GGML_VULKAN=ON` / `GGML_CUDA=ON` 构建已就绪；**per-device 整链设备执行已落地**（2026-09-08，docs/M2_DEVICE_EXECUTOR.md §7.9）——VRAM 专家 round 真在 GPU 上算（mm→weightless→fold→acc_d），只回读 acc_d；`--expert-pools RAM:N,Vulkan0:M` / `CUDA0:M`。
 - [x] **自造 4K 对齐 GGUF（`stream_moe_convert`）**：v2 块内分支 4K 对齐变体（`stream_moe.branch_align=1`，docs/STREAMMOE_GGUF_FORMAT.md §2.6）+ SoA 列 DIO 直写。
 - [x] **数值等价回归**：gemma/deepseek baseline_regression（纯 RAM IDENTICAL；设备混跑 cos gate）。
 - [ ] **长程命中率曲线**：`run_long_horizon` 采长历史 + `simulate_cache.js`（LRU/LFU/EST1/OPT）。
@@ -54,9 +54,9 @@
 ## 阶段 4：建议的深入基准测试矩阵（待办）
 
 - [ ] **4.1 专家池容量扩展与命中率饱和曲线 (Cache Sizing & Hit Saturation)**
-  - 用 `simulate_cache.js` 扫池大小 → 命中率曲线（模拟器已就绪，待长历史数据）。
-- [ ] **4.2 KV Cache 存放介质实测 (RAM vs VRAM under 4k / 32k / 200k Context)**
-  - `--kv-placement ram` 可用；`vram` 待 Vulkan 后端接入。
+  - `STREAM_MOE_DUMP_IDS`（`SMID` v1 路由跟踪）与 Phase 4.1 受限内存重放（`CUDA0:8192,RAM:6144`，`94.40%` 综合命中率）已落地（见 `docs/QWEN4_35B_A3B_BENCHMARK.md` §10）；完整多池容量扫参曲线待按需用 `simulate_cache.js` 跑。
+- [x] **4.2 KV Cache 存放介质实测 (RAM vs VRAM under 4k / 32k / 256k / 1M Context)**
+  - `--dense-placement C1:CUDA0,C2:CUDA0,KV:RAM` 已在 Qwen4-35B-A3B（8K/32K/64K/256K/1M）、Gemma-4、DeepSeek-V4-Flash、OLMoE 全模型验证通过（见 `docs/QWEN4_35B_A3B_BENCHMARK.md` §6–§9）。
 - [ ] **4.3 异步 Direct I/O 队列深度与并发吞吐 (NVMe QD Sweep)**
   - IOCP 并发队列深度 QD = 1, 4, 16, 64。
 - [x] **4.4 投机推理步长与接受率实测（B11）**
@@ -64,7 +64,7 @@
 - [x] **4.5 4KB 扇区对齐零拷贝与多盘分片（v2 / v3 / `v3chunk` RAID0）**
   - `stream_moe_convert` v2/v3/v3chunk 已落地并在 OLMoE/Gemma/DeepSeek 上验证数值逐字一致；DeepSeek 已切换至 `D:`+`N:` 双盘软 RAID0（`4851972`）。
 - [ ] **4.6 多 Agent 并发多会话槽位共享压力测试 (Multi-Slot Concurrency)**
-  - 4~16 个并发对话流复用专家池时的局部性放大效应。
+  - `-np 2 -kvu` 双槽位并发 Harness 与 1M 长程实战已完成（`benchmark/dual_slot_harness_bench.js`，`docs/QWEN4_35B_A3B_BENCHMARK.md` §8–§9）；4~16 并发槽位扩展压测待续。
 
 ## 阶段 7：dense 位置管理（2026-09，route B 独占专家放置后的下一项）
 

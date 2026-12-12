@@ -1,140 +1,68 @@
 # 对 llama.cpp 的修改汇总 (VENDORED_MODIFICATIONS.md)
 
-> 记录对 vendored `third_party/llama.cpp` 的所有改动（当前工作区，patch 记录在 `patches/route-b-inject.patch`）。
-> 用途：升级/还原/审阅时对照。所有改动都围绕"route B 专家池注入 + dense/moe 分流 + KV 实测显示"。
-> 基线：f280b2698。
+> 记录对 vendored `third_party/llama.cpp` 的全部改动（子仓库本身永不 commit；改动靠 `patches/` 下 3 份 patch + 主仓库 frag 复现）。
+> 基线：`3a4d30417`（当前工作区共 33 个修改文件 + 1 个未跟踪新增文件 `src/tsc_timer.h`）。
 
-## 修改文件总览（route-b-inject.patch，8 文件，2026-10-09 瘦身后只剩逻辑改行）
+## Patch 栈总览
 
-> phase-1 `streammoe-macros.patch` 另含共享锚点（根 CMakeLists features 块 + `arg.cpp` / `common/common.cpp` / `common/common.h` / `common/preset.cpp` / `common/speculative.cpp` / `common/speculative.h` / `common/CMakeLists.txt` / `include/llama.h` / `src/llama-context.cpp` / `src/llama-context.h` / `src/llama-kv-cache.cpp` / `src/llama-kv-cache.h` / `tools/server/server.cpp` / `tools/server/server-context.cpp` 的 include 锚点），
-> prefill 导出（`src/llama-context.cpp/h` 导出体 + 字段、`src/llama-kv-cache.cpp/h` 的 `get_v_storage`、`tools/server/server.cpp` 的 prefill-only/shutdown）2026-10-09 已全进 phase1 锚点 + frag（2b patch 删除）。此处只列 route-b 专属逻辑改行。
+按序应用：`streammoe-macros.patch` → `tsc_timer.patch` → `route-b-inject.patch`。
 
-| 文件                                                       | 改动                                                                        | 用途                                                                                                                                                                                                                 |
-| :--------------------------------------------------------- | :-------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/llama-model-loader.cpp` / `.h`                        | route B 加载钩子（专家张量 buft 覆盖 / 池装载）                             | 专家张量走池而非 mmap                                                                                                                                                                                                |
-| `src/llama-model.cpp` / `.h`                               | route B 设备注册 / 专家放置接线（逻辑/物理设备分离）                       | 设备池 + 调度                                                                                                                                                                                                        |
-| `src/llama.cpp`                                            | route B 后端注册 + `[TMR]` 计时 include                                     | 设备注册早于模型加载                                                                                                                                                                                                 |
-| `src/llama-kv-cache.cpp` / `llama-kv-cache-dsv4.cpp` / `llama-memory-recurrent.cpp` | 物理设备选择 + `--no-kv-offload` 冲突拒绝                  | KV 跟随 C1 物理设备（与 phase1 的 kv `get_v_storage` 锚点共文件，hunk 不重叠）                                                                                                                                       |
+### 1. Phase 1：`patches/streammoe-macros.patch`（20 文件，纯宏保护锚点 / 编译机制）
 
-> 以下已于 2026-10-09 搬为 phase1 锚点 + frag，不在 route-b patch 内：`common/CMakeLists.txt`（源列表 → `src/cmake/stmoe_routeb_sources.cmake`）、`common/arg.cpp` / `common/preset.cpp`（参数追踪）、`common/speculative.cpp` / `.h`（draft 池绑定 + 统计）、`src/llama-context.cpp`（`route_b_begin_graph()`）。phase1 锚点文件（`common/common.cpp` / `common/common.h` 参数、`tools/server/server-context.cpp` 注入 + KV 打印）保持不变。
+无 `STREAM_MOE_*` 宏定义时等价于纯上游（include 锚点在预处理期跳过）。
 
-## 逐文件明细
+| 文件 | 改动与用途 |
+| :--- | :--- |
+| `CMakeLists.txt` | 解析 `-DSTREAM_MOE_FEATURES`（`route_b` / `prefill_export`），全局定义 `STREAM_MOE_*` 宏并添加主仓库 `patches/` frag 搜索路径 |
+| `common/arg.cpp` | 引入 `stmoe_routeb_args.frag` 与 `stmoe_prefill_args.frag` 参数注册锚点 |
+| `common/common.cpp` / `common/common.h` | 引入 `stmoe_routeb_common_params.frag` / `stmoe_routeb_ctx.frag` / `stmoe_routeb_ctx2.frag` 与参数字段（`expert_backend`、`dense_placement`、`moe_expert_pools`、`ple_cache` 等） |
+| `common/preset.cpp` | 引入 Route B 参数追踪锚点（`stmoe_routeb_preset.frag`） |
+| `common/speculative.cpp` / `.h` | 引入 `stmoe_routeb_spec_*.frag` 锚点（草稿模型池/placement 绑定、stats 导出），并限制 encoder-decoder 草稿过大 `n_ubatch` 避免共享 `lm_head` 显存溢出 |
+| `ggml/src/ggml-cpu/CMakeLists.txt` | 为 Clang 下 `GGML_AVX_VNNI` 补 `-mavxvnni`（支撑 `GGML_CPU_ALL_VARIANTS=ON` 多微架构 DLL） |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | 引入 `stmoe_routeb_cuda_dma.frag`，挂接 `stmoe_backend_ext` C ABI（异步 DMA 与页锁定） |
+| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | 引入 `stmoe_routeb_vk_hostmap.frag` 与 `stmoe_routeb_vk_dma.frag`，挂接 `stmoe_backend_ext` C ABI |
+| `include/llama.h` | 引入 `patches/prefill-export/include/*.frag` 锚点（导出 API 与 `llama_context_params` 扩展字段） |
+| `src/CMakeLists.txt` | 通过 `include(src/cmake/stmoe_routeb_sources.cmake OPTIONAL)` 将主仓库 `src/` 引擎源码编入 `llama` target，消除 Windows DLL 循环依赖 |
+| `src/llama-context.cpp` / `.h` | 引入 `stmoe_routeb_lctx_*.frag`（`route_b_begin_graph` / reserve / ubatch）与 `stmoe_prefill_*` 锚点 |
+| `src/llama-kv-cache.cpp` / `.h` | 引入 `prefill_export` 的 `get_v_storage` 锚点（`llama-kv-cache.cpp` 与 `route-b-inject.patch` 共用但 hunk 不重叠） |
+| `tools/server/server-common.cpp` / `.h` | 引入 `stmoe_routeb_srv_timings_*.frag`（暴露 `n_call_accept` 与逐请求 `draft_hits` 直方图） |
+| `tools/server/server-context.cpp` | 引入 `route_b_inject.h`、slot stats / dtor 锚点与 `stmoe_prefill_server_nout.frag` |
+| `tools/server/server.cpp` | 引入 `stmoe_prefill_server_body/entry/shutdown.frag` 锚点 |
 
-### common/common.h
+### 2. Phase 1：`patches/tsc_timer.patch`（1 新增文件）
 
-`common_params` 结构体 `n_predict` 后新增：
+- `src/tsc_timer.h`：`[TMR]` `sm_tmr::timer` 计时器（由 `STREAM_MOE_TMR` 环境变量门控）。
 
-```cpp
-bool    expert_backend   = false; // route MoE expert tensors to the stream_moe pool
-size_t  moe_ram_pool_mb  = 0;     // MAIN expert residency budget in MB (0 = 75% free RAM)
-size_t  moe_vram_pool_mb = 0;     // MAIN VRAM budget (GPU pool phase)
-size_t  moe_draft_ram_pool_mb  = 0; // DRAFT expert RAM budget (0 = full resident)
-size_t  moe_draft_vram_pool_mb = 0; // DRAFT VRAM budget (GPU pool phase)
-std::string prompt_log_path;      // append /v1/chat/completions bodies
-```
+### 3. Phase 2a：`patches/route-b-inject.patch`（14 文件，逻辑改行）
 
-### common/arg.cpp
+| 文件 | 改动与用途 |
+| :--- | :--- |
+| `ggml/src/ggml-alloc.c` | `ggml_gallocr_needs_realloc` 增加 `graph->leafs` 尺寸校验，修复 Qwen4 QSA `kpool` 扩容导致 MTP leaf 越界覆写 |
+| `ggml/src/ggml-backend.cpp` | 未引用 leaf 回退 CPU 处理 |
+| `ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp` / `soft_max_large3.comp` | 修复大张量 SoftMax Vulkan shader 归约 bug |
+| `src/llama-kv-cache.cpp` / `src/llama-kv-cache-dsv4.cpp` / `src/llama-memory-recurrent.cpp` | 按 `dev_layer_physical()` / `dev_kv()` 选择物理设备，处理 `--no-kv-offload` 冲突拒绝 |
+| `src/llama-model-loader.cpp` / `.h` | Route B 权重跳过 mmap bounds check，对接专家池 / PLE/Engram 缓存跳过装载 |
+| `src/llama-model.cpp` / `.h` | 逻辑设备 `dev_layer()`、物理 `C1` 设备 `dev_layer_physical()` 与长增长 `KV` 设备 `dev_kv()` 分离，及 `--dense-placement` 接线 |
+| `src/llama.cpp` | 后端注册前置与 `[TMR]` 计时埋点 |
+| `src/models/dflash.cpp` / `src/models/gemma4.cpp` | DSpark / Gemma4 兼容性修复 |
 
-`--swa-full` 后新增 6 个 `add_opt(common_arg(...))`：
+## 主仓库 Fragment（`patches/route-b/common/` 与 `patches/prefill-export/`）
 
-- `--expert-backend`（flag）
-- `--moe-ram-pool <MB>` / `--moe-vram-pool <MB>`（主池）
-- `--moe-draft-ram-pool <MB>` / `--moe-draft-vram-pool <MB>`（草稿池，`0 = full resident`）
-- `--prompt-log <PATH>`（lambda 用 `const std::string &`）
-
-### common/common.cpp
-
-`common_model_params_to_llama`（mparams 构造，`no_host` 后）注入：
-
-```cpp
-if (params.expert_backend) {
-    auto * ovr = stream_moe::route_b_setup(params.model.path.c_str(),
-                    params.moe_ram_pool_mb, params.cpuparams.n_threads, false);
-    if (ovr) {
-        for (auto * p = ovr; p->pattern != nullptr; ++p) params.tensor_buft_overrides.push_back(*p);
-        params.tensor_buft_overrides.push_back({nullptr, nullptr}); // terminator
-    }
-}
-```
-
-（`route_b_setup` 幂等：按模型路径去重，draft/MTP 二次上下文不复用主池。）
-
-### common/speculative.cpp
-
-`common_speculative_init_result` ctor 加载 draft 模型前注入（多模型池）：
-
-```cpp
-// draft gets its own pool + buft; NEVER reuse the main-model overrides.
-if (params.expert_backend) {
-    auto * ovr = stream_moe::route_b_setup(model_path.c_str(),
-                    params.moe_draft_ram_pool_mb, params.cpuparams.n_threads, true);
-    if (ovr) {
-        mparams.tensor_buft_overrides = ovr; // draft pool's own (terminated) array
-    }
-}
-```
-
-### common/CMakeLists.txt
-
-`llama-common` 目标末尾追加：
-
-```cmake
-set(STREAM_MOE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/../../../src)
-target_include_directories(${TARGET} PRIVATE ${STREAM_MOE_SRC} ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
-target_sources(${TARGET} PRIVATE
-    ${STREAM_MOE_SRC}/server/route_b_inject.cpp
-    ${STREAM_MOE_SRC}/backend/moe_backend.cpp
-    ${STREAM_MOE_SRC}/backend/minigraph_exec.cpp
-    ${STREAM_MOE_SRC}/backend/mix_split.cpp
-    ${STREAM_MOE_SRC}/backend/scatter_plan.cpp
-    ${STREAM_MOE_SRC}/backend/scheduler.cpp
-    ${STREAM_MOE_SRC}/backend/route_b_chain.cpp
-    ${STREAM_MOE_SRC}/io/staging_reader.cpp
-    ${STREAM_MOE_SRC}/loader/moe_loader.cpp
-    ${STREAM_MOE_SRC}/loader/model_builder.cpp
-    ${STREAM_MOE_SRC}/loader/topo_builder.cpp
-    ${STREAM_MOE_SRC}/pool/expert_stats.cpp)
-if (WIN32)
-    target_sources(${TARGET} PRIVATE ${STREAM_MOE_SRC}/io/async_dio_win.cpp)
-    target_link_libraries(${TARGET} PRIVATE ws2_32 advapi32 synchronization)
-else()
-    target_sources(${TARGET} PRIVATE ${STREAM_MOE_SRC}/io/async_dio_posix.cpp)
-endif()
-```
-
-### tools/server/server-context.cpp
-
-1. include `"../src/llama-ext.h"`（拿 `llama_get_memory_breakdown`）。
-2. `load_model()` 里 `vocab = llama_model_get_vocab(model_tgt)` 后：
-
-```cpp
-size_t kv_bytes = 0;
-for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx_tgt)) kv_bytes += mb.context;
-SRV_INF("KV Cache Memory (llama.cpp actual): %.2f MB\n", kv_bytes / 1024.0 / 1024.0);
-```
+- **CLI 与参数接线**（`stmoe_routeb_args.frag`、`stmoe_routeb_common_params.frag`、`stmoe_routeb_ctx.frag`、`stmoe_routeb_ctx2.frag`、`stmoe_routeb_spec_draft.frag`）：
+  - 主模型：`--expert-backend`、`--dense-placement C1:<dev>,C2:<dev>[,KV:<dev>]`、`--expert-pools <DEV>:<MB>[,...]`、`--expert-files`、`--ple-cache <RAM:MB|direct>`、`--no-moe-warmup`、`--prompt-log`。
+  - 草稿模型：`--draft-dense-placement`、`--draft-expert-pools`。
+  - 互斥与默认值：`--expert-backend` 下隐含 `--fit off` 与 `no_op_offload = true`（GPU dense 时按需重开 `op_offload`），并拒绝标准 llama.cpp 放置参数；`Vulkan*` 出现时自动抬升 `GGML_VK_FORCE_MAX_BUFFER_SIZE`。
+- **硬件 DMA 与统计导出**：`stmoe_routeb_vk_hostmap.frag`、`stmoe_routeb_vk_dma.frag`、`stmoe_routeb_cuda_dma.frag`、`stmoe_routeb_srv_timings_*.frag`、`stmoe_routeb_slot_stats_sync.frag` 等。
+- **Prefill 导出**：`patches/prefill-export/common/*.frag` 与 `patches/prefill-export/include/*.frag`。
 
 ## 生命周期 / 还原
 
-- patch 备份：`patches/route-b-inject.patch`（**必须用 cmd 重定向生成**，PS 5.1 的 `>` 会写 UTF-16，导致 `git apply` 报 "No valid patches"）：
+- 生成与校验 patch（**必须用 `cmd /c` 重定向**，PowerShell `>` 会写 UTF-16LE 导致 `git apply` 失败；`src/llama-kv-cache.cpp` 为 macros 与 route-b 唯一共用文件，按各自 hunk 拆分）：
 
-  ```bat
-  rem 在父仓库根目录执行（cmd 重定向字节透传，产出纯文本 patch）
-  rem 各 patch 各管各的文件，用文件列表限定（绝不 `git diff >` 全量抄，会把其他 patch 混进来）
-  rem 注意 kv-cache.cpp 与 macros 共享（macros 要 anchor hunk、route-b 要 ctor hunk）——生成后需手工拆 hunk，见 patches/README.md
-  cmd /c "git -C third_party/llama.cpp diff HEAD -- src/llama-model-loader.cpp src/llama-model-loader.h src/llama-model.cpp src/llama-model.h src/llama.cpp src/llama-kv-cache.cpp src/llama-kv-cache-dsv4.cpp src/llama-memory-recurrent.cpp > patches\route-b-inject.patch"
-  rem 校验 patch 有效（在已应用的工作区应通过 reverse-check）
-  git -C third_party/llama.cpp apply --check -R patches\route-b-inject.patch
-  ```
+```bat
+git -C third_party/llama.cpp apply --check -R patches\streammoe-macros.patch patches\tsc_timer.patch patches\route-b-inject.patch
+```
 
-- **已跟踪依赖**：`third_party/llama.cpp/src/tsc_timer.h`（`[TMR]` 启动计时，被 route-b-inject 的
-  `src/llama.cpp` / `src/llama-context.cpp` include）。**已提交进 vendored 子模块**（2026-08-28，
-  route-b-inject 应用后无需重建）——内容是一个 `sm_tmr::timer`（chrono，析构打印 `[TMR] name dur=xx ms`）。
-  缺失会导致编译 `'tsc_timer.h' file not found`。
-- 应用：`git -C third_party/llama.cpp apply patches/route-b-inject.patch`（在当前干净基线时）。
-- 还原：`git -C third_party/llama.cpp apply -R patches/route-b-inject.patch`。
-- 升级子模块前必须：还原 patch → 升级 → 重新 apply 并适配新版本（改动点收敛在 5 个文件）。
-
-## 依赖关系
-
-- `route_b_setup` 依赖父仓库 `src/`（backend/io/loader/pool/server/route_b_inject），已由 common/CMakeLists 编入。
-- `server-context.cpp` 的 KV 打印依赖 `llama-ext.h`（vendored src 内部 staging API）。
+- 应用：`git -C third_party/llama.cpp apply patches\streammoe-macros.patch patches\tsc_timer.patch patches\route-b-inject.patch`
+- 还原：`git -C third_party/llama.cpp apply -R patches\route-b-inject.patch patches\tsc_timer.patch patches\streammoe-macros.patch`
+- 升级子模块前必须：还原 patch → 升级 → 重新 apply 并适配。

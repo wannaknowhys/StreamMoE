@@ -122,6 +122,9 @@ llama-server.exe -m N:\AI_LLM\Qwen4-35B-A3B\UD-Q4_K_XL\Qwen4-35B-A3B-UD-Q4_K_XL-
   --ple-cache direct --spec-type draft-mtp
 ```
 
+> [!IMPORTANT]
+> **受限内存机器务必显式加 `--cache-ram 0`（或较小的 MiB 上限，如 `--cache-ram 512`）**：上游 `llama-server` 默认开启 `--cache-ram 8192`（8 GiB 进程级 RAM Prompt Cache）。虽然启动时按需 0 分配，但在**多会话 / 多话题**切题场景下，它会把不同对话的历史 KV 快照不断累积至最高 **8 GiB**（哪怕单条 KV 很小的模型也会凑多条涨满），并直接叠加在 `--expert-pools RAM:<MB>` 之上（例如 `RAM:6144` + 默认 `8192` 最高可吃到 **~14 GiB** 物理内存）。内存受限场景实际部署时建议显式传 `--cache-ram 0`。
+
 ## 6. `C1:CUDA0 + KV:RAM` 分离放置实测（`--dense-placement C1:CUDA0,C2:CUDA0,KV:RAM`）
 
 在 `-c 131072 -ctk q8_0 -ctv q8_0 --ple-cache direct` 配置下，将 `KV` 单独放在系统内存（释放约 `1.7–2.1 GiB` 显存给 `CUDA0` 专家池），验证正确性与长上下文性能：
@@ -305,6 +308,7 @@ node benchmark/long_ctx_niah_bench.js --model N:/AI_LLM/Qwen4-35B-A3B/UD-Q4_K_XL
 - **128K 稳态 Prefill（`-ub 2048 -b 2048`，`C1/C2/KV:CUDA0`，`CUDA0:8192,RAM:24576`）**：达到 **`452.84 t/s`**（达到同卡 Strata 65K Prefill `459.1 t/s` 的 **`98.6%`**），峰值 VRAM `15,870 MiB`；每层平均执行轮次从 `~11/L` 降至 **`1.7–1.8/L`**。
 - **1M 双槽位长上下文（`-c 1048576 -np 2 -kvu`，`KV:RAM`，`CUDA0:7168,RAM:24576`）**：`-ub 2048` 稳态 Prefill **`187.48 t/s`**（峰值 `11,429 MiB`），`-ub 4096` 稳态 Prefill **`203.60 t/s`**（峰值 `13,165 MiB`），较优化前 `~61 t/s` 提升 **`3.3×`**。
 - **Task 4.1 多级受限内存验证（`v3` + `CUDA0:8192,RAM:6144`）**：总专家池 `14 GB` 仅占全模型 `20.4 GB` 专家的 `68.5%`，仍维持 **`94.40%`** 综合命中率与 `86.5%` 末步显存命中率，证明 VRAM→RAM 独占降级与冷 SSD 准入过滤在长程负载下不发生缓存抖动。
+  - *注（`--cache-ram` 口径说明）*：本组 Task 4.1 基准测试启动时**未显式限制 `--cache-ram`**（沿用上游默认 `--cache-ram 8192`）。由于本测试仅重放单条递进式生长的长对话（每步新前缀完全覆盖前序快照、不会累积多条独立会话）且宿主机具备 128 GB RAM，默认 `--cache-ram 8192` **对本测试的命中率、吞吐及结果均无影响**；但在真实**内存受限**环境跑多会话 / 多题切换服务时，仍**强烈建议显式加上 `--cache-ram 0`**（或小额上限如 `--cache-ram 512`），防止默认 8 GiB Prompt Cache 在 `--expert-pools` 预算之外额外吃满内存。
 
 ### 10.3 Decode 瓶颈定量诊断（下一步优化靶点）
 

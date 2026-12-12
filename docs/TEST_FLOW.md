@@ -7,7 +7,7 @@
 
 ## 0. 铁律
 
-1. **单 prompt 优先**：任何改动后，先用 `build\main\llama-build\bin\llama-cli.exe -m <model> --expert-backend --moe-ram-pool <MB> --fit off --no-warmup -p "..." -n 32` 直接观察返回文本与行为，**不要**直接跑 server + 长测试。
+1. **单 prompt 优先**：任何改动后，先用 `build\StreamMoE\llama-build\bin\llama-cli.exe -m <model> --expert-backend --expert-pools RAM:<MB> --fit off --no-warmup -p "..." -n 32` 直接观察返回文本与行为，**不要**直接跑 server + 长测试。
 2. **长任务交 .bat**：完整 `long_horizon_prompts*.jsonl` 跑批只用 `scripts\run_long_horizon_test.bat`，由用户自己双击运行；看到内存异常手动关闭（Ctrl+C / 任务管理器）。
 3. **规避 PowerShell 脚本**：日常命令尽量单行、直接调用 exe；不要写复杂 PS 脚本文件。
 4. **后台进程必须可回收**：跑批前后 `taskkill /F /IM llama-server.exe`，杜绝僵尸占端口。
@@ -18,7 +18,7 @@
 遇到"内存被撑爆"时：
 
 1. 按 `patches/README.md` 应用 memwatch 补丁（`git -C third_party/llama.cpp apply patches\memwatch-ggml.patch` + `git apply patches\memwatch-build.patch`）。
-2. 构建特殊版：`build.bat llamalibs memwatch && build.bat build memwatch`（独立 `build\memwatch\` 产物，不碰 `build\main\`）。
+2. 构建特殊版：`build.bat llamalibs memwatch`（独立 `build\memwatch\` 产物，不碰 `build\StreamMoE\`）。
 3. 单 prompt 复现：`build\memwatch\llama-build\bin\llama-cli.exe ...`。
 4. 看 `%TEMP%\memwatch_<pid>.log`：`WS` 大而 `PRIV` 小 → file-backed 页驻留；`PRIV` 也大 → 真实私有拷贝/泄漏。
 5. 用后还原补丁，确认 `git -C third_party/llama.cpp status` 干净。
@@ -26,7 +26,7 @@
 ## 2. 快速验证：单 prompt（几十秒~几分钟）
 
 ```bat
-build\main\llama-build\bin\llama-cli.exe -m "N:\AI_LLM\DeepSeek-V4-Flash-0731\DeepSeek-V4-Flash-0731-UD-Q8_K_XL-00001-of-00005.gguf" --expert-backend --moe-ram-pool 71680 -c 8192 -t 16 --fit off --no-warmup -p "Say hello in one short sentence." -n 32
+build\StreamMoE\llama-build\bin\llama-cli.exe -m "N:\AI_LLM\DeepSeek-V4-Flash-0731\DeepSeek-V4-Flash-0731-UD-Q8_K_XL-00001-of-00005.gguf" --expert-backend --expert-pools RAM:71680 -c 8192 -t 16 --fit off --no-warmup -p "Say hello in one short sentence." -n 32
 ```
 
 - `-n` 先给 16~32；首 token 慢（模型在 N: 冷页拉取）。
@@ -35,11 +35,11 @@ build\main\llama-build\bin\llama-cli.exe -m "N:\AI_LLM\DeepSeek-V4-Flash-0731\De
 ## 3. 完整评测：long_horizon_prompts（.bat，用户运行）
 
 ```bat
-scripts\run_long_horizon_test.bat en        rem 英文 10 轮（build tag 默认 main）
+scripts\run_long_horizon_test.bat en           rem 英文 10 轮（build tag 默认 StreamMoE）
 scripts\run_long_horizon_test.bat zh memwatch  rem 指定 build tag
 ```
 
-脚本行为：起 server（端口 8992）→ 等 /health 就绪（120s）→ 跑 `node tools\bench_agent.js` → 杀 server。
+脚本行为：起 server（端口 8992）→ 等 /health 就绪（120s）→ 跑 `node tools\bench_agent.js` → 杀 server。注意：内存受限环境手动启 `llama-server` 时建议加 `--cache-ram 0`，避免上游默认 8 GiB RAM Prompt Cache 叠加在专家池预算之上。
 产物：`benchmark\results\conversation_real_<tag>.txt` / `profile_real_<tag>.jsonl`；server 日志 `build\<btag>\server_<tag>.log`。
 
 **用户职责**：盯内存；异常立即关窗/杀 `llama-server.exe`。

@@ -1,3 +1,5 @@
+[English](CLI_PARAMETERS.md) | [简体中文](CLI_PARAMETERS.zh-CN.md)
+
 # StreamMoE 统一 CLI 参数规范（Route B 放置体系）
 
 ## 1. 设计原则
@@ -20,6 +22,8 @@ StreamMoE Route B 采用正交的 **`[作用域] × [资源维度]`** 命名体�
 | **Dense + KV 放置** | `--dense-placement` | `--draft-dense-placement` | `C1:<dev>,C2:<dev>[,KV:<dev>]` | `C1` = 逐层 dense 权重；`C2`（别名 `GLOBAL`）= 输出与词嵌入 dense 权重；`KV` = 随 `n_ctx` 增长的 O(`n_ctx`) 长缓存（全注意力 KV、`swa_full`、DSV4 `csa`/`hca`/`lid`，省略时默认跟随 `C1`）；小尺寸固定 O(1) 状态（DeltaNet/SSM 递归状态、非全量 SWA KV、DSV4 `comp_state`）始终跟随 `C1`。`<dev>` = `RAM` \| `CPU` \| `Vulkan0` \| `CUDA0` \| ... 留空 = 全部在 CPU |
 | **MoE 专家池** | `--expert-pools` | `--draft-expert-pools` | `<DEV>:<MB>[,...]` | 多层专家常驻池（如 `RAM:71680,Vulkan0:5120`）。`0` = 自动（主模型 RAM 为可用内存 75%；草稿 RAM 为全常驻不驱逐） |
 | **多分片文件** | `--expert-files` | — | `path1;path2;...` | 分号分隔的额外 v2/v3-chunk 分片文件（软 RAID0） |
+| **PLE / Engram 缓存** | `--ple-cache` | — | `RAM:<MB>` \| `direct` | PLE / Engram 词表的有界 RAM + Direct I/O 缓存（如 `RAM:2048`，Aging-LFU 驱逐，零 mmap）；`direct` 或 `RAM:0` 启用零缓存直读模式 |
+| **跳过启动预热** | `--no-moe-warmup` | *(共用)* | flag | 禁用启动时后台按 `.est` 热度预热专家池 |
 
 ### 2.2 辅助与调试参数
 
@@ -31,6 +35,17 @@ StreamMoE Route B 采用正交的 **`[作用域] × [资源维度]`** 命名体�
 
 **调试环境变量**：
 - `STREAM_MOE_DUMP_IDS=<path>`：将每步路由命中的专家 ID 以二进制 `SMID` v1 格式（头部含 `magic="SMID"`、`version=1`、`n_layer`、`n_expert`）落盘，用于离线缓存策略回放模拟；未设置或为空时零开销关闭。
+
+### 2.3 内存受限场景推荐配套的上游 `llama-server` 参数
+
+> [!IMPORTANT]
+> **内存受限部署务必显式传 `--cache-ram 0`（或较小的 MiB 上限，如 `--cache-ram 512`）。**
+> 上游 `llama-server` 默认开启 `--cache-ram 8192`（8 GiB 宿主机 RAM Prompt Cache）。它启动时 0 字节按需分配，单条连续对话不会膨胀；但在**多会话 / 多话题**场景下，`server_prompt_cache` 会把不同前缀的历史 KV 快照不断累积到 8192 MiB，且**独立于 `--expert-pools` 预算之外**（即使单条 KV 很小的模型，token 上限也会按 `limit_size / size_per_token` 动态放宽直至塞满 8 GiB）。若你把专家池限制在 `--expert-pools RAM:6144`，不加 `--cache-ram 0` 仍可能让物理内存涨到 `6 + 8 = 14 GiB` 甚至触发 swap 卡顿。
+
+配套用于紧内存约束或严格跨请求隔离的上游参数：
+- `--cache-ram 0`（短写 `-cram 0`）：彻底关闭服务端 RAM Prompt Cache（默认 `8192` MiB，`-1` 为不限）。
+- `-np 1`（`--parallel 1`）：固定并发槽位为 1（默认 `-1` 自动扩展为 `4` 槽 + `kv_unified`），消除多槽位批处理干扰，并将全部 `-c` 上下文窗口留给单请求。
+- `--no-context-shift`：当前默认已关闭（`false`），显式声明可确保撞到 `n_ctx` 上限时直接停止而非静默丢弃前文 KV。
 
 ## 3. 校验与运行时行为
 
@@ -54,7 +69,7 @@ StreamMoE Route B 采用正交的 **`[作用域] × [资源维度]`** 命名体�
 | `--moe-vram-pool <MB>` | `--expert-pools Vulkan0:<MB>` |
 | `--moe-draft-ram-pool <MB>` | `--draft-expert-pools RAM:<MB>` |
 | `--moe-draft-vram-pool <MB>` | `--draft-expert-pools Vulkan0:<MB>` |
-| `--kv-placement` | 已移除（KV Cache 统一跟随 `--dense-placement` 中的 `C1`） |
+| `--kv-placement` | `--dense-placement C1:<dev>,C2:<dev>,KV:<dev>`（省略 `KV:` 时默认跟随 `C1`） |
 
 ## 5. 典型用法示例
 

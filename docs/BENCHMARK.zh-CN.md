@@ -6,7 +6,7 @@
 > 常驻 VRAM 单独或组合时吞吐提升多少，并与纯粹原版 llama.cpp 对比。
 >
 > 相关：`docs/DENSE_PLACEMENT.md`（`--dense-placement`）、`docs/ROUTE_B_GPU_PHASE.md`
-> （专家池 / `--moe-expert-pools`）、`tools/run_export.js`（同一套 spec 模型）、
+> （专家池 / `--expert-pools`）、`tools/run_export.js`（同一套 spec 模型）、
 > `docs/TEST_FLOW.md`。
 
 ## 1. 指标
@@ -47,8 +47,6 @@ node tools/run_bench.js --models <spec[,...]> --engines <spec[,...]> --tasks <sp
 
 ## 3. Spec 结构
 
-## 3. Spec 结构
- 
 四类相互解耦的独立 spec（位于 `tools/run_specs/` 目录下）：
 
 | 类别   | 存放目录 | 键 |
@@ -64,7 +62,7 @@ node tools/run_bench.js --models <spec[,...]> --engines <spec[,...]> --tasks <sp
 - **条件式导出保护**：`--export-dir` 仅在 `flavor.hasExport === true` 且任务为 prefill 导出时传递。普通生成/多轮评测绝不传 `--export-dir`，消除逐 token 显卡同步开销，恢复满血吞吐。
 
 engine = placement 参数拓扑：
-- route B：`extra = ["--expert-backend","--moe-expert-pools","RAM:${pool}[,Vulkan0:N]","--dense-placement","C1:<dev>,C2:<dev>"]`
+- route B：`extra = ["--expert-backend","--expert-pools","RAM:${pool}[,Vulkan0:N]","--dense-placement","C1:<dev>,C2:<dev>"]`
 - 原版：`extra = ["--n-gpu-layers","<N>"]`
 
 task 字段：
@@ -80,7 +78,7 @@ task 字段：
 
 所有 route-B engine spec 纯粹定义拓扑；`${pool}` 来自 model spec。执行二进制统一由 `--flavor <name>` 指定（如 `StreamMoE`、`StreamMoE_dump`）。
 
-| Spec                   | `--dense-placement`     | `--moe-expert-pools`       |
+| Spec                   | `--dense-placement`     | `--expert-pools`           |
 | :--------------------- | :---------------------- | :------------------------- |
 | `place-cpu.json`       | `C1:RAM,C2:RAM`         | `RAM:${pool}`              |
 | `place-c1.json`        | `C1:Vulkan0,C2:RAM`     | `RAM:${pool}`              |
@@ -142,6 +140,11 @@ private\bench.bat --models tools\run_specs\models\gemma.json ^
   43.5 tg。用 `-lv 4` 确认了 `offloaded 17/17 layers to GPU`（Vulkan0 占 3961 MiB），
   显卡路径是真的；这么小的 decode 受启动开销主导。代表性数字请用 `bench.json` /
   `bench_long.json`。
+- **`llama-server` `--cache-ram` 内存开销**：上游 `llama-server` 默认开启
+  `--cache-ram 8192`（8 GiB 宿主机 RAM Prompt Cache，按需增长）。单会话 / 单题
+  基准几乎不受影响；但在**内存受限的多会话 / 多话题**场景下，务必显式传入
+  `--cache-ram 0`（或较小的 MiB 上限），避免缓存快照在 `--expert-pools` 之外
+  额外吃到最高 8 GiB 内存。
 
 ## 9. 发现记录
 

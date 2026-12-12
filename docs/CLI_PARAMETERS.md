@@ -1,3 +1,5 @@
+[English](CLI_PARAMETERS.md) | [简体中文](CLI_PARAMETERS.zh-CN.md)
+
 # StreamMoE Unified CLI Parameters (Route B Placement)
 
 ## 1. Design Principles
@@ -20,6 +22,8 @@ StreamMoE uses an orthogonal **`[scope] x [resource]`** CLI design for Route B p
 | **Dense + KV Placement** | `--dense-placement` | `--draft-dense-placement` | `C1:<dev>,C2:<dev>[,KV:<dev>]` | `C1` = per-layer dense weights; `C2` (alias `GLOBAL`) = output & embedding dense weights; `KV` = long-growing O(`n_ctx`) KV caches (full-attention KV, `swa_full`, DSV4 `csa`/`hca`/`lid`; defaults to `C1` when omitted). Small fixed-size O(1) states (DeltaNet/SSM recurrent state, non-full SWA KV, DSV4 `comp_state`) always follow `C1`. `<dev>` = `RAM` \| `CPU` \| `Vulkan0` \| `CUDA0` \| ... Empty = all dense on CPU. |
 | **MoE Expert Pools** | `--expert-pools` | `--draft-expert-pools` | `<DEV>:<MB>[,...]` | Multi-tier expert residency pools (e.g. `RAM:71680,Vulkan0:5120`). `0` = auto (main RAM: 75% free RAM; draft RAM: full resident, no eviction). |
 | **Multi-file Shards** | `--expert-files` | — | `path1;path2;...` | Semicolon-separated extra v2/v3-chunk strip files beyond `-m` (soft-RAID0). |
+| **PLE / Engram Cache** | `--ple-cache` | — | `RAM:<MB>` \| `direct` | Bounded RAM + Direct I/O cache for PLE/Engram tables (e.g. `RAM:2048`, Aging-LFU eviction, zero mmap); `direct` or `RAM:0` enables zero-cache direct-read mode. |
+| **Skip Startup Warmup** | `--no-moe-warmup` | *(shared)* | flag | Disables background `.est`-ordered expert pool warmup on startup. |
 
 ### 2.2 Auxiliary & Debug Flags
 
@@ -31,6 +35,17 @@ StreamMoE uses an orthogonal **`[scope] x [resource]`** CLI design for Route B p
 
 **Environment variables (diagnostic)**:
 - `STREAM_MOE_DUMP_IDS=<path>`: Writes a binary `SMID` v1 routing trace (`magic="SMID"`, `version=1`, `n_layer`, `n_expert`, followed by per-step routed expert IDs) for offline cache policy simulation. Unset or empty disables dumping with zero overhead.
+
+### 2.3 Recommended Upstream `llama-server` Memory-Bound Flags
+
+> [!IMPORTANT]
+> **Memory-constrained deployments MUST pass `--cache-ram 0` (or a small MiB cap such as `--cache-ram 512`).**
+> Upstream `llama-server` defaults to `--cache-ram 8192` (8 GiB host RAM prompt cache). Allocation is lazy (0 bytes at startup), so single-conversation / single-prompt runs stay small, **but** across multiple independent conversations or topics `server_prompt_cache` accumulates historical KV snapshots up to 8192 MiB **independently of `--expert-pools`**—even on small-KV models (its token limit scales dynamically to fill `limit_size`). On a host with a tight expert budget (e.g. `--expert-pools RAM:6144`), omitting `--cache-ram 0` can silently grow total physical RAM to `6 + 8 = 14 GiB` or push working memory into swap.
+
+Companion upstream flags for tight memory budgets or strict cross-request isolation:
+- `--cache-ram 0` (alias `-cram 0`): Disables the server-level RAM prompt cache (`8192` MiB default, `-1` = unlimited).
+- `-np 1` (`--parallel 1`): Fixes server slots to 1 (`-1` auto defaults to `4` slots + `kv_unified`), eliminating multi-slot batch sharing and reserving the entire `-c` context for one sequence.
+- `--no-context-shift`: Already default (`false`); explicitly prevents silent middle-context dropping when hitting `n_ctx`.
 
 ## 3. Validation & Runtime Behavior
 
@@ -54,7 +69,7 @@ StreamMoE uses an orthogonal **`[scope] x [resource]`** CLI design for Route B p
 | `--moe-vram-pool <MB>` | `--expert-pools Vulkan0:<MB>` |
 | `--moe-draft-ram-pool <MB>` | `--draft-expert-pools RAM:<MB>` |
 | `--moe-draft-vram-pool <MB>` | `--draft-expert-pools Vulkan0:<MB>` |
-| `--kv-placement` | Removed (KV cache follows `C1` in `--dense-placement`) |
+| `--kv-placement` | `--dense-placement C1:<dev>,C2:<dev>,KV:<dev>` (defaults to `C1` when `KV:` is omitted) |
 
 ## 5. Examples
 

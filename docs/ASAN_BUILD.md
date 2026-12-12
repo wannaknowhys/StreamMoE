@@ -4,7 +4,7 @@
 > 用 **MSVC cl.exe**（VS2026）构建，因为 clang-cl 的 ASan 与 CMake TryCompile 的 Debug flags（/RTC1）冲突。
 > 最近更新：2026-09-03（整合进 build.bat `asan` 子命令；route-B 经 `-DSTREAM_MOE_FEATURES=route_b` 启用）。
 
-## 构建（build.bat asan 子命令，独立 build/asan，不碰 main）
+## 构建（build.bat asan 子命令，独立 build/asan，不碰 StreamMoE）
 
 ```bat
 build.bat asan
@@ -26,7 +26,7 @@ build.bat asan
 ## 运行
 
 ```bat
-build\asan\llama-build\bin\llama-server.exe -m <model> --host 127.0.0.1 --port 8997 -c 8192 -t 16 --expert-backend --moe-ram-pool 8192 --fit off --no-warmup --no-webui
+build\asan\llama-build\bin\llama-server.exe -m <model> --host 127.0.0.1 --port 8997 -c 8192 -t 16 --expert-backend --expert-pools RAM:8192 --fit off --no-warmup --cache-ram 0 --no-webui
 ```
 
 ASan 报 `ERROR: AddressSanitizer: heap-buffer-overflow / WRITE of size N` 时带调用栈（帧 #N 符号）。

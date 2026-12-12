@@ -7,7 +7,7 @@
 > singly or combined, and compares against the stock upstream llama.cpp.
 >
 > Related: `docs/DENSE_PLACEMENT.md` (`--dense-placement`), `docs/ROUTE_B_GPU_PHASE.md`
-> (expert pools / `--moe-expert-pools`), `tools/run_export.js` (same spec model),
+> (expert pools / `--expert-pools`), `tools/run_export.js` (same spec model),
 > `docs/TEST_FLOW.md`.
 
 ## 1. Metrics
@@ -67,7 +67,7 @@ Four disjoint, orthogonal spec categories (under `tools/run_specs/`):
 - **Conditional export**: `--export-dir` is passed ONLY when `flavor.hasExport === true` AND task is a prefill evaluation (`feed.type === 'prefill'`). Chat and generation tasks never pass `--export-dir`, avoiding export buffer synchronization overhead.
 
 Engine = placement arguments:
-- route B: `extra = ["--expert-backend","--moe-expert-pools","RAM:${pool}[,Vulkan0:N]","--dense-placement","C1:<dev>,C2:<dev>"]`
+- route B: `extra = ["--expert-backend","--expert-pools","RAM:${pool}[,Vulkan0:N]","--dense-placement","C1:<dev>,C2:<dev>"]`
 - stock: `extra = ["--n-gpu-layers","<N>"]`
 
 Task fields:
@@ -84,7 +84,7 @@ Task fields:
 
 All route-B engine specs strictly define placement topology; `${pool}` comes from the model spec. Target binary is selected via `--flavor <name>` (e.g. `StreamMoE`, `StreamMoE_dump`).
 
-| Spec                   | `--dense-placement`     | `--moe-expert-pools`       |
+| Spec                   | `--dense-placement`     | `--expert-pools`           |
 | :--------------------- | :---------------------- | :------------------------- |
 | `place-cpu.json`       | `C1:RAM,C2:RAM`         | `RAM:${pool}`              |
 | `place-c1.json`        | `C1:Vulkan0,C2:RAM`     | `RAM:${pool}`              |
@@ -146,6 +146,11 @@ private\bench.bat --models tools\run_specs\models\gemma.json ^
   43.5 tg. `-lv 4` confirmed `offloaded 17/17 layers to GPU` (3961 MiB on
   Vulkan0), so the GPU path is real; a tiny decode is launch-overhead bound.
   Use `bench.json` / `bench_long.json` for representative numbers.
+- **`llama-server` `--cache-ram` budget**: upstream `llama-server` defaults to
+  `--cache-ram 8192` (8 GiB host RAM prompt cache, allocated lazily). It has no
+  impact on single-session / single-prompt benchmarks, but in memory-constrained
+  multi-session runs you should pass `--cache-ram 0` (or a small MiB cap) so
+  cached snapshots do not grow by up to 8 GiB outside `--expert-pools`.
 
 ## 9. Findings log
 

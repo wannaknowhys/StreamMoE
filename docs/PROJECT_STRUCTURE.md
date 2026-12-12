@@ -47,6 +47,9 @@ StreamMoE/
 | `ROUTE_B_LAYER_OWNERSHIP.md` / `.zh-CN.md`                   | route B 整层拥有（整层执行、设备本地 buffer、C1 动态搬运、ids join 静态前缀/动态后缀、里程碑 L1-L5）                                     |
 | `GRAPH_PARTITION.md` / `.zh-CN.md`                           | 整图分区（`STREAM_MOE_TMP_GRAPH_DUMP` 全图 dump、C1/gating/专家闭包/C2 四区域、接缝 external leaves、buft 标记、同设备接缝与 C1 闭包化） |
 | `BENCHMARK.md` / `.zh-CN.md`                                 | 布局吞吐基准（`tools/run_bench.js`：cold/steady、jsonl 多轮、原版对比、结果结构）                                                        |
+| `CLI_PARAMETERS.md` / `.zh-CN.md`                            | 统一 CLI 参数规范（`--dense-placement`、`--expert-pools`、`--ple-cache`、草稿模型参数及上游 `--cache-ram` 说明）                         |
+| `QWEN4_35B_A3B_BENCHMARK.md`                                 | Qwen4-35B-A3B 实测基准报告（128K/256K/1M、双槽并发、`KV:RAM` 与 Phase 1–4 优化对比）                                                     |
+| `CACHE_AND_VRAM_OPTIMIZATION_PLAN.md`                        | Phase 1–4 缓存、Route-B 与调度优化计划及闭环实测记录                                                                                   |
 
 **约定**：所有文档 UTF-8；编辑只用 write/edit 工具，**严禁 PowerShell Set-Content 追加中文**（会破坏编码）。
 
@@ -74,7 +77,7 @@ StreamMoE/
 
 - `README.md`：补丁用法总览。
 - `memwatch-ggml.patch` / `memwatch-build.patch`：内存哨兵（详见 patches/README.md）。
-- **规则**：补丁不入主线；临时应用 → `build.bat build <tag>` → 用后 `git apply -R` 还原。不再用分支承载。
+- **规则**：补丁不入主线；临时应用 → `build.bat llamalibs <tag>` → 用后 `git apply -R` 还原。不再用分支承载。
 
 ## 6. src/（源码，route A 重组后）
 
@@ -96,21 +99,23 @@ src/
 
 ## 7. tests/（UT）
 
-- `test_moe_loader.cpp` / `test_profiler.cpp` / `test_scheduler.cpp` / `test_slot.cpp` /
-  `test_mix_plan.cpp` / `test_scatter_plan.cpp`（`test_async_dio.cpp` 仍被禁用：SoA 重构后
-  接口不匹配，待重写，见 CMakeLists.txt 注释）。
+- `test_async_dio_engine.cpp` / `test_moe_loader.cpp` / `test_profiler.cpp` / `test_scheduler.cpp` / `test_slot.cpp` /
+  `test_mix_plan.cpp` / `test_scatter_plan.cpp`（启用 CUDA 时含 `test_device_cuda.cpp`）。
 - 已删除 mock 时代模块的 UT（pool/scheduler/state_machine/tokenizer/kv）。
-- 运行：`build.bat test <tag>`（CMake/ctest，产物在 `build\<tag>\bin\`，**6/6 通过**）。
+- 运行：`build.bat test <tag>`（运行 `scripts/check_tensor_data.js` + CMake/ctest，产物在 `build\<tag>\bin\`，**7/7 通过**，启用 CUDA 时 **8/8**）。
 
 ## 8. build/（产物，多版本共存）
 
-**子路径模式**：`build\<tag>\`，`<tag>` 描述构建风味/版本，例如：
+**子路径模式**：`build\<tag>\`，`<tag>` 描述构建风味/版本，通过 `build.bat llamalibs <tag>` 构建：
 
-| tag               | 含义                              |
-| :---------------- | :-------------------------------- |
-| `main`            | 主线默认构建（`build.bat build`） |
-| `memwatch`        | 应用了内存哨兵补丁的构建          |
-| `v0.2` / 任意名称 | 版本/实验标记                     |
+| tag | 含义 |
+| :--- | :--- |
+| `StreamMoE`（`main` 别名至此） | 旗舰动态多 DLL 对话/服务构建（`route_b` + Vulkan + CUDA DLLs） |
+| `StreamMoE_dump` | 动态多 DLL 导出/测试构建（`route_b,prefill_export`） |
+| `upstream_dump` | 静态纯上游对照构建（`prefill_export`，无 Route B） |
+| `StreamMoE_cuda` | 静态双后端（Vulkan + CUDA）构建 |
+| `dual` | 回归三件套原子编译（`StreamMoE` + `StreamMoE_dump` + `upstream_dump`） |
+| `memwatch` / `asan` / 自定义 | 内存哨兵 / ASan / 实验标记 |
 
 每个 `build\<tag>\` 固定含：
 
@@ -122,7 +127,7 @@ build\<tag>\
 └── server_<tag>.log  （runner 落 server 日志于此）
 ```
 
-- 用 `build.bat build <tag>` 构建（缺 tag 默认 `main`）。
+- 用 `build.bat llamalibs <tag>` 构建（缺 tag 默认 `main` -> `StreamMoE`）；`build.bat convert <tag>` 构建 `stream_moe_convert.exe`。
 - 不同 tag 互不干扰，可共存；`build.bat clean` 一次性清空整个 build/。
 - `build/` 已被 .gitignore 排除，永不入库。
 

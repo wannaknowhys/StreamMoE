@@ -2,12 +2,14 @@
 
 [English](DENSE_PLACEMENT.md) | [简体中文](DENSE_PLACEMENT.zh-CN.md)
 
-> Status: **Phase 1a landed** (2026-09-08). Route B owns expert placement; this
-> doc makes dense placement an explicit, parameter-controlled concern too.
+> Status: **Phase 1a + `KV:<dev>` separation landed** (2026-09-08 / 2026-12-10). Route B owns expert placement; this
+> doc makes dense & KV placement an explicit, parameter-controlled concern too.
 > Static placement (Phase 1) is the main path; dynamic C1 migration (Phase 2) is
 > a capacity-constrained fallback.
 >
-> Related: `docs/STREAMMOE_GGUF_FORMAT.md` §3 (C1/C2/C3/C4), `docs/ROUTE_B_GPU_PHASE.md`
+> Related: `docs/CLI_PARAMETERS.md` (`--dense-placement C1:<dev>,C2:<dev>[,KV:<dev>]`),
+> `docs/QWEN4_35B_A3B_BENCHMARK.md` §6–§9 (cross-model `C1:CUDA0 + KV:RAM` benchmarks),
+> `docs/STREAMMOE_GGUF_FORMAT.md` §3 (C1/C2/C3/C4), `docs/ROUTE_B_GPU_PHASE.md`
 > §6 (per-layer dense/KV), `docs/M2_DEVICE_EXECUTOR.md` §7.8 (final fold follows
 > dense), `docs/TODO.md` stage 7, `docs/EXPERT_MOVE_PIPELINE.md` (move machinery),
 > `docs/VRAM_DMA_MOVE.md` (measured device bandwidth).
@@ -20,11 +22,10 @@ route B, but dense placement is left entirely to the user's explicit `-ngl`
 (which is contiguous from the tail, `llama-model.cpp:1455`).
 
 This design makes dense placement a first-class, parameter-controlled concern in
-the same style as `--moe-expert-pools`, with four rules:
+the same style as `--expert-pools`, with four rules:
 
 1. **C2 is static and never migrated.**
-2. **C1 is per-layer, may be split across devices at layer granularity; KV
-   follows the C1 layer.**
+2. **C1 is per-layer, may be split across devices at layer granularity; O(1) fixed states follow C1, while O(`n_ctx`) KV caches follow `KV:<dev>` (defaulting to C1 when omitted).**
 3. **A C1 layer is migrated only when the lag comparison says it is worth it;
    otherwise it stays where it is (lazy migration).**
 4. **`-ngl` is rejected under `--expert-backend`** (warn + exit): route B owns
@@ -63,12 +64,14 @@ per layer. **Do not split within a layer**: attention on one device and shexp on
 another reintroduces the weightless-op cross-device copy problem (see §7). The
 layer is the atomic placement unit.
 
-### 3.3 KV follows C1
+### 3.3 KV follows C1 by default, or `KV:<dev>` for O(`n_ctx`) caches
 
-The KV cache is per-layer state produced and consumed by that layer's attention.
-It must live on the same device as the layer (`llama-kv-cache.cpp:215`:
-`dev = model.dev_layer(il)` when `offload_kqv` is on). A migrated C1 layer takes
-its KV with it; this KV cost is part of the migration cost (§4).
+By default (`KV:` omitted), KV cache follows C1 (`dev = model.dev_layer_physical(il)`). When `--dense-placement` includes `KV:<dev>` (landed 2026-12-10, `cf19e5c`/`080f69a`), placement splits by memory growth behavior:
+
+- **Follows `C1` (fixed O(1) size)**: DeltaNet/SSM recurrent state (`llama_memory_recurrent`), non-full sliding-window SWA (`llama_kv_cache`), and DeepSeek V4 rolling compressor state (`llama_dsv4_comp_state`).
+- **Follows `KV:<dev>` (long-growing O(`n_ctx`) size)**: full-attention KV (`llama_kv_cache`), `swa_full`, and DeepSeek V4 `csa`/`hca`/`lid` caches.
+
+This allows keeping `C1` compute and small O(1) states on GPU (`C1:CUDA0,C2:CUDA0`) while offloading `n_ctx`-scaled KV to system memory (`KV:RAM`) for `128K–1M` contexts without overflowing VRAM (verified across Qwen4-35B-A3B, Gemma-4, DeepSeek-V4-Flash, and OLMoE in `docs/QWEN4_35B_A3B_BENCHMARK.md` §6–§9).
 
 ### 3.4 No C1 eviction pool
 
@@ -133,24 +136,28 @@ treated as not given.
   spec  := item[,item...]
   item  := C1:<dev>            # ALL C1 layers (whole)
          | C2:<dev>            # ALL C2 (whole; alias GLOBAL)
+         | KV:<dev>            # O(n_ctx) KV caches (optional; defaults to C1)
   dev   := RAM | CPU | Vulkan0 | CUDA0 | ...
 ```
 
-- Examples: `--dense-placement C1:Vulkan0,C2:Vulkan0` (all dense on the GPU),
-  `--dense-placement C2:Vulkan0,C1:RAM` (C2 on GPU, C1 on CPU).
+- Examples: `--dense-placement C1:Vulkan0,C2:Vulkan0` (all dense + KV on the GPU),
+  `--dense-placement C1:CUDA0,C2:CUDA0,KV:RAM` (compute dense + O(1) states on CUDA0, O(`n_ctx`) KV in RAM),
+  `--dense-placement C2:Vulkan0,C1:RAM` (C2 on GPU, C1 + KV on CPU).
 - Default when `--dense-placement` is absent: all dense on CPU (today's
   behavior - a RAM-only run allocates no GPU dense buffer).
 
-**Landed (2026-09-08)**: `--dense-placement C1:<dev>,C2:<dev>` fills
+**Landed (2026-09-08 / 2026-12-10)**: `--dense-placement C1:<dev>,C2:<dev>[,KV:<dev>]` fills
 `llama_model_params.dense_placement`; `get_layer_buft_list` consults
-`stream_moe::route_b_dense_device` (route-b hook in `llama-model.cpp`). `-ngl`
+`stream_moe::route_b_dense_device` (route-b hook in `llama-model.cpp`), and
+`dev_layer_physical()` / `dev_kv()` separate O(1) C1 state from O(`n_ctx`) KV. `-ngl`
 under `--expert-backend` is rejected (warn + exit); a bad device name is
 rejected. Verified on gemma-4-26B (129-token prefill-from): default and
 `C1:RAM,C2:RAM` byte-IDENTICAL; `C1:Vulkan0,C2:Vulkan0` places 30 C1 + 1 output
 layer on Vulkan0 and diverges at the known backend-noise scale (hidden cos
-~0.986); `C1:RAM,C2:Vulkan0` / `C1:Vulkan0,C2:RAM` diverge ~0.9999. DeepSeek C1
-on the RX 590 8G is not feasible (11.66 GB dense > 8 GB) - it is the P100 16G
-target.
+~0.986); `C1:RAM,C2:Vulkan0` / `C1:Vulkan0,C2:RAM` diverge ~0.9999. `C1:CUDA0,C2:CUDA0,KV:RAM`
+is additionally verified up to `256K` NIAH 100% recall and `1M` dual-slot runs on P100 16G
+(`docs/QWEN4_35B_A3B_BENCHMARK.md` §6–§9). DeepSeek C1 on the RX 590 8G is not feasible
+(11.66 GB dense > 8 GB) - it is the P100 16G target.
 
 **Phase 1b (later): per-layer table.**
 
