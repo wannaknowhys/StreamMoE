@@ -2411,10 +2411,11 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         plan = build_mix_plan(ids_compact.data(), n_k, n_t, expert_bucket.data(),
                               n_expert, n_buckets, sc.plan_ids, sc.plan_scatter, sc.plan_rounds);
     }
-    // Remap virtual subpool bucket ids back to physical pool ids.
-    for (auto & r : sc.plan_rounds) {
-        if (r.pool < buckets.size()) r.pool = buckets[r.pool].first;
-    }
+    // Defer virtual (pool, subpool) bucket -> physical pool remapping until after
+    // round coalescing so multi-chunk device subpools never merge across buffers.
+    auto phys_pool_of = [&](uint32_t b_id) -> uint32_t {
+        return (!buckets.empty() && b_id < buckets.size()) ? buckets[b_id].first : b_id;
+    };
     const mix_round_t * rounds   = plan.rounds;
     uint32_t            n_rounds = plan.n_rounds;
 
@@ -2520,12 +2521,13 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     for (uint32_t ri = 0; ri < n_rounds; ++ri) {
         const mix_round_t & r = rounds[ri];
         if (force_cpu_dev) break;
-        if (r.pool == 0 || r.width == 0 || r.n_active == 0) continue;
-        if (dev_targets.count(r.pool)) continue;
-        device_exec_ctx_t * dv = stream_moe_backend_device_exec(r.pool);
+        const uint32_t pp = phys_pool_of(r.pool);
+        if (pp == 0 || r.width == 0 || r.n_active == 0) continue;
+        if (dev_targets.count(pp)) continue;
+        device_exec_ctx_t * dv = stream_moe_backend_device_exec(pp);
         if (!dv || !dv->be) continue;
         device_target_t t;
-        t.pool = r.pool;
+        t.pool = pp;
         t.be   = dv->be;
         {
             ggml_tensor * probe_a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, 1);
@@ -2535,7 +2537,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             ggml_backend_dev_t bdev = ggml_backend_get_device(t.be);
             t.supports_set_rows = bdev && ggml_backend_dev_supports_op(bdev, probe_sr);
         }
-        dev_targets.emplace(r.pool, t);
+        dev_targets.emplace(pp, t);
     }
 
     // Pool-level round coalescing:
@@ -2556,26 +2558,27 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     auto & round_is_flat_cpu  = tl_round_is_flat_cpu;
     round_is_coalesced.clear();
     round_is_flat_cpu.clear();
+    static thread_local std::vector<uint32_t>      tl_bucket_order;
+    static thread_local std::vector<uint32_t>      tl_bucket_rcnt;
     {
-        uint32_t pool_order_arr[16];
-        uint32_t pool_rcnt_arr[16] = {};
-        uint32_t n_pools_seen = 0;
-        auto find_pool_idx = [&](uint32_t pool) -> int {
-            for (uint32_t i = 0; i < n_pools_seen; ++i) {
-                if (pool_order_arr[i] == pool) return static_cast<int>(i);
+        tl_bucket_order.clear();
+        tl_bucket_rcnt.clear();
+        auto find_bucket_idx = [&](uint32_t bucket_id) -> int {
+            for (size_t i = 0; i < tl_bucket_order.size(); ++i) {
+                if (tl_bucket_order[i] == bucket_id) return static_cast<int>(i);
             }
             return -1;
         };
         for (uint32_t ri = 0; ri < n_rounds; ++ri) {
             const mix_round_t & r = rounds[ri];
             if (r.width == 0 || r.n_active == 0) continue;
-            int idx = find_pool_idx(r.pool);
-            if (idx < 0 && n_pools_seen < 16) {
-                idx = static_cast<int>(n_pools_seen++);
-                pool_order_arr[idx] = r.pool;
-                pool_rcnt_arr[idx]  = 0;
+            int idx = find_bucket_idx(r.pool);
+            if (idx < 0) {
+                idx = static_cast<int>(tl_bucket_order.size());
+                tl_bucket_order.push_back(r.pool);
+                tl_bucket_rcnt.push_back(0);
             }
-            if (idx >= 0) ++pool_rcnt_arr[idx];
+            ++tl_bucket_rcnt[static_cast<size_t>(idx)];
         }
         auto pick_dev_width = [](uint32_t max_w) -> uint32_t {
             static constexpr uint32_t kFastW[] = { 2, 4, 6, 8, 10, 16, 32 };
@@ -2584,13 +2587,13 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             }
             return max_w;
         };
-        auto can_coalesce_pool = [&](uint32_t pool) -> bool {
-            const int idx = find_pool_idx(pool);
-            return idx >= 0 && pool_rcnt_arr[idx] >= 2;
+        auto can_coalesce_bucket = [&](uint32_t bucket_id) -> bool {
+            const int idx = find_bucket_idx(bucket_id);
+            return idx >= 0 && tl_bucket_rcnt[static_cast<size_t>(idx)] >= 2;
         };
         bool any_coalesced = false;
-        for (uint32_t pi = 0; pi < n_pools_seen; ++pi) {
-            if (pool_rcnt_arr[pi] >= 2) { any_coalesced = true; break; }
+        for (size_t pi = 0; pi < tl_bucket_rcnt.size(); ++pi) {
+            if (tl_bucket_rcnt[pi] >= 2) { any_coalesced = true; break; }
         }
         if (any_coalesced) {
             auto & coal_ids     = tl_coal_ids;
@@ -2606,9 +2609,9 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 coal_ids.reserve((size_t) n_k * n_t + 64);
                 coal_scatter.reserve((size_t) n_k * n_t + 64);
             }
-            for (uint32_t pi = 0; pi < n_pools_seen; ++pi) {
-                const uint32_t p = pool_order_arr[pi];
-                if (!can_coalesce_pool(p)) {
+            for (size_t pi = 0; pi < tl_bucket_order.size(); ++pi) {
+                const uint32_t p = tl_bucket_order[pi];
+                if (!can_coalesce_bucket(p)) {
                     for (uint32_t ri = 0; ri < n_rounds; ++ri) {
                         const mix_round_t & r = rounds[ri];
                         if (r.pool != p || r.width == 0 || r.n_active == 0) continue;
@@ -2628,7 +2631,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     }
                     continue;
                 }
-                const bool is_cpu = (p == 0) || !dev_targets.count(p);
+                const uint32_t phys_p = phys_pool_of(p);
+                const bool is_cpu = (phys_p == 0) || !dev_targets.count(phys_p);
                 const uint32_t base_off = static_cast<uint32_t>(coal_ids.size());
                 if (is_cpu) {
                     for (uint32_t ri = 0; ri < n_rounds; ++ri) {
@@ -2710,9 +2714,14 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             sc.plan_ids.swap(coal_ids);
             sc.plan_scatter.swap(coal_scatter);
             sc.plan_rounds.swap(coal_rounds);
-            rounds   = sc.plan_rounds.data();
-            n_rounds = static_cast<uint32_t>(sc.plan_rounds.size());
         }
+        // Remap virtual (pool, subpool) bucket ids back to physical pool ids now
+        // that per-bucket round coalescing is complete.
+        for (auto & r : sc.plan_rounds) {
+            r.pool = phys_pool_of(r.pool);
+        }
+        rounds   = sc.plan_rounds.data();
+        n_rounds = static_cast<uint32_t>(sc.plan_rounds.size());
     }
     auto is_round_flat_cpu = [&](uint32_t ri) -> bool {
         return ri < round_is_flat_cpu.size() && round_is_flat_cpu[ri] != 0;
