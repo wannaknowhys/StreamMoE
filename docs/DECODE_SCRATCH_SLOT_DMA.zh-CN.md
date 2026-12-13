@@ -2,7 +2,7 @@
 
 # Decode 阶段主池尾部 Scratch SoA 槽抢先 DMA 设计
 
-> **状态**：Phase 1 与 Phase 2 已实现并验证（`c0e7fd7`）；Phase 3 拆分为 **P3-A**（设计已定稿，待实现）与 **P3-B**（暂缓/按需评估）
+> **状态**：Phase 1 与 Phase 2 已实现并验证（`c0e7fd7`）；**P3-A** 已实现并验证（`249b5a3` + `patches/streammoe-macros.patch` 放行 Pascal CUDA Graph）；**P3-B** 暂缓按需评估
 > **适用范围**：Decode / 小 batch MoE 层（`n_t <= 8`），命中单一主 GPU 设备池且有少量 RAM miss（`1 <= k <= n_scratch`）的场景
 
 ---
@@ -156,7 +156,7 @@
    - 落地本文 §§2–5 完整设计（`n_total >= 32` 门槛 + 三重封顶、调度器/计算线程严格隔离、`pin_layer()` 复用、通过专用 `g_pinned_scratch_h2d` 逐列 `ggml_backend_tensor_set_async`、原子 `scratch_busy` RAII 守卫、`hw_profile_store` 门控、跳过 `record_compute_sample` 防污染）。
    - 增加整组全量常驻保护（`reg.n_slots >= g_total_experts` 时预留 `0` 个 scratch 槽，使 Qwen4 MTP `group 3` 恢复满额 `256/256` 槽位）以及按 `hw_profile` 自适应决定 `n_scratch` 预留（`should_reserve_decode_scratch_slots` 在 P100 PCIe 3.0 + 16 核 DDR4 上因 CPU 并行原地计算更优而自动关闭预留，恢复全部 `14,600` 常驻槽位）。
 3. **Phase 3 — 固定拓扑 Decode 图持久化与原生 CUDA Graph 捕获** *（拆分为 P3-A + 暂缓的 P3-B）*：
-   - **P3-A — 固定拓扑 Decode 图持久化与原生 CUDA Graph 捕获（覆盖纯 GPU + ~80% 混合层）** *（设计已定稿，待实现）*：
+   - **P3-A — 固定拓扑 Decode 图持久化与原生 CUDA Graph 捕获（覆盖纯 GPU + ~80% 混合层）** *（已完成，`249b5a3` + `patches/streammoe-macros.patch`）*：
      - **Batch 门槛与 Prefill 跳过（`n_t <= 8`）**：严格按 `n_t <= 8` 门槛触发（与 `MMVQ_MAX_BATCH_SIZE = 8` 及 Phase 2 对齐，覆盖常规 `n_t = 1` decode 与 `n_t = 2..8` MTP / 投机验证）。所有 `n_t > 8` 的 prefill 一律跳过 P3-A，继续走紧凑 token 子集 `build_mix_plan`（prefill 属计算密集型、每次 prompt 长度变化且若补齐到 `[w_cap, n_t]` 会放大中间显存与算力浪费）。极短 prefill（`n_t <= 8`）无需专门设置 `is_prefill` 标志：`ggml-cuda` 要求连续两次节点属性完全一致（`warmup_complete`）才会调用 `cudaStreamBeginCapture`，单次极短 prompt 零捕获税；若其图拓扑与后续 decode 不同，也会通过 `route_b_build_id()` 递增自动失效重建缓存条目。
      - **统一固定宽度 `w_cap` + `ids_slot = -1` 布局（同时覆盖纯 GPU 与 ~80% 混合层）**：在 P100 混合池（`CUDA0:8192,RAM:24576`）下约 `80.6%` 的 decode 层为 GPU+CPU 混合层；若只持久化 `single_dev_target` 纯 GPU 层，将有约 80% 的层吃不到图捕获。P3-A 将持久化的 GPU MoE 图统一固定为 `[w_cap, n_t]`（`w_cap = n_k(layer)`、`w3d->ne[2] = sp->n_slots + sp->n_scratch`、`tok_full == true`）：
        - **纯 GPU 层（`single_dev_target == true`）**：按单张融合图持久化 `[MoE(L) + Tail(L) + Head(L+1)]`（若 head 不可融合则为 `[MoE(L) + Tail(L)]`）对应的 `ggml_context` + `ggml_cgraph`，结果直写 `moe_out`。
@@ -189,4 +189,10 @@
 1. **单元测试**：校验 `n_total < 32` 时 `n_scratch == 0`、三重封顶在不同 `S_exp` 下的计算结果、`scratch_busy` 并发抢占失败时的原地计算回退路径，以及 `slots_` / `dir_` 不被临时槽污染。
 2. **数值与冒烟回归**：运行 `baseline_regression/run_baseline.bat`、`tools/run_export.js`（确认 Gemma 129-token prefill 满足 `>= 90%` token `cos >= 0.99`）以及混合池冒烟 `tools/smoke_cli.js`。
 3. **Decode 性能对比**：在受限 `RAM + GPU` 混合池（带 `--cache-ram 0`）下实测 Qwen4-35B-A3B decode 耗时与混合执行同步占比，与 [`QWEN4_35B_A3B_BENCHMARK.md`](QWEN4_35B_A3B_BENCHMARK.md) 中的 `~98.3 ms/vf` 基线对比，并确认 `hw_profile.json` 校准曲线无异常漂移。
-4. **P3-A 验证**：在 P100 Qwen4 混合池（`CUDA0:8192,RAM:24576`）下校验确定性（`temp=0, top_k=1`）输出完全一致（覆盖纯 GPU 与混合层）、通过 `GGML_CUDA_GRAPH_DEBUG` 核验稳态 CUDA Graph 命中率（无逐 step 重复捕获）、通过 RX 590 Vulkan0 冒烟（`node tools/smoke_cli.js`），并与 Phase 1+2 基线（短上下文 `76.81 ms/vf` / DSH 28-step `90.53 ms/vf`）对比 decode 加速比。
+4. **P3-A 与 Pascal CUDA Graph 实测验证（2026-12-13，已完成）**：
+   - **单测与 RX 590 Vulkan0 回归**：`.\build.bat test StreamMoE`（`check_tensor_data` 100 文件 0 违规，`8/8` 全部通过）与 `node tools/smoke_cli.js`（Vulkan0 + RAM 混合池，6.29s 通过，文本连贯）。
+   - **数值一致性（OLMoE P100，`n=64`，`temp=0, top_k=1`）**：开关 `GGML_CUDA_DISABLE_GRAPHS=1` 在纯 GPU（`CUDA0:8192`）与混合池（`CUDA0:1536,RAM:8192`）下均实现 **`EXACT MATCH: True`**（逐字完全一致）。
+   - **图捕获稳定性（`GGML_CUDA_GRAPH_DEBUG=1`，P100 Qwen4-35B-A3B）**：`disabling CUDA graphs: 0`；非 MTP `llama-cli` 进入稳态后 **0 reset / 0 update failed**（`143` 次 warmup complete）；MTP 模式下 `ctx_tgt` 全 41 层（`n_t = 4`）稳态 **0 reset / 0 update failed**（仅 `ctx_dft` 单层草稿模型随上游草稿步长切换每步 reset 2 次，属预期现象）。
+   - **同二进制 P100 A/B 实测加速（`CUDA0:8192,RAM:24576`，对比 `GGML_CUDA_DISABLE_GRAPHS=1`）**：
+     - `llama-cli`（`n_t = 1`，`c=4096`）：**`12.0 → 13.0 t/s`**（`83.3 → 76.9 ms/tok`，**`-6.4 ms/步` / `+8.3%`**）。
+     - `llama-server` MTP（`n_t = 4`，Turn 2+3 去除 SSD stall）：**`82.18 → 77.47 ms/vf`**（**`-4.71 ms/vf` / `+6.1%`**）。*（注：不同轮次 Qwen4 server 间输出哈希变化系 `.stream_moe.est` 常驻专家状态漂移所致，关 CUDA Graph 同样变化，与 CUDA Graph 无关。）*

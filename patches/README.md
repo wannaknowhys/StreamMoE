@@ -30,7 +30,7 @@
   - `common/preset.cpp`（route-b 参数追踪锚点）
   - `common/speculative.cpp` / `common/speculative.h`（route-b draft 池/统计锚点）
   - `ggml/src/ggml-cpu/CMakeLists.txt`（Clang `GGML_AVX_VNNI` `-mavxvnni` 补丁，支撑 `GGML_CPU_ALL_VARIANTS=ON`）
-  - `ggml/src/ggml-cuda/ggml-cuda.cu`（`STREAM_MOE_ROUTE_B` 保护 include `stmoe_routeb_cuda_dma.frag` 并注册 `stmoe_backend_ext`）
+  - `ggml/src/ggml-cuda/ggml-cuda.cu`（`STREAM_MOE_ROUTE_B` 保护 include `stmoe_routeb_cuda_dma.frag`、注册 `stmoe_backend_ext`，并在 `ggml_cuda_graph_set_enabled` 中将 CUDA Graph 门槛下调至 `GGML_CUDA_CC_PASCAL`）
   - `include/llama.h`（prefill 3 锚点：includes/params/apis——frag 在 `patches/prefill-export/include/`）
   - `src/CMakeLists.txt`（`include(src/cmake/stmoe_routeb_sources.cmake OPTIONAL)`——引擎源列表编入 `llama`，消除 DLL 循环依赖）
   - `src/llama-context.cpp` / `src/llama-context.h`（route-b 5 锚点 + prefill 导出 10 锚点）
@@ -53,7 +53,7 @@
 - `ggml/src/ggml-alloc.c`（`ggml_gallocr_needs_realloc` 补齐 `graph->leafs` 尺寸校验，修复 Qwen4 QSA `kpool` 扩容导致 MTP leaf 缓冲越界覆写）
 - `ggml/src/ggml-backend.cpp`（未引用 leaf 回退 CPU）
 - `ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp` / `soft_max_large3.comp`（归约 bug 修复）
-- **基线验真（2026-12-12）**：干净 worktree `3a4d30417` 按序 apply 三份 patch（共 33 修改 + 1 新增文件），与工作区逐字节一致。
+- **基线验真（2026-12-12）**：干净 worktree `3a4d30417` 按序 apply 三份 patch（共 33 修改 + 1 新增文件），与工作区逐字节一致。2026-12-13 更新 `ggml-cuda.cu` Pascal CUDA Graph 门槛后在临时 worktree 重放验证干净应用，与工作区经 CRLF 规范化后逐字节一致。
 
 ### Phase 2b（已消除，2026-10-09）
 
