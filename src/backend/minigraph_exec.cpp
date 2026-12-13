@@ -3687,6 +3687,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 ggml_tensor * fold_add = ggml_add_inplace(ctx, moe_leaf, acc_leaf);
                 ggml_cgraph * gf_fold  = ggml_new_graph_custom(ctx, 16, false);
                 ggml_build_forward_expand(gf_fold, fold_add);
+                fix_view_buffers(gf_fold);
                 const ggml_status fst = ggml_backend_graph_compute_async(t.be, gf_fold);
                 if (fst != GGML_STATUS_SUCCESS) {
                     LOG_ERROR("stream_moe: gpu mixed fold failed L" << layer);
