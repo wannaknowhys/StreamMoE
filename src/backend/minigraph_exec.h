@@ -23,4 +23,7 @@ enum ggml_status moe_exec_mul_mat_id(
     expert_scheduler& sched,
     int n_threads);
 
+// Invalidate and free any persistent P3-A decode graphs associated with `chain_key`.
+void moe_exec_invalidate_chain_cache(const void * chain_key);
+
 } // namespace stream_moe

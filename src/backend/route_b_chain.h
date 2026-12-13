@@ -121,6 +121,9 @@ bool route_b_device_scratch_window(const char * dev_name,
 // so per-build dumps can be told apart.
 int route_b_build_id();
 
+// Active per-context route_b chain state pointer (used to scope executor graph caches).
+const void * route_b_active_chain_key();
+
 #if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
 // Prefill export: tensors the export reads after graph compute (via the sched
 // eval callback). Whole-layer ownership reuses arena slots inside a layer, so

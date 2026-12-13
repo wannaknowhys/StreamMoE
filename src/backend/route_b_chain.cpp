@@ -1,5 +1,6 @@
 #include <memory>
 #include "backend/route_b_chain.h"
+#include "backend/minigraph_exec.h"
 
 #include "backend/alloc.h"
 #include "backend/moe_backend.h"
@@ -1185,6 +1186,7 @@ void route_b_activate_state(const void * model_key, const void * ctx_key) {
 const void * route_b_active_key() { return g_active_model_key; }
 void route_b_release_chain_state(const void * ctx_key) {
     if (!ctx_key) return;
+    moe_exec_invalidate_chain_cache(ctx_key);
     auto it = g_chain_states.find(ctx_key);
     if (it != g_chain_states.end() && it->second) {
         auto & s = *it->second;
@@ -1306,6 +1308,7 @@ bool route_b_in_arena(const void * p) {
 }
 
 int route_b_build_id() { return g_build_id; }
+const void * route_b_active_chain_key() { return g_active_chain_key; }
 
 #if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
 void route_b_set_export_retained(const std::vector<const ggml_tensor*> & ts) {
