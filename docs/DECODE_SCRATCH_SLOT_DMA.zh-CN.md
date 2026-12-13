@@ -180,6 +180,32 @@
 - **直接合入 Phase 1 + Phase 2 后统一编译**：空闲后一起实现 Phase 1 与 Phase 2（顺手把 `#ifdef STREAM_MOE_TEMP` 下 `STREAM_MOE_TMR` 的 decode 判定从 `n_t == 1` 放宽为 `n_t <= 8`，方便后续诊断 MTP），随后一次性执行 `.\build.bat llamalibs dual` 同步更新生产/转储/上游产物并跑回归与基准验证。
 - **按需后置精准剖析**：只有在 Phase 1 + Phase 2 落地实测后、准备切入 Phase 3 之前需要微秒级细分账单时，再编一次 `StreamMoE_dump_dbg`（`STREAM_MOE_TMR=1`）或用 `nsys` 抓 timeline。
 
+### 6.4 P3-A+ 命中热路径元数据缓存与主机调度消除（`H1–H9`）
+
+在 P100（`CUDA0:8192,RAM:24576`，`temp=0`，`--spec-type draft-mtp`，`4c369ea`）开启 `STREAM_MOE_TMR=1` 实测了两套负载的精确瀑布账单（Workload A 短上下文三轮：`eval_dec = 81.67 ms/vf`；Workload B DSH 5 步 `14k–22k` 上下文：`eval_dec = 82.28 ms/vf`）：
+- **GPU 计算**：`~50–53 ms/vf`（`gpu_fold_th_exec_dec 28.32 / 31.10`、`gpu_pure_sync_dec 9.13 / 9.64`、`head_dec 7.25 / 7.53`、`eval_tail_&_ple 4.61 / 5.05`）。
+- **CPU MoE（与 GPU `MoE(L)` 并发重叠）**：`cpu_moe_dec = 13.56 / 13.88 ms/vf`（覆盖约 83% 混合层）。
+- **路由 ID 回传（原 P3-B 目标）**：`router_read_dec = 0.47–0.48 ms/vf`（仅 `0.011 ms/层`），实锤 **P3-B 继续暂缓**。
+- **主机侧准备与调度管理税（`~12–14 ms/vf`）**：`chain_rounds_dec = 4.42–4.52`、`gpu_fold_th_prep_dec = 3.57–3.63`、`relay_dec = 1.89–2.06`、`burst_host_self = 1.93–2.00`、`pin_dec = 2.15`（热态 DSH）。
+
+为在不改任何数值语义的前提下跨全 MoE 架构彻底削掉主机端管理开销，按以下 9 项逐一优化：
+
+1. **H1 — 延迟并消除 Tier-2 incoming relay 的主机同步（`skip_h2d_sync_dev`）**：在 `dispatch_tier2_incoming_relays` 中向 `dispatch_relay_batch(..., dev_name)` 传入 `skip_h2d_sync_dev = dev_name`，且仅在 P3-A 图查找/构建彻底成功后、紧邻提交 `t.gf` / `fentry.gf` 之前再发送 incoming relay（消除每 vf `40+` 次隐藏 `cudaStreamSynchronize` 同步屏障，同时确保 `g_pinned_h2d` 零竞争）。同步复用 `dispatch_relay_batch` 内部 `thread_local` 扁平容器。
+2. **H2 — 将 Tier-2 融合判定与预过滤 relay 列表缓存进 `g_p3a_cache`**：按 `(chain_key, layer, next_layer, be)` 缓存 `p3a_tier2_meta_t`（由 `build_id`、`moe_out_same_dev`、`plan_tail`、`plan_head_next`、`graph_cap`、`base_nodes` 校验），预存 `tier2_fusion_check_t` 与静态 `incoming_relays` / `outgoing_relays` 列表；命中时跳过逐层 `is_segment_on_device`、`ggml_backend_supports_op`、`std::unordered_set` 分配与 `select_relays` 扫描。
+3. **H3 — 将 MoE 闭包几何元数据缓存进 `g_p3a_cache`**：按 `(chain_key, layer)` 缓存 `p3a_closure_meta_t`（由 `build_id`、`ex` 校验），一次性预计算 `lsum`、`max_out`、`ids`、`d_out`、`d_in`、`ext_ref`、`n_per_slot`、`extra_per_active_f32`、`moe_out`、`moe_out_host`、`moe_out_contiguous`、`zero_safe`，消除每层 7 次线性 / $O(N^2)$ 扫描。
+4. **H4 — 按 `ggml_backend_dev_t` 静态缓存 `SET_ROWS` 算子能力**：全局缓存 `ggml_backend_dev_supports_op(..., GGML_OP_SET_ROWS)`，消除每层 4 次临时 probe 张量创建与查询。
+5. **H5 — 消除 `exec_layer_burst_chain_buckets` 中的 6 个每层 `unordered_map` 并惰性分配 `gf_cpu`**：将 `dev_targets`、`pool_bump`、`hw_dev_*` 合并为单个 `thread_local` 扁平向量；仅当 `has_cpu_round == true` 时才分配 `gf_cpu`（`n_t <= 8` 时容量 `512`）；复用 `thread_local` `dev_accs`/`accs`。
+6. **H6 — 在 `exec_moe_closure`、`moe_exec_mul_mat_id` 与 `exec_dense_head` 中全量复用 `thread_local` 容器**：复用 `ids_host`、`ids_compact`、`keys`、`pins`、`layers`、`active_layers`、`executed_relays`，并在 `exec_dense_head` 中直接以 `const &` 传递 `plan->head` 避免拷贝。
+7. **H7 — 将 `n_t` 纳入 `p3a_slot_id_t` 哈希键并内联 `uploads`**：在 `p3a_slot_id_t` 加入 `uint8_t n_t` 防止 MTP 验证步长变化触发频繁驱逐；在 `p3a_moe_entry_t` 中改用定长 `std::array<p3a_stage_upload_t, 16>`，使 `find_moe` 热路径做到零堆分配。
+8. **H8 — `sched.register_pool_device_name` 快速幂等检查**：用轻量 `thread_local` `(sched, pool_mask)` 掩码跳过每层重复的设备名字符串查找与加锁。
+9. **H9 — 直接在 `device_target_t` 持有 `acc_buf` / `acc_data`**：P3-A 命中路径完全跳过 `ggml_new_tensor_2d(ctx, ...)` 为 `t.acc` 分配图张量对象。
+
+### 6.5 后续路线：显存池配额放宽测试与 Decode 自适应晋升阈值调优
+
+对照本机 Strata（`strata-q4-lite 0.1.77` 在 P100 DSH 跑出 `54–60 t/s`：给到 `11.28 GiB` / `5,799` 显存专家槽 + `every 2 steps / 192 swaps / decay 0.92` 自适应换入达成 `94–97%` 命中率）：
+- **Step A（显存池参数放宽实测）**：在 `P3-A+`（`H1–H9`）落地验证后，在 P100 上对 DSH 5 步重放扫测 `CUDA0:10240,RAM:24576` 与 `CUDA0:10752,RAM:24576`（同步监控 `nvidia-smi` 峰值显存确保 16 GiB 内安全余量），量化混合层比例下降与 `cpu_moe_dec` 收缩带来的净增速。
+- **Step B（Decode 自适应晋升阈值调优与离线分析）**：结合 `src/backend/scheduler.cpp` 中 `maybe_promote_reactive` 的 `admit_margin`（当前 `1.12`）、晋升窗口周期与统计半衰期 `hl` 进行离线模拟 / 策略评估，形成下一阶段调优参数依据。
+
 ---
 
 ## 7. 落地后验证计划

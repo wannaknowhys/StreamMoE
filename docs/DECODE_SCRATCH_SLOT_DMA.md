@@ -180,6 +180,32 @@ On Qwen4-35B-A3B (`40` main + `3` MTP = `43` layers), the `~45-50 ms/vf` fixed s
 - **Implement Phase 1 + Phase 2 together, then compile once**: land both phases cleanly (optionally widening `#ifdef STREAM_MOE_TEMP` `STREAM_MOE_TMR` decode checks from `n_t == 1` to `n_t <= 8` in passing), run a single synchronized `.\build.bat llamalibs dual` (updating `StreamMoE`, `StreamMoE_dump`, and `upstream_dump` together), and run regression + decode benchmarks.
 - **Defer dbg / `nsys` profiling until after Phase 1 + Phase 2**: only build `StreamMoE_dump_dbg` (`STREAM_MOE_TMR=1`) or capture an `nsys` timeline afterwards if fine-grained millisecond accounting is needed before starting Phase 3.
 
+### 6.4 P3-A+ Hot-Path Metadata Caching & Host Overhead Elimination (`H1–H9`)
+
+Fine-grained `STREAM_MOE_TMR=1` profiling on P100 (`CUDA0:8192,RAM:24576`, `temp=0`, `--spec-type draft-mtp`, `4c369ea`) measured exact decode waterfalls across Workload A (3-turn short ctx: `eval_dec = 81.67 ms/vf`) and Workload B (DSH 5-step `14k–22k` ctx: `eval_dec = 82.28 ms/vf`):
+- **GPU compute**: `~50–53 ms/vf` (`gpu_fold_th_exec_dec 28.32 / 31.10`, `gpu_pure_sync_dec 9.13 / 9.64`, `head_dec 7.25 / 7.53`, `eval_tail_&_ple 4.61 / 5.05`).
+- **CPU MoE compute (overlapped with GPU `MoE(L)`)**: `cpu_moe_dec = 13.56 / 13.88 ms/vf` (~83% mixed layers).
+- **Router ID readback (P3-B target)**: `router_read_dec = 0.47–0.48 ms/vf` (`0.011 ms/layer`), confirming **P3-B remains deferred**.
+- **Host preparation & dispatch overhead (`~12–14 ms/vf`)**: `chain_rounds_dec = 4.42–4.52`, `gpu_fold_th_prep_dec = 3.57–3.63`, `relay_dec = 1.89–2.06`, `burst_host_self = 1.93–2.00`, `pin_dec = 2.15` (warm DSH).
+
+To reclaim host-side orchestration tax cleanly across all MoE models without altering numerical behavior:
+
+1. **H1 — Defer & elide Tier-2 incoming relay host sync (`skip_h2d_sync_dev`)**: Pass `dev_name` to `dispatch_relay_batch(..., dev_name)` in `dispatch_tier2_incoming_relays`, and only dispatch Tier-2 incoming relays after P3-A graph lookup/build succeeds right before submitting `t.gf` / `fentry.gf` (eliminating `40+` hidden `cudaStreamSynchronize` barriers per verify step while keeping `g_pinned_h2d` race-free). Also reuse `thread_local` flat containers inside `dispatch_relay_batch`.
+2. **H2 — Cache Tier-2 fusion checks & pre-filtered relay lists in `g_p3a_cache`**: Cache `p3a_tier2_meta_t` per `(chain_key, layer, next_layer, be)` (validated by `build_id`, `moe_out_same_dev`, `plan_tail`, `plan_head_next`, `graph_cap`, `base_nodes`), storing `tier2_fusion_check_t` plus static `incoming_relays` / `outgoing_relays` vectors so hits skip `is_segment_on_device`, `ggml_backend_supports_op`, `std::unordered_set` allocations, and `select_relays` scans.
+3. **H3 — Cache MoE closure geometry metadata in `g_p3a_cache`**: Cache `p3a_closure_meta_t` per `(chain_key, layer)` (validated by `build_id`, `ex`), precomputing `lsum`, `max_out`, `ids`, `d_out`, `d_in`, `ext_ref`, `n_per_slot`, `extra_per_active_f32`, `moe_out`, `moe_out_host`, `moe_out_contiguous`, and `zero_safe` once per graph rebuild instead of repeating 7 linear/$O(N^2)$ scans per layer.
+4. **H4 — Static `ggml_backend_dev_t` `SET_ROWS` capability cache**: Cache `ggml_backend_dev_supports_op(..., GGML_OP_SET_ROWS)` per backend device instead of allocating 4 probe tensors per layer.
+5. **H5 — Replace per-layer `std::unordered_map<uint32_t, ...>` with flat `thread_local` vectors & lazy `gf_cpu`**: Replace `dev_targets`, `pool_bump`, `hw_dev_tok_hits`, `hw_dev_submit_t0`, `hw_dev_probed`, `hw_dev_n_exp` with a single `thread_local` flat slot vector, allocate `gf_cpu` lazily only when `has_cpu_round == true` (cap `512` for `n_t <= 8`), and reuse `thread_local` `dev_accs`/`accs`.
+6. **H6 — Reuse `thread_local` containers across `exec_moe_closure`, `moe_exec_mul_mat_id`, and `exec_dense_head`**: Reuse `ids_host`, `ids_compact`, `keys`, `pins`, `layers`, `active_layers`, `executed_relays`, and pass `plan->head` by `const &` without copying.
+7. **H7 — Key `p3a_slot_id_t` by `n_t` & inline `uploads`**: Include `uint8_t n_t` in `p3a_slot_id_t` (avoiding MTP verify-length eviction) and store up to 16 `p3a_stage_upload_t` items in a fixed `std::array<p3a_stage_upload_t, 16>` inside `p3a_moe_entry_t` so `find_moe` performs zero heap allocations.
+8. **H8 — Fast-path `sched.register_pool_device_name`**: Guard per-layer calls with a lightweight `thread_local` `(sched, pool_mask)` check.
+9. **H9 — Direct `t.acc_buf` / `t.acc_data` storage**: Store `acc_buf` / `acc_data` on `device_target_t` and skip `ggml_new_tensor_2d(ctx, ...)` on P3-A hits.
+
+### 6.5 Follow-Up Track: VRAM Pool Budget Sweep & Decode Adaptive Promotion Tuning
+
+Compared against Strata (`strata-q4-lite 0.1.77`) on P100 Qwen4-35B-A3B (`54–60 t/s` DSH average with `11.28 GiB` / `5,799` VRAM slots + aggressive `every 2 steps / 192 swaps / decay 0.92` reaching `94–97%` hit rate):
+- **Step A (Hardware-bound parameter check)**: After `P3-A+` (`H1–H9`), sweep `CUDA0` expert pool size on P100 (`CUDA0:10240,RAM:24576` and `CUDA0:10752,RAM:24576`, checking peak VRAM headroom below 16 GiB) on DSH 5-step replay to measure mixed-layer reduction (`83% -> ~25-40%`) and `cpu_moe_dec` collapse.
+- **Step B (Decode adaptive promotion tuning)**: Evaluate offline trace simulation / analytical tuning of `maybe_promote_reactive` (`admit_margin = 1.12`, promotion cadence, half-life `hl`) to understand how much faster decode residency converges without thrashing.
+
 ---
 
 ## 7. Verification Plan (Post-Implementation)
