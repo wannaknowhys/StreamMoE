@@ -2,7 +2,7 @@
 
 # Decode 阶段主池尾部 Scratch SoA 槽抢先 DMA 设计
 
-> **状态**：设计已定稿（待代码实现与验证）
+> **状态**：Phase 1 与 Phase 2 已实现并验证（`c0e7fd7`）；Phase 3 拆分为 **P3-A**（设计已定稿，待实现）与 **P3-B**（暂缓/按需评估）
 > **适用范围**：Decode / 小 batch MoE 层（`n_t <= 8`），命中单一主 GPU 设备池且有少量 RAM miss（`1 <= k <= n_scratch`）的场景
 
 ---
@@ -147,17 +147,32 @@
 
 ### 6.2 分阶段实施顺序
 
-1. **Phase 1 — 控制面上传异步化与同步消除（`src/backend/minigraph_exec.cpp`）** *（改动面最小、风险最低，也是 Phase 2 的前置基础）*：
+1. **Phase 1 — 控制面上传异步化与同步消除（`src/backend/minigraph_exec.cpp`）** *（已完成，`c0e7fd7`）*：
    - `direct_out == true` 时跳过 `t.acc` 的分配与清零。
-   - 将小规模 decode `t.acc` 的同步 `ggml_backend_tensor_memset` 改为在 `t.be` 流内有序异步清零（绕开 `cudaStreamPerThread` + `cudaStreamSynchronize`）。
-   - 将逐张同步 `bucket_upload_leaf`（`tensor_write_host`）改为通过 pinned staging（`g_pinned_h2d`）合并写入 `t.stage` 的连续区域，并在 `ggml_backend_graph_compute_async` 前用单次/批 `ggml_backend_tensor_set_async` 流内有序提交，把计算前 `3–5` 次硬同步直接降为 `0`。
-   - 压缩主机端串行气泡（将 `route_b_relays()` 按层建立索引避免全表扫描；复用 `thread_local` 临时容器）。
-2. **Phase 2 — Decode 阶段主池尾部 Scratch SoA 槽抢先 DMA（`src/backend/scheduler.h/.cpp`、`src/backend/minigraph_exec.cpp`）** *（直接建立在 Phase 1 异步提交流之上）*：
-   - 落地本文 §§2–5 完整设计（`n_total >= 32` 门槛 + 三重封顶、调度器/计算线程严格隔离、`pin_layer()` 复用、逐列 `ggml_backend_tensor_set_async`、原子 `scratch_busy` RAII 守卫、`hw_profile_store` 门控、跳过 `record_compute_sample` 防污染）。
-   - 拉满 `single_dev_target == true` 与 Tier-2 `[MoE(L) + Tail(L) + Head(L+1)]` 融合率，同时消灭 `~15–20 ms/vf` 混合 CPU 长尾税与 `exec_fused_tail_and_head` 额外同步，使 GPU 单层收敛到 **1 次 `host_image` 同步 + 1 次异步整块提交**。
-3. **Phase 3 — 固定拓扑 Decode 图复用与原生 CUDA Graph 捕获** *（中长期性能天花板）*：
-   - 针对稳态 decode 形状（如 `n_t = 1` 或 MTP `n_t = 4`），按 `(layer, n_t)` 持久化 `ggml_context` + `ggml_cgraph`，固定 `w3d->ne[2] = n_slots + n_scratch` 以及 `stage`/`arena` 偏移和 `ggml_tensor*` 节点地址。
-   - 步间仅通过 `ggml_backend_tensor_set_async` 刷新缓冲区内容（`ids_slot` 与 scratch 权重），不改动任何张量地址与形状，从而接通 `ggml-cuda` 对 `[MoE(L) + Tail(L) + Head(L+1)]` 的原生 CUDA Graph 捕获与回放（把每步 `~1,200+` 次 kernel launch 压缩到 `~43` 次 `cudaGraphLaunch`）。
+   - 将小规模 decode `t.acc`（`<= 256 KiB`）的同步 `ggml_backend_tensor_memset` 改为在 `t.be` 流内通过 `g_pinned_zero` 有序异步清零（绕开 `cudaStreamPerThread` + `cudaStreamSynchronize`）。
+   - 将逐张同步 `bucket_upload_leaf`（`tensor_write_host`）改为通过专用 pinned staging（`g_pinned_stage_h2d`）合并写入 `t.stage` 的连续区域，并在 `ggml_backend_graph_compute_async` 前用流内有序 `ggml_backend_tensor_set_async` 提交，把计算前 `3–5` 次硬同步降为 `0`。
+   - 压缩主机端串行气泡（将 `route_b_relays()` 按层建立索引避免全表扫描；复用 `thread_local` 临时容器），Qwen4 DSH 28-step MTP decode 延迟从 `98.13` 降至 `90.53 ms/vf`（`-7.7%`）。
+2. **Phase 2 — Decode 阶段主池尾部 Scratch SoA 槽抢先 DMA（`src/backend/scheduler.h/.cpp`、`src/backend/minigraph_exec.cpp`）** *（已完成，`c0e7fd7`）*：
+   - 落地本文 §§2–5 完整设计（`n_total >= 32` 门槛 + 三重封顶、调度器/计算线程严格隔离、`pin_layer()` 复用、通过专用 `g_pinned_scratch_h2d` 逐列 `ggml_backend_tensor_set_async`、原子 `scratch_busy` RAII 守卫、`hw_profile_store` 门控、跳过 `record_compute_sample` 防污染）。
+   - 增加整组全量常驻保护（`reg.n_slots >= g_total_experts` 时预留 `0` 个 scratch 槽，使 Qwen4 MTP `group 3` 恢复满额 `256/256` 槽位）以及按 `hw_profile` 自适应决定 `n_scratch` 预留（`should_reserve_decode_scratch_slots` 在 P100 PCIe 3.0 + 16 核 DDR4 上因 CPU 并行原地计算更优而自动关闭预留，恢复全部 `14,600` 常驻槽位）。
+3. **Phase 3 — 固定拓扑 Decode 图持久化与原生 CUDA Graph 捕获** *（拆分为 P3-A + 暂缓的 P3-B）*：
+   - **P3-A — 固定拓扑 Decode 图持久化与原生 CUDA Graph 捕获（覆盖纯 GPU + ~80% 混合层）** *（设计已定稿，待实现）*：
+     - **Batch 门槛与 Prefill 跳过（`n_t <= 8`）**：严格按 `n_t <= 8` 门槛触发（与 `MMVQ_MAX_BATCH_SIZE = 8` 及 Phase 2 对齐，覆盖常规 `n_t = 1` decode 与 `n_t = 2..8` MTP / 投机验证）。所有 `n_t > 8` 的 prefill 一律跳过 P3-A，继续走紧凑 token 子集 `build_mix_plan`（prefill 属计算密集型、每次 prompt 长度变化且若补齐到 `[w_cap, n_t]` 会放大中间显存与算力浪费）。极短 prefill（`n_t <= 8`）无需专门设置 `is_prefill` 标志：`ggml-cuda` 要求连续两次节点属性完全一致（`warmup_complete`）才会调用 `cudaStreamBeginCapture`，单次极短 prompt 零捕获税；若其图拓扑与后续 decode 不同，也会通过 `route_b_build_id()` 递增自动失效重建缓存条目。
+     - **统一固定宽度 `w_cap` + `ids_slot = -1` 布局（同时覆盖纯 GPU 与 ~80% 混合层）**：在 P100 混合池（`CUDA0:8192,RAM:24576`）下约 `80.6%` 的 decode 层为 GPU+CPU 混合层；若只持久化 `single_dev_target` 纯 GPU 层，将有约 80% 的层吃不到图捕获。P3-A 将持久化的 GPU MoE 图统一固定为 `[w_cap, n_t]`（`w_cap = n_k(layer)`、`w3d->ne[2] = sp->n_slots + sp->n_scratch`、`tok_full == true`）：
+       - **纯 GPU 层（`single_dev_target == true`）**：按单张融合图持久化 `[MoE(L) + Tail(L) + Head(L+1)]`（若 head 不可融合则为 `[MoE(L) + Tail(L)]`）对应的 `ggml_context` + `ggml_cgraph`，结果直写 `moe_out`。
+       - **混合层（`GPU + CPU`）**：持久化两张独立固定拓扑的 GPU 图：
+         1. **GPU `MoE(L)` 图**：固定 `[w_cap, n_t]` 尺寸并将结果直接写出到固定地址 `t.acc`（因 `n_active == n_t` 无需稀疏 `SET_ROWS` scatter，且直接覆写 fold 输出可省去 `t.acc` 预先清零）。分配给 CPU（或未来被裁剪）的槽位填 `ids_slot = -1`、`ids_exp = 0`（若走 host staging 权重则同步置 `weight = 0.0f`）：`ggml-cuda` 的 `mmvq.cu` 原生检查 `if (id < 0)` 并直接写 `0.0f` 返回，零 HBM2 权重读取、零乘加计算；CPU 侧 `build_mix_plan` 则原生忽略 `e < 0`。
+         2. **稠密 `[Tail(L) + Head(L+1)]` 图**：待 CPU 算完 RAM 专家并归并写入 `moe_out` 后执行，当 `llama_context` 复用计算图（`res->can_reuse(gparams)`）时，`nodes[0]` 与 `plan_tail->tail` / `plan_head_next->head` 张量指针均保持不变，可直接复用持久化 `ggml_cgraph`。
+     - **缓存键、Epoch 失效、`t.stage` 固定布局与 `uid` 安全规则**：
+       - 按 `(layer, mode)` 缓存，一旦 `route_b_build_id()` 发生变化（每次 `layout_arena()` / 重建图递增）或 `subpool`、`dev_buf`、`w_cap`、`n_t`、`moe_out->data` 任意一项改变，立即原地失效替换——仅保留当前代次，避免不同 prompt 长度无限堆积旧图。
+       - 冻结 `t.stage` 偏移（固定 `ids_slot` 偏移，并为未来 host 改写的 `weights` / `ids_exp` 预留可选固定偏移），步间仅通过 `g_pinned_stage_h2d` + `ggml_backend_tensor_set_async` 刷新缓冲区内容后提交 `ggml_backend_graph_compute_async`。
+       - 在同一 `build_id` 内，除非能证明每个节点及所有 `src[j]`（`data`、`ne`、`nb`、`op_params`）步间严格不变，否则保持 `cgraph->uid = 0`，让 `ggml_cuda_graph_update_required` 安全检查 `Head(L+1)` 中 KV/position 元数据的潜在变化。
+       - **后端通用性**：固定拓扑图复用与后端无关且对 Vulkan 安全（`ids_slot = -1` 已在 `c0e7fd7` 通过 RX 590 Vulkan0 冒烟验证）；CUDA Graph 捕获与回放由 `ggml-cuda` 透明自动接管。
+     - **对后续动态路由 / Eq. 4 实验的兼容性**：按 `(layer, n_t)` 固定的 `w_cap` + `ids_slot = -1` + 可选固定 `t.stage` 权重槽，原生兼容分层静态 $k_l$ + Eq. 4 与动态 `top_p` 截断（$r(t) \in [k_{\min}, k_{\max}]$，取 `w_cap = k_max`）。
+   - **P3-B — 暂缓：设备端 `dev_slot_table[L][E]` 查表 kernel** *（仅当 P3-A 落地实测后，确认每层 `host_image` 回传 + host 查表气泡仍占显著耗时，例如 > 10–15 ms/vf，再立项推进）*：
+     - 在设备端维护一张按层组织的驻留映射表 `dev_slot_table[n_layer][n_expert]`（Qwen4 全量仅 `~41 KiB`），由调度器晋升/驱逐时同步更新（VRAM 命中存 `local_slot >= 0`，RAM miss 存 `-1`）。
+     - 通过轻量 CUDA 查表 kernel 直接在设备端把 `selected_experts` 原地映射为 `ids_slot`（严格数学无损：GPU 经 `mmvq` 跳过 `-1`，CPU 仍照常计算 RAM miss；纯 VRAM 命中层可进一步免除 host 唤醒）。
+     - **有损设备感知门控**（丢弃冷 RAM 专家）明确**不纳入本路线**：为保证科研对照的确定性与缓存状态无关的可复现性，当前保持关闭；未来若做探索，应直接落入该查表 kernel 并强制增加逐 token 核心保护底线（`rank < k_core` 或 $p_i \ge \tau_{\text{must}}$ 绝不丢弃）及仅喂原始未过滤路由结果的 `expert_stats` 遥测，以防调度器“饿死”。
 
 ### 6.3 构建与测量策略
 
@@ -174,3 +189,4 @@
 1. **单元测试**：校验 `n_total < 32` 时 `n_scratch == 0`、三重封顶在不同 `S_exp` 下的计算结果、`scratch_busy` 并发抢占失败时的原地计算回退路径，以及 `slots_` / `dir_` 不被临时槽污染。
 2. **数值与冒烟回归**：运行 `baseline_regression/run_baseline.bat`、`tools/run_export.js`（确认 Gemma 129-token prefill 满足 `>= 90%` token `cos >= 0.99`）以及混合池冒烟 `tools/smoke_cli.js`。
 3. **Decode 性能对比**：在受限 `RAM + GPU` 混合池（带 `--cache-ram 0`）下实测 Qwen4-35B-A3B decode 耗时与混合执行同步占比，与 [`QWEN4_35B_A3B_BENCHMARK.md`](QWEN4_35B_A3B_BENCHMARK.md) 中的 `~98.3 ms/vf` 基线对比，并确认 `hw_profile.json` 校准曲线无异常漂移。
+4. **P3-A 验证**：在 P100 Qwen4 混合池（`CUDA0:8192,RAM:24576`）下校验确定性（`temp=0, top_k=1`）输出完全一致（覆盖纯 GPU 与混合层）、通过 `GGML_CUDA_GRAPH_DEBUG` 核验稳态 CUDA Graph 命中率（无逐 step 重复捕获）、通过 RX 590 Vulkan0 冒烟（`node tools/smoke_cli.js`），并与 Phase 1+2 基线（短上下文 `76.81 ms/vf` / DSH 28-step `90.53 ms/vf`）对比 decode 加速比。

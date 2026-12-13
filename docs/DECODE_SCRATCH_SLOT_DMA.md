@@ -2,7 +2,7 @@
 
 # Decode-Time Tail Scratch-Slot DMA Design
 
-> **Status**: Design finalized (pending code implementation and verification)
+> **Status**: Phase 1 & Phase 2 implemented and verified (`c0e7fd7`); Phase 3 split into **P3-A** (design finalized, pending implementation) and **P3-B** (deferred)
 > **Scope**: Decode / small-batch MoE layers (`n_t <= 8`) hitting a primary GPU device pool with a few RAM misses (`1 <= k <= n_scratch`)
 
 ---
@@ -147,17 +147,32 @@ On Qwen4-35B-A3B (`40` main + `3` MTP = `43` layers), the `~45-50 ms/vf` fixed s
 
 ### 6.2 Phased Implementation Order
 
-1. **Phase 1 — Async Control-Plane Uploads & Sync Elimination (`src/backend/minigraph_exec.cpp`)** *(lowest risk, foundation for Phase 2)*:
-   - Skip `t.acc` allocation/zeroing when `direct_out == true`.
-   - Replace synchronous `ggml_backend_tensor_memset` on small decode `t.acc` with stream-ordered async zeroing on `t.be` (avoiding `cudaStreamPerThread` + `cudaStreamSynchronize`).
-   - Replace per-leaf synchronous `bucket_upload_leaf` (`tensor_write_host`) with pinned-staging (`g_pinned_h2d`) stream-ordered `ggml_backend_tensor_set_async` coalesced into a single contiguous slice of `t.stage` right before `ggml_backend_graph_compute_async`, cutting `3-5` hard syncs/layer down to `0` before compute.
-   - Trim host-side serial bubble overhead (index `route_b_relays()` by layer instead of scanning every call; reuse `thread_local` scratch containers).
-2. **Phase 2 — Decode-Time Tail Scratch-Slot DMA (`src/backend/scheduler.h/.cpp`, `src/backend/minigraph_exec.cpp`)** *(builds directly on Phase 1)*:
-   - Implement §§2–5 of this document (`n_total >= 32` + triple cap, strict scheduler boundary, `pin_layer()` reuse, per-column `ggml_backend_tensor_set_async`, atomic `scratch_busy` RAII guard, `hw_profile_store` gate, anti-pollution skip of `record_compute_sample`).
-   - Restores `single_dev_target == true` and Tier-2 `[MoE(L) + Tail(L) + Head(L+1)]` fusion, eliminating both the `~15-20 ms/vf` mixed CPU tail tax and the extra `exec_fused_tail_and_head` sync—leaving **1 `host_image` sync + 1 batched async submission per GPU layer**.
-3. **Phase 3 — Fixed-Topology Decode Graph Reuse & Native CUDA Graph Capture** *(medium/long-term ceiling)*:
-   - Persist per-`(layer, n_t)` `ggml_context` + `ggml_cgraph` for steady decode shapes (such as `n_t = 1` or MTP `n_t = 4`) with fixed `w3d->ne[2] = n_slots + n_scratch` and invariant `stage`/`arena` offsets and `ggml_tensor*` addresses.
-   - Refresh only dynamic buffer contents (`ids_slot`, staged scratch expert weights) via `ggml_backend_tensor_set_async` without changing node pointers or tensor shapes, enabling `ggml-cuda` native CUDA Graph capture and replay of `[MoE(L) + Tail(L) + Head(L+1)]` (`~1,200+` individual kernel launches/vf down toward `~43` `cudaGraphLaunch` calls/vf).
+1. **Phase 1 — Async Control-Plane Uploads & Sync Elimination (`src/backend/minigraph_exec.cpp`)** *(Completed, `c0e7fd7`)*:
+   - Skips `t.acc` allocation/zeroing when `direct_out == true`.
+   - Replaces synchronous `ggml_backend_tensor_memset` on small decode `t.acc` (`<= 256 KiB`) with stream-ordered async zeroing (`g_pinned_zero`) on `t.be` (avoiding `cudaStreamPerThread` + `cudaStreamSynchronize`).
+   - Replaces per-leaf synchronous `bucket_upload_leaf` (`tensor_write_host`) with dedicated pinned-staging (`g_pinned_stage_h2d`) stream-ordered `ggml_backend_tensor_set_async` coalesced into a contiguous slice of `t.stage` right before `ggml_backend_graph_compute_async`, cutting `3-5` hard syncs/layer down to `0` before compute.
+   - Trims host-side serial bubble overhead (indexes `route_b_relays()` by layer and reuses `thread_local` scratch containers), improving Qwen4 DSH 28-step MTP decode latency from `98.13` to `90.53 ms/vf` (`-7.7%`).
+2. **Phase 2 — Decode-Time Tail Scratch-Slot DMA (`src/backend/scheduler.h/.cpp`, `src/backend/minigraph_exec.cpp`)** *(Completed, `c0e7fd7`)*:
+   - Implemented §§2–5 of this document (`n_total >= 32` + triple cap, strict scheduler boundary, `pin_layer()` reuse, per-column `ggml_backend_tensor_set_async` via dedicated `g_pinned_scratch_h2d`, atomic `scratch_busy` RAII guard, `hw_profile_store` gate, anti-pollution skip of `record_compute_sample`).
+   - Added full-group residency guard (`reg.n_slots >= g_total_experts` reserves `0` scratch slots, restoring Qwen4 MTP `group 3` to full `256/256` slots) and `hw_profile`-adaptive `n_scratch` reservation (`should_reserve_decode_scratch_slots`, auto-gating off on P100 PCIe 3.0 + 16-core DDR4 where parallel CPU in-place compute beats PCIe H2D and restoring all `14,600` resident slots).
+3. **Phase 3 — Fixed-Topology Decode Graph Persistence & Native CUDA Graph Capture** *(Split into P3-A + deferred P3-B)*:
+   - **P3-A — Fixed-Topology Decode Graph Persistence & Native CUDA Graph Capture (Pure-GPU + ~80% Mixed Layers)** *(design finalized, pending implementation)*:
+     - **Batch Gate & Prefill Skipping (`n_t <= 8`)**: Gated strictly by `n_t <= 8` (aligned with `MMVQ_MAX_BATCH_SIZE = 8` and Phase 2, covering standard `n_t = 1` decode and `n_t = 2..8` MTP / speculative verify). All `n_t > 8` prefills skip P3-A completely and remain on compact token-subset `build_mix_plan` (prefill is compute-bound, `n_t` varies across prompts, and padding to `[w_cap, n_t]` would inflate intermediate memory and compute). Ultra-short prefills (`n_t <= 8`) require no dedicated `is_prefill` flag: `ggml-cuda` requires 2 consecutive property-identical calls (`warmup_complete`) before `cudaStreamBeginCapture`, so one-shot short prompts pay zero capture tax, and any topology change relative to decode increments `route_b_build_id()` to automatically invalidate the cache entry.
+     - **Unified Fixed-Width `w_cap` + `ids_slot = -1` Layout (Covering Pure-GPU & ~80% Mixed Layers)**: On P100 mixed pools (`CUDA0:8192,RAM:24576`), ~80.6% of decode layers run mixed GPU+CPU; persisting only `single_dev_target` would leave ~80% of layers uncaptured. P3-A fixes the persisted GPU MoE graph to `[w_cap, n_t]` (`w_cap = n_k(layer)`, `w3d->ne[2] = sp->n_slots + sp->n_scratch`, `tok_full == true`):
+       - **Pure-GPU layers (`single_dev_target == true`)**: persist one fused `[MoE(L) + Tail(L) + Head(L+1)]` (or `[MoE(L) + Tail(L)]` when head cannot fuse) `ggml_context` + `ggml_cgraph` writing directly to `moe_out`.
+       - **Mixed layers (`GPU + CPU`)**: persist two separate fixed-topology GPU graphs:
+         1. **GPU `MoE(L)` graph** at fixed `[w_cap, n_t]` writing into fixed-address `t.acc` (no sparse `SET_ROWS` scatter needed since `n_active == n_t`, and direct fold overwrite eliminates `t.acc` pre-zeroing). CPU-assigned (or future pruned) slots are filled with `ids_slot = -1`, `ids_exp = 0` (and `weight = 0.0f` when host-staged weights are used): `ggml-cuda` `mmvq.cu` natively checks `if (id < 0)` and writes `0.0f` immediately with zero HBM2 weight reads and zero MACs, while CPU `build_mix_plan` natively ignores `e < 0`.
+         2. **Dense `[Tail(L) + Head(L+1)]` graph** executed after CPU completes RAM experts and merges into `moe_out`, reusing a persistent `ggml_cgraph` whose `nodes[0]` and `plan_tail->tail` / `plan_head_next->head` tensor pointers remain invariant while `llama_context` reuses the graph (`res->can_reuse(gparams)`).
+     - **Cache Key, Epoch Invalidation, Stage Layout & `uid` Safety**:
+       - Invalidate and replace in-place per `(layer, mode)` whenever `route_b_build_id()` changes (incremented on every `layout_arena()` / graph rebuild) or when `subpool`, `dev_buf`, `w_cap`, `n_t`, or `moe_out->data` changes—retaining only the active generation so varying prompt lengths never accumulate stale graphs.
+       - Freeze `t.stage` offsets (fixed offset for `ids_slot`, plus optional fixed offset for future host-rewritten `weights` / `ids_exp`), refreshing only buffer bytes via `g_pinned_stage_h2d` + `ggml_backend_tensor_set_async` before `ggml_backend_graph_compute_async`.
+       - Leave `cgraph->uid = 0` unless every node and `src[j]` (`data`, `ne`, `nb`, `op_params`) is proven invariant across steps within the same `build_id`, so `ggml_cuda_graph_update_required` safely catches any KV/position metadata changes in `Head(L+1)`.
+       - **Backend generality**: Fixed-topology reuse is backend-agnostic and Vulkan-safe (`ids_slot = -1` already passes RX 590 Vulkan0 smoke at `c0e7fd7`); CUDA Graph capture occurs transparently inside `ggml-cuda`.
+     - **Compatibility with Future Dynamic Routing / Eq. 4**: Per-`(layer, n_t)` fixed `w_cap` + `ids_slot = -1` + optional fixed `t.stage` weight slot natively supports static per-layer $k_l$ + Eq. 4 and dynamic `top_p` ($r(t) \in [k_{\min}, k_{\max}]$ with `w_cap = k_max`).
+   - **P3-B — Deferred: Device-Side `dev_slot_table[L][E]` Lookup Kernel** *(evaluate only if post-P3-A profiling shows per-layer `host_image` readback + host lookup bubble remains significant, e.g., > 10–15 ms/vf)*:
+     - Maintain a GPU-resident residency table `dev_slot_table[n_layer][n_expert]` (`~41 KiB` for Qwen4) updated on scheduler promote/evict (`local_slot >= 0` for VRAM hit, `-1` for RAM miss).
+     - Run a lightweight CUDA lookup kernel to map `selected_experts -> ids_slot` on GPU (mathematically lossless: GPU skips `-1` via `mmvq`, CPU still computes RAM misses; 100%-VRAM-hit layers can avoid host wakeup).
+     - Lossy device-aware gating (dropping cold RAM experts) is explicitly **out of scope / deferred** to preserve deterministic, cache-state-independent reproducibility; if ever explored later, it belongs in this same kernel with mandatory per-token core protection (`rank < k_core` or $p_i \ge \tau_{\text{must}}$ never dropped) and raw-router-only `expert_stats` telemetry to prevent scheduler starvation.
 
 ### 6.3 Build & Profiling Strategy
 
@@ -174,3 +189,4 @@ After implementation (and synced `.\build.bat llamalibs dual` build), verify aga
 1. **Unit tests**: Verify `n_scratch == 0` when `n_total < 32`, triple cap arithmetic for small/large `S_exp`, atomic `scratch_busy` contention fallback, and `slots_` / `dir_` invariant isolation.
 2. **Numerical baseline**: Run `baseline_regression/run_baseline.bat` and `tools/run_export.js` ensuring Gemma 129-token prefill cosine gate (`>= 90%` tokens with `cos >= 0.99`) and mixed-pool smoke test (`tools/smoke_cli.js`) pass unchanged.
 3. **Decode benchmark**: Compare decode throughput and host sync / graph break fraction on Qwen4-35B-A3B under memory-constrained `RAM + GPU` pools (with `--cache-ram 0`) against the [`QWEN4_35B_A3B_BENCHMARK.md`](QWEN4_35B_A3B_BENCHMARK.md) baseline (`~98.3 ms/vf`), confirming reduced mixed-execution stalls and stable `hw_profile.json` calibration.
+4. **P3-A verification**: Verify deterministic (`temp=0, top_k=1`) output parity on P100 Qwen4 mixed pool (`CUDA0:8192,RAM:24576`) covering both pure-GPU and mixed layers, confirm steady-state CUDA Graph hit rate via `GGML_CUDA_GRAPH_DEBUG` (zero per-step recapture), pass RX 590 Vulkan0 smoke (`node tools/smoke_cli.js`), and compare decode `ms/vf` against the Phase 1+2 baseline (`76.81 ms/vf` short-ctx / `90.53 ms/vf` DSH 28-step).
