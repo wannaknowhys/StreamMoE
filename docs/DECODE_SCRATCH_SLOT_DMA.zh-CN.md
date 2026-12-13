@@ -222,3 +222,8 @@
    - **同二进制 P100 A/B 实测加速（`CUDA0:8192,RAM:24576`，对比 `GGML_CUDA_DISABLE_GRAPHS=1`）**：
      - `llama-cli`（`n_t = 1`，`c=4096`）：**`12.0 → 13.0 t/s`**（`83.3 → 76.9 ms/tok`，**`-6.4 ms/步` / `+8.3%`**）。
      - `llama-server` MTP（`n_t = 4`，Turn 2+3 去除 SSD stall）：**`82.18 → 77.47 ms/vf`**（**`-4.71 ms/vf` / `+6.1%`**）。*（注：不同轮次 Qwen4 server 间输出哈希变化系 `.stream_moe.est` 常驻专家状态漂移所致，关 CUDA Graph 同样变化，与 CUDA Graph 无关。）*
+5. **P3-A+（`H1–H9`）实测验证与 `STREAM_MOE_TMR=1` 对比（2026-12-13，已完成）**：
+   - **正确性门禁**：`.\build.bat test StreamMoE`（`check_tensor_data` 100 文件 0 违规、`8/8` 全部通过，耗时 `10.27s`）、`node tools/smoke_cli.js`（RX 590 `Vulkan0:5120,RAM:8192` `6.11s` 通过）与 OLMoE P100 对拍（`n=32`，`temp=0`，`seed=1`：纯 GPU `CUDA0:8192` 与混合池 `CUDA0:1536,RAM:8192` 下开关 `GGML_CUDA_DISABLE_GRAPHS=1` 均为 **`EXACT MATCH: True`**）。
+   - **P100 `STREAM_MOE_TMR=1` 实测增速（`CUDA0:8192,RAM:24576`，对比 `4c369ea` 基线）**：
+     - **Workload A（3-turn 短对话，`640` dec tok / `259.07` vf，`34.39 t/s`）**：`eval_dec` 从 **`81.67 → 69.84 ms/vf`（`-11.83 ms/vf` / `-14.5%`）**（其中 `gpu_fold_th_prep_dec 3.57 → 1.19`、`relay_dec 1.89 → 1.19`、`chain_rounds_dec 4.52 → 3.85`、`burst_host_self_est 2.00 → 1.36`、`head_dec 7.25 → 6.23`、`gpu_fold_th_exec_dec 28.32 → 25.62`）。
+     - **Workload B（DSH 5 步 `14k–22k` 上下文，`1182` dec tok / `417.48` vf，`37.20 t/s` 对比 `37.02 t/s`）**：`eval_dec` 从 **`82.28 → 71.54 ms/vf`（`-10.74 ms/vf` / `-13.1%`）**，端到端 `wall ms/vf` 从 **`87.21 → 76.11 ms/vf`（`-11.10 ms/vf` / `-12.7%`）**（`gpu_fold_th_prep_dec 3.63 → 1.21`、`relay_dec 2.06 → 1.27`、`chain_rounds_dec 4.42 → 3.72`、`burst_host_self_est 1.93 → 1.41`、`head_dec 7.53 → 6.63`、`gpu_fold_th_exec_dec 31.10 → 28.59`；绝对 `t/s` 仅由 `37.02 → 37.20` 系跨重启运行 `.stream_moe.est` 命中差异导致 MTP 均值步长从 `3.23` 降为 `2.83 tok/vf`）。
