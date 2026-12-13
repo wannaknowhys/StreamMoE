@@ -227,3 +227,16 @@
    - **P100 `STREAM_MOE_TMR=1` 实测增速（`CUDA0:8192,RAM:24576`，对比 `4c369ea` 基线）**：
      - **Workload A（3-turn 短对话，`640` dec tok / `259.07` vf，`34.39 t/s`）**：`eval_dec` 从 **`81.67 → 69.84 ms/vf`（`-11.83 ms/vf` / `-14.5%`）**（其中 `gpu_fold_th_prep_dec 3.57 → 1.19`、`relay_dec 1.89 → 1.19`、`chain_rounds_dec 4.52 → 3.85`、`burst_host_self_est 2.00 → 1.36`、`head_dec 7.25 → 6.23`、`gpu_fold_th_exec_dec 28.32 → 25.62`）。
      - **Workload B（DSH 5 步 `14k–22k` 上下文，`1182` dec tok / `417.48` vf，`37.20 t/s` 对比 `37.02 t/s`）**：`eval_dec` 从 **`82.28 → 71.54 ms/vf`（`-10.74 ms/vf` / `-13.1%`）**，端到端 `wall ms/vf` 从 **`87.21 → 76.11 ms/vf`（`-11.10 ms/vf` / `-12.7%`）**（`gpu_fold_th_prep_dec 3.63 → 1.21`、`relay_dec 2.06 → 1.27`、`chain_rounds_dec 4.42 → 3.72`、`burst_host_self_est 1.93 → 1.41`、`head_dec 7.53 → 6.63`、`gpu_fold_th_exec_dec 31.10 → 28.59`；绝对 `t/s` 仅由 `37.02 → 37.20` 系跨重启运行 `.stream_moe.est` 命中差异导致 MTP 均值步长从 `3.23` 降为 `2.83 tok/vf`）。
+6. **P100 显存池放宽扫测与 Decode 自适应晋升机制剖析（2026-12-13，已完成）**：
+   - **`-c 32768 -b 2048 -ub 2048` 显存天花板**：在 16,384 MiB WDDM P100（空闲 `16,280 MiB`）下，`CUDA0:10240,RAM:24576` 在初始化阶段 `h_nextn_dev_alloc`（64 MiB）即报 OOM；`CUDA0:9216,RAM:24576`（`9,214 MiB` 专家池 / `4,618` 槽位）可启动服务，但在 Task 0 首个 `n_t = 2048` prefill ubatch 分配暂存图缓冲区时 OOM（`ggml-cuda.cu:650`）。
+   - **改用 `-b 512 -ub 512` 释放预填充暂存区后完成宽池扫测（DSH 5 步重放，`STREAM_MOE_TMR=1`）**：
+     - `CUDA0:8192`（`-b 2048 -ub 2048`，`4,104` 槽位）：prefill `281.50 t/s`，decode `37.20 t/s`（`2.83` tok/vf），`eval_dec = 71.54 ms/vf`，`wall = 76.11 ms/vf`，混合层 **`83.5%`**，`cpu_moe_dec = 12.61 ms/vf`，Step 4 `CUDA0` 命中率 `76.6%`。
+     - `CUDA0:10240`（`-b 512 -ub 512`，`5,131` 槽位）：峰值显存 `15,027 MiB`（余量 `1,357 MiB`），prefill `251.72 t/s`，decode **`39.12 t/s`**（`2.92` tok/vf），`eval_dec = 68.61 ms/vf`，`wall = 74.71 ms/vf`，混合层 **`75.6%`**，`cpu_moe_dec = 8.33 ms/vf`，Step 4 `CUDA0` 命中率 **`83.1%`**。
+     - `CUDA0:10752`（`-b 512 -ub 512`，`5,387` 槽位 / 占全模型 51.3%）：峰值显存 `15,536 MiB`（余量 `848 MiB`），prefill `255.24 t/s`，decode **`39.07 t/s`**（`2.87` tok/vf），`eval_dec = 68.21 ms/vf`，**`wall = 73.58 ms/vf`**，混合层 **`66.1%`**，`cpu_moe_dec = 6.89 ms/vf`，Step 4 `CUDA0` 命中率 **`86.0%`**（Step 5 `78.1%`）。
+   - **结合 [`src/pool/expert_stats.cpp`](../src/pool/expert_stats.cpp) 与 [`src/backend/scheduler.cpp`](../src/backend/scheduler.cpp) 的自适应晋升诊断与调优方向**：
+     - **为何 51.3% 显存容量下命中率仍停在 `78–86%`（混合层仍有 `66.1%`）**：`lfu_scores_` 采用长半衰期（`hl = 2048` token，`exp2(-n_t / 2048)`），启动时又被 `.stream_moe.est` 的全寿命计数初始化为 `64.0 * sc`，且 prefill 阶段（`counts[i]` 可达 `512..2048`）会向大量泛化专家灌入高额历史权重，使短暂 decode 窗口（`150–512` token）的热门专家难以快速翻盘。
+     - **为何 `maybe_promote_reactive` 换入偏慢**：`admit_margin = 1.12` 叠加非多副本 VRAM victim 的 `miss_cost = 1.25` 惩罚形成等效 **`1.40x`** 准入门槛，且一遇到首个未过门槛的候选立即 `break;`（`scheduler.cpp:2154-2156`）并受限于全局 `MAX_REACTIVE_IF = 12` / 单层 `per_layer_cap = 8`，在 `~39 t/s` 高速 decode 下工作集切换速度跟不上（在 `n_t = 4` 验证步每层激活 `~20–24` 个去重专家，只要有 `1–3` 个 miss 就退回混合层）。
+     - **后续调优抓手建议**：
+       1. 为 VRAM 驻留打分引入独立短窗 decode 分数（如 `hl = 256..512` token，或对 `n_t >= 16` 的 prefill 贡献做 `counts[i] / sqrt(n_t)` 阻尼），把 `hl = 2048` / `.est` 保留给冷启动与 RAM/SSD 层。
+       2. 将 decode 反应式晋升的 `admit_margin` 从 `1.12` 下调至 `1.03–1.05`（用适度冷却窗口替代静态 `1.40x` 门槛与一票 `break`）。
+       3. 视设备异步 DMA 带宽放宽 decode 期 Path A 单步换入上限（`MAX_REACTIVE_IF` / `per_layer_cap`），加快上下文切换后的热点收敛速度。
