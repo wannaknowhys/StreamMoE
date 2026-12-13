@@ -4338,6 +4338,9 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     auto _tt0 = std::chrono::steady_clock::now();
 #endif
     if (gf_cpu->n_nodes > 0) {
+#ifdef STREAM_MOE_TEMP
+        static tmr_acc_t g_cpu_moe_dec{ "cpu_moe_dec" }, g_cpu_moe_pre{ "cpu_moe_pre" };
+#endif
         const auto hw_cpu_t0 = std::chrono::steady_clock::now();
         if (ggml_backend_graph_compute(cpu, gf_cpu) != GGML_STATUS_SUCCESS) {
             LOG_ERROR("stream_moe: CPU chain graph compute failed L" << layer);
@@ -4355,6 +4358,13 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 }
             }
         }
+#ifdef STREAM_MOE_TEMP
+        {
+            tmr_acc_t & _cm = (n_t >= 1u && n_t <= 8u) ? g_cpu_moe_dec : g_cpu_moe_pre;
+            _cm.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hw_cpu_t0).count();
+            _cm.n++;
+        }
+#endif
         if (c.sched && hw_cpu_tok_hits > 0.0 && hw_total_tok_hits > 0.0) {
             const double cpu_ns = std::chrono::duration<double, std::nano>(
                 std::chrono::steady_clock::now() - hw_cpu_t0).count();
@@ -4392,7 +4402,17 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             moe_out_same_dev && moe_out_contiguous_fast && t.acc && t.acc->data != moe_out->data);
         const auto hw_sync_t0 = std::chrono::steady_clock::now();
         if (!can_async_gpu_fold) {
+#ifdef STREAM_MOE_TEMP
+            static tmr_acc_t g_gpu_pure_sync_dec{ "gpu_pure_sync_dec" }, g_gpu_pure_sync_pre{ "gpu_pure_sync_pre" };
+#endif
             ggml_backend_synchronize(t.be);
+#ifdef STREAM_MOE_TEMP
+            {
+                tmr_acc_t & _gs = (n_t >= 1u && n_t <= 8u) ? g_gpu_pure_sync_dec : g_gpu_pure_sync_pre;
+                _gs.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hw_sync_t0).count();
+                _gs.n++;
+            }
+#endif
             if (t.be == scratch_guard.be) scratch_guard.synced = true;
             if (!use_scratch_dma && !out_fused_tail && c.sched && hw_total_tok_hits > 0.0 && !hw_dev_probed[t.pool]) {
                 const auto hw_sync_t1 = std::chrono::steady_clock::now();
@@ -4466,6 +4486,11 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 }
 
                 if (n_t >= 1u && n_t <= 8u) {
+#ifdef STREAM_MOE_TEMP
+                    static tmr_acc_t g_fold_prep_dec{ "gpu_fold_th_prep_dec" };
+                    static tmr_acc_t g_fold_exec_dec{ "gpu_fold_th_exec_dec" };
+                    auto _fp_t0 = std::chrono::steady_clock::now();
+#endif
                     ggml_backend_dev_t fdev = ggml_backend_get_device(t.be);
                     const char * fdev_name_c = fdev ? ggml_backend_dev_name(fdev) : "";
                     const std::string fdev_name = fdev_name_c ? fdev_name_c : "";
@@ -4544,6 +4569,11 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                         p3a_fold_entry_t to_store = fentry;
                         g_p3a_cache.store_fold(fslot_id, std::move(to_store));
                     }
+#ifdef STREAM_MOE_TEMP
+                    g_fold_prep_dec.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _fp_t0).count();
+                    g_fold_prep_dec.n++;
+                    auto _fe_t0 = std::chrono::steady_clock::now();
+#endif
 
                     ggml_backend_tensor_set_async(t.be, fentry.moe_leaf, fold_src_ptr, 0, acc_bytes);
                     const ggml_status fst = ggml_backend_graph_compute_async(t.be, fentry.gf);
@@ -4553,6 +4583,10 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                         return fst;
                     }
                     ggml_backend_synchronize(t.be);
+#ifdef STREAM_MOE_TEMP
+                    g_fold_exec_dec.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _fe_t0).count();
+                    g_fold_exec_dec.n++;
+#endif
                     if (t.be == scratch_guard.be) scratch_guard.synced = true;
                     gpu_folded = true;
                 } else {
@@ -5317,7 +5351,18 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
     if (!ids->data) return GGML_STATUS_FAILED;
 
     std::vector<uint8_t> ids_host;
+#ifdef STREAM_MOE_TEMP
+    static tmr_acc_t g_rread_dec{ "router_read_dec" }, g_rread_pre{ "router_read_pre" };
+    auto _rr_t0 = std::chrono::steady_clock::now();
+#endif
     const uint8_t * ids_bytes = host_image(ids, ids_host);
+#ifdef STREAM_MOE_TEMP
+    {
+        tmr_acc_t & _rr = (n_t >= 1u && n_t <= 8u) ? g_rread_dec : g_rread_pre;
+        _rr.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _rr_t0).count();
+        _rr.n++;
+    }
+#endif
     std::vector<int32_t> ids_compact((size_t) n_k * n_t, 0);
     for (uint32_t t = 0; t < n_t; ++t) {
         for (uint32_t k = 0; k < n_k; ++k) {
