@@ -42,7 +42,7 @@ static int server_prefill_only(common_params & params) {
     }
     if (toks.empty()) { SRV_ERR("prefill-from: no tokens in %s\n", params.prefill_from.c_str()); llama_model_free(model); return 1; }
 
-    llama_context * ctx = llama_new_context_with_model(model, cparams);
+    llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
         fprintf(stderr, "prefill-from: failed to create context\n");
         llama_model_free(model);
