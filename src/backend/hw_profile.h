@@ -230,6 +230,24 @@ public:
         return (t_dma + t_gpu) < (t_cpu + mixed_overhead_ns);
     }
 
+    // Init-time gate for reserving VRAM tail scratch slots: keeps slots available
+    // while the machine profile is still uncalibrated, and skips reservation (returning
+    // all slots to the resident cache) once calibrated samples show k_miss=1 H2D DMA
+    // cannot beat CPU in-place compute on this device/CPU pair.
+    bool should_reserve_decode_scratch_slots(const std::string& dev, double expert_mb,
+                                             double mixed_overhead_ns = 350'000.0) const {
+        if (dev.empty() || expert_mb <= 0.0) return true;
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = devs_.find(dev);
+        if (it == devs_.end() || it->second.samples_dma == 0 || it->second.samples_bw == 0) {
+            return true;
+        }
+        const double t_dma = std::max(50'000.0, it->second.dma_h2d_ns_per_mb * std::max(0.1, expert_mb));
+        const double t_gpu = predict_expert_work_ns_unlocked(dev, expert_mb, 1.0);
+        const double t_cpu = predict_expert_work_ns_unlocked("CPU", expert_mb, 1.0);
+        return (t_dma + t_gpu) < (t_cpu + mixed_overhead_ns);
+    }
+
     // Returns true when this device still needs initial exact calibration samples (< 16)
     // for the given regime (bandwidth vs compute).
     bool needs_calibration(const std::string& dev, bool is_compute_regime) const {

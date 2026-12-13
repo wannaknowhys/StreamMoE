@@ -2,6 +2,7 @@
 // exercises DIO load, slot pin/unpin, eviction and hit/miss telemetry.
 // Cross-platform (async_dio Win IOCP / POSIX pread), no real GGUF needed.
 #include "backend/scheduler.h"
+#include "backend/hw_profile.h"
 #include "io/async_dio.h"
 
 #include <cstdio>
@@ -613,7 +614,14 @@ static bool test_scheduler_decode_scratch_slots() {
         topo.groups[0].columns.push_back(c1);
     }
 
-    // 2. Mixed pool: 40 VRAM slots + 4 RAM slots -> n_scratch = floor(40*0.05) = 2, n_slots = 38.
+    // 2. Mixed pool with partial VRAM residency (16 layers * 4 experts = 64 total > 40 VRAM):
+    // 40 VRAM slots + 4 RAM slots -> n_scratch = floor(40*0.05) = 2, n_slots = 38.
+    topo.n_layer = 16;
+    topo.experts.resize(static_cast<size_t>(topo.n_layer) * topo.n_expert);
+    topo.groups[0].layers.clear();
+    for (uint32_t l = 0; l < topo.n_layer; ++l) topo.groups[0].layers.push_back(l);
+    topo.groups[0].total_bytes = static_cast<uint64_t>(topo.n_layer) * topo.n_expert * EXPERT_BYTES;
+
     std::vector<uint8_t> vram_buf(40 * EXPERT_BYTES, 0);
     vram_region_t r1{ 1, 0, vram_buf.data(), true, 40, nullptr };
     {
@@ -647,12 +655,55 @@ static bool test_scheduler_decode_scratch_slots() {
         TEST_ASSERT(vsp->scratch_busy == nullptr, "pure-device has null scratch_busy");
     }
 
+    // 4. Full-group residency in VRAM (64 slots >= 16 layers * 4 experts): n_scratch == 0.
+    std::vector<uint8_t> vram_full_buf(64 * EXPERT_BYTES, 0);
+    vram_region_t r_full{ 1, 0, vram_full_buf.data(), true, 64, nullptr };
+    {
+        expert_scheduler sched;
+        TEST_ASSERT(sched.init(topo, *dio, {f}, 4 * EXPERT_BYTES, {r_full}), "init full-group 64 VRAM + 4 RAM");
+        const auto* vsp = sched.vram_subpool(0);
+        TEST_ASSERT(vsp != nullptr, "full-group vram_subpool present");
+        TEST_ASSERT(vsp->n_slots == 64u, "full-group keeps all 64 resident slots");
+        TEST_ASSERT(vsp->n_scratch == 0u, "full-group reserves 0 scratch slots");
+    }
+
+    // 5. hw_profile adaptive n_scratch reservation (synthetic isolated device names).
+    auto& hwp = hw_profile_store::instance();
+    hwp.record_dma_h2d("TEST_SLOW_DMA", 20'000'000.0, 2.0);
+    hwp.record_compute("TEST_SLOW_DMA", 200'000.0, 2.0, 4, 4.0);
+    hwp.record_dma_h2d("TEST_FAST_DMA", 50'000.0, 2.0);
+    hwp.record_compute("TEST_FAST_DMA", 50'000.0, 2.0, 4, 4.0);
+    {
+        vram_region_t r_slow = r1;
+        r_slow.dev_name = "TEST_SLOW_DMA";
+        expert_scheduler sched;
+        TEST_ASSERT(sched.init(topo, *dio, {f}, 4 * EXPERT_BYTES, {r_slow}), "init TEST_SLOW_DMA");
+        const auto* vsp = sched.vram_subpool(0);
+        TEST_ASSERT(vsp != nullptr && vsp->n_scratch == 0u && vsp->n_slots == 40u,
+                    "slow DMA profile skips scratch reservation");
+    }
+    {
+        vram_region_t r_fast = r1;
+        r_fast.dev_name = "TEST_FAST_DMA";
+        expert_scheduler sched;
+        TEST_ASSERT(sched.init(topo, *dio, {f}, 4 * EXPERT_BYTES, {r_fast}), "init TEST_FAST_DMA");
+        const auto* vsp = sched.vram_subpool(0);
+        TEST_ASSERT(vsp != nullptr && vsp->n_scratch == 2u && vsp->n_slots == 38u,
+                    "fast DMA profile preserves scratch reservation");
+    }
+
     dio->close_file(f);
     std::printf("[+] test_scheduler_decode_scratch_slots PASSED\n"); std::fflush(stdout);
     return true;
 }
 
 int main() {
+    std::filesystem::remove("temp/test_sched_hw_profile.json");
+#ifdef _WIN32
+    _putenv_s("STREAM_MOE_HW_PROFILE", "temp/test_sched_hw_profile.json");
+#else
+    setenv("STREAM_MOE_HW_PROFILE", "temp/test_sched_hw_profile.json", 1);
+#endif
     bool ok = true;
     ok = test_scheduler_load_and_pin() && ok;
     ok = test_scheduler_content() && ok;

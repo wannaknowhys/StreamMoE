@@ -129,7 +129,9 @@ struct pinned_staging_t {
 };
 
 static pinned_staging_t g_pinned_control;
-static pinned_staging_t g_pinned_h2d;
+static pinned_staging_t g_pinned_h2d;         // dispatch_relay_batch H2D only
+static pinned_staging_t g_pinned_stage_h2d;   // t.stage_host_buf / flush_stage_host only
+static pinned_staging_t g_pinned_scratch_h2d; // Phase 2 decode scratch-slot DMA only
 static pinned_staging_t g_pinned_d2h;
 static pinned_staging_t g_pinned_d2d;
 static std::vector<uint8_t> g_d2d_fallback_buf;
@@ -1623,7 +1625,7 @@ struct device_target_t {
     ggml_tensor *          acc_cur = nullptr;        // latest chained view of acc for SET_ROWS / ADD_INPLACE
     bool                   moe_out_same_dev = false; // moe_out buffer is resident on this device
     bool                   supports_set_rows = false; // backend supports GGML_OP_SET_ROWS (F32 + I32)
-    uint8_t *              stage_host_buf         = nullptr; // pinned host staging mirror (g_pinned_h2d)
+    uint8_t *              stage_host_buf         = nullptr; // pinned host staging mirror (g_pinned_stage_h2d)
     size_t                 stage_host_cap         = 0;
     size_t                 stage_host_dirty_begin = 0;
     size_t                 stage_host_dirty_end   = 0;
@@ -2587,7 +2589,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     const char * bname = ggml_backend_name(target_dv->be);
                     if (bname && bname[0] != '\0') sched.register_pool_device_name(target_pool, bname);
                     const double avg_tok_per_miss = total_miss_hits / static_cast<double>(tl_ram_misses.size());
-                    if (sched.should_use_decode_scratch_dma(target_pool, static_cast<uint32_t>(layer),
+                    if (sched.should_use_decode_scratch_dma(
+                            target_pool, static_cast<uint32_t>(layer),
                             static_cast<uint32_t>(tl_ram_misses.size()), avg_tok_per_miss) &&
                         !target_sp->scratch_busy->exchange(true, std::memory_order_acquire)) {
                         scratch_guard.busy   = target_sp->scratch_busy.get();
@@ -2596,6 +2599,18 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                         use_scratch_dma      = true;
                         scratch_target_sp    = target_sp;
                         tl_scratch_local_slot.assign(n_expert, -1);
+
+                        size_t total_scratch_bytes = 0;
+                        for (size_t ci = 0; ci < target_sp->cols.size(); ++ci) {
+                            total_scratch_bytes += target_sp->cols[ci].stride;
+                        }
+                        total_scratch_bytes *= tl_ram_misses.size();
+                        ggml_backend_dev_t target_dev = ggml_backend_get_device(target_dv->be);
+                        uint8_t * p_scratch_stage = (target_dev && total_scratch_bytes > 0)
+                            ? static_cast<uint8_t *>(g_pinned_scratch_h2d.ensure(target_dev, total_scratch_bytes))
+                            : nullptr;
+                        size_t stage_off = 0;
+
                         for (size_t j = 0; j < tl_ram_misses.size(); ++j) {
                             const auto & m = tl_ram_misses[j];
                             const uint32_t local_slot = target_sp->n_slots + static_cast<uint32_t>(j);
@@ -2619,7 +2634,14 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                                 dst_slice.nb[3]  = dst_col.stride;
                                 dst_slice.buffer = dst_buf;
                                 dst_slice.data   = stmoe_buffer_offset(dst_buf, dst_off);
-                                ggml_backend_tensor_set_async(target_dv->be, &dst_slice, src_ptr, 0, dst_col.stride);
+                                if (p_scratch_stage != nullptr) {
+                                    uint8_t * stage_dst = p_scratch_stage + stage_off;
+                                    std::memcpy(stage_dst, src_ptr, dst_col.stride);
+                                    ggml_backend_tensor_set_async(target_dv->be, &dst_slice, stage_dst, 0, dst_col.stride);
+                                    stage_off += dst_col.stride;
+                                } else {
+                                    ggml_backend_tensor_set_async(target_dv->be, &dst_slice, src_ptr, 0, dst_col.stride);
+                                }
                             }
                         }
                     }
@@ -3198,7 +3220,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                              ggml_backend_buffer_get_type(t.stage) == ggml_backend_get_default_buffer_type(t.be));
         if (t.stage_can_async) {
             static constexpr size_t kAsyncStageCap = 4u * 1024u * 1024u;
-            void * hp = g_pinned_h2d.ensure(ggml_backend_get_device(t.be), kAsyncStageCap);
+            void * hp = g_pinned_stage_h2d.ensure(ggml_backend_get_device(t.be), kAsyncStageCap);
             t.stage_host_buf = static_cast<uint8_t *>(hp);
             t.stage_host_cap = hp ? kAsyncStageCap : 0;
             t.stage_host_dirty_begin = 0;
@@ -3745,10 +3767,22 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             hw_cpu_tok_hits += hits;
         }
     }
-    const uint32_t hw_n_exp_total = (c.sched && c.sched->n_experts_total() > 0)
-        ? c.sched->n_experts_total() : 128u;
-    const uint32_t hw_layer_active_exp = std::max<uint32_t>(
-        1u, std::min<uint32_t>(hw_n_exp_total, static_cast<uint32_t>(hw_total_tok_hits)));
+    static thread_local std::vector<uint8_t> tl_hw_exp_seen;
+    tl_hw_exp_seen.assign(n_expert, 0u);
+    uint32_t hw_cpu_n_exp = 0;
+    std::unordered_map<uint32_t, uint32_t> hw_dev_n_exp;
+    for (size_t q = 0; q < static_cast<size_t>(n_k) * n_t; ++q) {
+        const int32_t e = ids_compact[q];
+        if (e < 0 || e >= static_cast<int32_t>(n_expert)) continue;
+        if (tl_hw_exp_seen[static_cast<size_t>(e)]) continue;
+        tl_hw_exp_seen[static_cast<size_t>(e)] = 1u;
+        const int32_t ep = expert_pool[static_cast<size_t>(e)];
+        if (ep > 0 && dev_targets.count(static_cast<uint32_t>(ep))) {
+            hw_dev_n_exp[static_cast<uint32_t>(ep)]++;
+        } else if (ep == 0) {
+            hw_cpu_n_exp++;
+        }
+    }
 
     // Submit device graphs async (overlap with the CPU graph), run the CPU
     // graph on the calling thread, then converge: sync devices, read each acc_d
@@ -3800,11 +3834,10 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         // Low-frequency isolated GPU timing probe (1/16 during cold calibration, 1/128 steady):
         // syncs this device once before CPU compute so hw_profile gets exact GPU compute_ns_per_tok_mb
         // even when GPU finishes faster than CPU (<0.1% wall-time overhead).
-        if (c.sched && gf_cpu->n_nodes > 0 && hw_total_tok_hits > 0.0) {
+        if (c.sched && gf_cpu->n_nodes > 0 && hw_total_tok_hits > 0.0 && !use_scratch_dma && !out_fused_tail) {
             auto it_hit = hw_dev_tok_hits.find(t.pool);
             if (it_hit != hw_dev_tok_hits.end() && it_hit->second > 0.0) {
-                const uint32_t dev_n_exp = std::max<uint32_t>(1u, static_cast<uint32_t>(
-                    std::round(static_cast<double>(hw_layer_active_exp) * (it_hit->second / hw_total_tok_hits))));
+                const uint32_t dev_n_exp = std::max<uint32_t>(1u, hw_dev_n_exp[t.pool]);
                 const double avg_tok = it_hit->second / static_cast<double>(dev_n_exp);
                 const bool is_comp = (it_hit->second >= 16.0 && avg_tok > 4.0);
                 if (c.sched->should_probe_device_compute(t.pool, is_comp)) {
@@ -3812,9 +3845,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     if (t.be == scratch_guard.be) scratch_guard.synced = true;
                     const double exact_ns = std::chrono::duration<double, std::nano>(
                         std::chrono::steady_clock::now() - hw_dev_submit_t0[t.pool]).count();
-                    if (!use_scratch_dma) {
-                        c.sched->record_compute_sample(t.pool, exact_ns, dev_n_exp, it_hit->second, layer, false);
-                    }
+                    c.sched->record_compute_sample(t.pool, exact_ns, dev_n_exp, it_hit->second, layer, false);
                     hw_dev_probed[t.pool] = true;
                 }
             }
@@ -3856,8 +3887,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         if (c.sched && hw_cpu_tok_hits > 0.0 && hw_total_tok_hits > 0.0) {
             const double cpu_ns = std::chrono::duration<double, std::nano>(
                 std::chrono::steady_clock::now() - hw_cpu_t0).count();
-            const uint32_t cpu_n_exp = std::max<uint32_t>(1u, static_cast<uint32_t>(
-                std::round(static_cast<double>(hw_layer_active_exp) * (hw_cpu_tok_hits / hw_total_tok_hits))));
+            const uint32_t cpu_n_exp = std::max<uint32_t>(1u, hw_cpu_n_exp);
             c.sched->record_compute_sample(0, cpu_ns, cpu_n_exp, hw_cpu_tok_hits, layer, false);
         }
     }
@@ -3893,7 +3923,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         if (!can_async_gpu_fold) {
             ggml_backend_synchronize(t.be);
             if (t.be == scratch_guard.be) scratch_guard.synced = true;
-            if (!use_scratch_dma && c.sched && hw_total_tok_hits > 0.0 && !hw_dev_probed[t.pool]) {
+            if (!use_scratch_dma && !out_fused_tail && c.sched && hw_total_tok_hits > 0.0 && !hw_dev_probed[t.pool]) {
                 const auto hw_sync_t1 = std::chrono::steady_clock::now();
                 auto it_sub = hw_dev_submit_t0.find(t.pool);
                 auto it_hit = hw_dev_tok_hits.find(t.pool);
@@ -3901,8 +3931,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     const double sync_wait_ns = std::chrono::duration<double, std::nano>(hw_sync_t1 - hw_sync_t0).count();
                     const double dev_wall_ns  = std::chrono::duration<double, std::nano>(hw_sync_t1 - it_sub->second).count();
                     const bool exact_sample   = (gf_cpu->n_nodes == 0) || (sync_wait_ns >= 200'000.0);
-                    const uint32_t dev_n_exp  = std::max<uint32_t>(1u, static_cast<uint32_t>(
-                        std::round(static_cast<double>(hw_layer_active_exp) * (it_hit->second / hw_total_tok_hits))));
+                    const uint32_t dev_n_exp  = std::max<uint32_t>(1u, hw_dev_n_exp[t.pool]);
                     c.sched->record_compute_sample(t.pool, dev_wall_ns, dev_n_exp, it_hit->second, layer, !exact_sample);
                 }
             }
@@ -3980,19 +4009,6 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 }
                 ggml_backend_synchronize(t.be);
                 if (t.be == scratch_guard.be) scratch_guard.synced = true;
-                if (!use_scratch_dma && c.sched && hw_total_tok_hits > 0.0 && !hw_dev_probed[t.pool]) {
-                    const auto hw_sync_t1 = std::chrono::steady_clock::now();
-                    auto it_sub = hw_dev_submit_t0.find(t.pool);
-                    auto it_hit = hw_dev_tok_hits.find(t.pool);
-                    if (it_sub != hw_dev_submit_t0.end() && it_hit != hw_dev_tok_hits.end() && it_hit->second > 0.0) {
-                        const double sync_wait_ns = std::chrono::duration<double, std::nano>(hw_sync_t1 - hw_sync_t0).count();
-                        const double dev_wall_ns  = std::chrono::duration<double, std::nano>(hw_sync_t1 - it_sub->second).count();
-                        const bool exact_sample   = (gf_cpu->n_nodes == 0) || (sync_wait_ns >= 200'000.0);
-                        const uint32_t dev_n_exp  = std::max<uint32_t>(1u, static_cast<uint32_t>(
-                            std::round(static_cast<double>(hw_layer_active_exp) * (it_hit->second / hw_total_tok_hits))));
-                        c.sched->record_compute_sample(t.pool, dev_wall_ns, dev_n_exp, it_hit->second, layer, !exact_sample);
-                    }
-                }
                 gpu_folded = true;
             } else {
                 dev_accs[di].assign(acc_sz, 0.0f);

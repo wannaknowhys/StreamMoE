@@ -329,6 +329,7 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
             }
             r.n_slots = static_cast<uint32_t>(seg.n_slots);
             r.buf = seg.buf;
+            r.dev_name = seg.dev;
             vregions.push_back(r);
         }
 

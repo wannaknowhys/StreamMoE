@@ -103,14 +103,25 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
     // and only on the primary (first valid) device region for each (pool, group).
     std::vector<uint32_t> reg_scratch(vregions.size(), 0);
     if (pool_bytes > 0) {
+        hw_profile_store::instance().load_once();
         std::vector<uint64_t> seen_primary;
         seen_primary.reserve(vregions.size());
         for (size_t i = 0; i < vregions.size(); ++i) {
             const auto& reg = vregions[i];
             if (reg.base == nullptr || reg.group >= topo.groups.size() || reg.n_slots == 0) continue;
+            if (!reg.dev_name.empty()) {
+                register_pool_device_name(reg.pool, reg.dev_name);
+            }
             const uint64_t pg_key = (static_cast<uint64_t>(reg.pool) << 32) | static_cast<uint64_t>(reg.group);
             if (std::find(seen_primary.begin(), seen_primary.end(), pg_key) != seen_primary.end()) continue;
             seen_primary.push_back(pg_key);
+            const uint32_t g_total_experts = static_cast<uint32_t>(topo.groups[reg.group].layers.size()) * per_layer;
+            if (reg.n_slots >= g_total_experts) continue; // group already fits 100% resident in VRAM
+            const double exp_mb = static_cast<double>(topo.groups[reg.group].expert_size) / (1024.0 * 1024.0);
+            if (!reg.dev_name.empty() &&
+                !hw_profile_store::instance().should_reserve_decode_scratch_slots(reg.dev_name, exp_mb)) {
+                continue;
+            }
             uint32_t sc = compute_scratch_slots(reg.n_slots, topo.groups[reg.group].expert_size);
             if (sc >= reg.n_slots) sc = 0;
             reg_scratch[i] = sc;

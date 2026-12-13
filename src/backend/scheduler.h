@@ -50,6 +50,7 @@ struct vram_region_t {
     bool      host_mapped = true; // false: base is a device address (DMA only)
     uint32_t  n_slots = 0;
     void*     buf    = nullptr;   // device buffer handle (executor tensor shells)
+    std::string dev_name;         // optional backend device name ("CUDA0", "Vulkan0", ...) for hw_profile gating
 };
 
 struct expert_handle_t {
