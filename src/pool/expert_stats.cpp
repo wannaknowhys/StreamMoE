@@ -197,7 +197,7 @@ bool expert_stats_tracker::init(const std::string& file_path, uint32_t n_layer, 
     for (size_t i = 0; i < total_elements; ++i) {
         const double sc = static_cast<double>(global_counts_[i]) / static_cast<double>(max_count);
         adaptive_scores_[i] = sc;
-        lfu_scores_[i] = 64.0 * sc;
+        lfu_scores_[i] = 8.0 * sc;
         if (sc > max_adaptive_score_) max_adaptive_score_ = sc;
     }
 
@@ -314,6 +314,9 @@ void expert_stats_tracker::record_layer_batch(uint32_t layer_idx, uint32_t n_t,
     }
 
     const float inv_nt = 1.0f / static_cast<float>(n_t);
+    // Attenuate prefill (n_t > 8) contributions by 1/sqrt(n_t) so long prompts transfer context
+    // shifts into VRAM LFU without drowning short-horizon decode hotspots.
+    const double lfu_mult = (n_t > 8u) ? (1.0 / std::sqrt(static_cast<double>(n_t))) : 1.0;
     for (uint32_t i = 0; i < n_active; ++i) {
         const uint32_t e = experts[i];
         if (e >= n_expert_) continue;
@@ -321,7 +324,7 @@ void expert_stats_tracker::record_layer_batch(uint32_t layer_idx, uint32_t n_t,
         const size_t idx = base + e;
         global_counts_[idx] += c;
         adaptive_scores_[idx] += static_cast<double>(c);
-        lfu_scores_[idx] += static_cast<double>(c);
+        lfu_scores_[idx] += static_cast<double>(c) * lfu_mult;
         if (adaptive_scores_[idx] > max_adaptive_score_) {
             max_adaptive_score_ = adaptive_scores_[idx];
         }
@@ -378,8 +381,8 @@ void expert_stats_tracker::notify_tokens_generated(uint32_t num_tokens) {
         score *= decay_factor;
     }
     max_adaptive_score_ *= decay_factor;
-    // Long-horizon Decayed-LFU (hl = 2048 tokens) for steady-state VRAM residency
-    const double lfu_decay = std::exp2(-static_cast<double>(num_tokens) / 2048.0);
+    // Decode-responsive Decayed-LFU (hl = 512 tokens) for stable VRAM working-set convergence
+    const double lfu_decay = std::exp2(-static_cast<double>(num_tokens) / 512.0);
     for (double& score : lfu_scores_) {
         score *= lfu_decay;
     }

@@ -66,7 +66,7 @@ public:
     double   get_ema_score(uint32_t layer_idx, uint32_t expert_idx) const;
     // Blended EST1 + fast EMA probability proxy: 0.35 * ema + 0.65 * adaptive_freq
     double   get_combined_prob(uint32_t layer_idx, uint32_t expert_idx) const;
-    // Long-horizon Decayed-LFU score (hl=2048 tokens), directly comparable across layers
+    // Decode-responsive Decayed-LFU score (hl=512 tokens, prefill sqrt-damped), comparable across layers
     double   get_lfu_score(uint32_t layer_idx, uint32_t expert_idx) const;
     void     snapshot_lfu_scores(std::vector<double>& out) const;
     // Score candidate expert in `next_layer` conditioned on `cur_experts` of `next_layer - 1`

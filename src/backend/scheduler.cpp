@@ -1024,7 +1024,7 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
                     const double lfu = (idx < lfu_snap_.size()) ? lfu_snap_[idx] : 0.0;
                     const uint64_t recency = (cur > last) ? (cur - last) : 0;
                     const double base = lfu + 1e-6 / (1.0 + static_cast<double>(recency));
-                    const double miss_cost = has_replica_in_lower(L_u, e) ? 1.0 : 1.25;
+                    const double miss_cost = has_replica_in_lower(L_u, e) ? 1.0 : 1.08;
                     val = base * miss_cost;
                 } else if (has_replica_in_higher(L_u, e)) {
                     // Redundant LLC replica of an upper-tier expert: strictly lower priority than
@@ -2088,7 +2088,7 @@ void expert_scheduler::maybe_promote_reactive(uint32_t layer, uint32_t n_t,
     if (gidx >= group_tiers_.size() || group_tiers_[gidx].size() < 2) return;
 
     const uint32_t dst_pool = group_tiers_[gidx][0];
-    static constexpr uint32_t MAX_REACTIVE_IF = 12u;
+    static constexpr uint32_t MAX_REACTIVE_IF = 4u;
     const uint32_t cur_if = moves_in_flight_.load(std::memory_order_relaxed);
     if (cur_if >= MAX_REACTIVE_IF) return;
 
@@ -2102,12 +2102,12 @@ void expert_scheduler::maybe_promote_reactive(uint32_t layer, uint32_t n_t,
     const bool dev_faster = hw_profile_store::instance().is_dev_faster_than_cpu(dev_name, exp_mb, avg_tok_per_exp);
     if (!dev_faster && !pool_has_free_slot(gidx, dst_pool)) return;
 
-    const uint32_t per_layer_cap = (B >= 16u) ? 12u : 8u;
+    const uint32_t per_layer_cap = 4u;
     const uint32_t k_lim = std::min<uint32_t>(per_layer_cap, MAX_REACTIVE_IF - cur_if);
     if (k_lim == 0u) return;
 
-    uint32_t top_e[12];
-    double   top_s[12];
+    uint32_t top_e[4];
+    double   top_s[4];
     uint32_t n_cand = 0;
 
     for (uint16_t i = 0; i < n_active; ++i) {
@@ -2151,8 +2151,8 @@ void expert_scheduler::maybe_promote_reactive(uint32_t layer, uint32_t n_t,
     for (uint32_t i = 0; i < n_cand; ++i) {
         if (moves_in_flight_.load(std::memory_order_relaxed) >= MAX_REACTIVE_IF) break;
         const double min_val = dev_faster ? top_s[i] : 0.0;
-        if (!promote_expert_nine(layer, top_e[i], dst_pool, protect_L, min_val, 1.12)) {
-            break; // sorted descending: remaining candidates also fail hysteresis
+        if (!promote_expert_nine(layer, top_e[i], dst_pool, protect_L, min_val, 1.08)) {
+            continue;
         }
         ++path_a_moves_this_layer_;
     }
@@ -2267,7 +2267,10 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                     const uint32_t gidx = group_of(L);
                     if (gidx >= group_tiers_.size() || group_tiers_[gidx].size() < 2) continue;
                     const uint32_t dst_pool = group_tiers_[gidx][0];
-                    if (promo_scale <= 0.0 && !pool_has_free_slot(gidx, dst_pool)) continue;
+                    // During steady-state decode (B <= 8), avoid speculative Path A evictions when
+                    // the pool is already full so reactive promotion drives working-set changes
+                    // without PCIe/WDDM copy-queue contention.
+                    if ((promo_scale <= 0.0 || B <= 8u) && !pool_has_free_slot(gidx, dst_pool)) continue;
                     const double dist_denom = std::pow(static_cast<double>(d), 0.50);
 
                     uint32_t top_e[MAX_PF_BATCH];
@@ -2350,7 +2353,7 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                         const double cand_val = (cand_lfu > 0.0)
                             ? (cand_lfu * promo_scale)
                             : ((top_p[i] * promo_scale) / dist_denom);
-                        if (!promote_expert_nine(L, top_e[i], dst_pool, protect_L, cand_val, 1.12)) {
+                        if (!promote_expert_nine(L, top_e[i], dst_pool, protect_L, cand_val, 1.08)) {
                             continue;
                         }
                         ++path_a_moves_this_layer_;
