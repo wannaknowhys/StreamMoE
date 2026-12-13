@@ -580,6 +580,78 @@ static bool test_scheduler_llc_evicts_replica_before_sole() {
     return true;
 }
 
+static bool test_scheduler_decode_scratch_slots() {
+    // 1. Threshold & triple-cap math checks (docs/DECODE_SCRATCH_SLOT_DMA.md §2.2).
+    TEST_ASSERT(expert_scheduler::compute_scratch_slots(2u,  1800u * 1024u) == 0u, "n_total=2 -> 0");
+    TEST_ASSERT(expert_scheduler::compute_scratch_slots(5u,  1800u * 1024u) == 0u, "n_total=5 -> 0");
+    TEST_ASSERT(expert_scheduler::compute_scratch_slots(16u, 1800u * 1024u) == 0u, "n_total=16 -> 0");
+    TEST_ASSERT(expert_scheduler::compute_scratch_slots(31u, 1800u * 1024u) == 0u, "n_total=31 -> 0");
+    TEST_ASSERT(expert_scheduler::compute_scratch_slots(32u, 1800u * 1024u) == 1u, "n_total=32 -> 1");
+    TEST_ASSERT(expert_scheduler::compute_scratch_slots(512u, 1800u * 1024u) == 8u, "K_max cap = 8");
+    TEST_ASSERT(expert_scheduler::compute_scratch_slots(512u, 12800u * 1024u) == 2u, "32 MiB cap -> 2");
+    TEST_ASSERT(expert_scheduler::compute_scratch_slots(512u, 33u * 1024u * 1024u) == 0u, "S_exp > 32 MiB -> 0");
+
+    if (!write_test_file()) return false;
+    auto dio = async_dio_engine::create(64);
+    TEST_ASSERT(dio != nullptr, "DIO engine created");
+    dio_file_t* f = dio->open_file(TMP_FILE);
+    TEST_ASSERT(f != nullptr, "open test file");
+
+    // 2-column SoA topology to verify column stride includes both n_slots and n_scratch.
+    moe_model_topology_t topo = build_topo();
+    const size_t col0_sz = 1024;
+    const size_t col1_sz = 1024;
+    topo.groups[0].columns.clear();
+    {
+        moe_model_topology_t::expert_group_t::column_t c0{};
+        c0.col_index = 0; c0.name = "blk.0.ffn_gate_exps.weight"; c0.tag = "gate";
+        c0.per_expert = col0_sz;
+        moe_model_topology_t::expert_group_t::column_t c1{};
+        c1.col_index = 1; c1.name = "blk.0.ffn_down_exps.weight"; c1.tag = "down";
+        c1.per_expert = col1_sz;
+        topo.groups[0].columns.push_back(c0);
+        topo.groups[0].columns.push_back(c1);
+    }
+
+    // 2. Mixed pool: 40 VRAM slots + 4 RAM slots -> n_scratch = floor(40*0.05) = 2, n_slots = 38.
+    std::vector<uint8_t> vram_buf(40 * EXPERT_BYTES, 0);
+    vram_region_t r1{ 1, 0, vram_buf.data(), true, 40, nullptr };
+    {
+        expert_scheduler sched;
+        TEST_ASSERT(sched.init(topo, *dio, {f}, 4 * EXPERT_BYTES, {r1}), "init mixed 40 VRAM + 4 RAM");
+        const auto* vsp = sched.vram_subpool(0);
+        TEST_ASSERT(vsp != nullptr, "vram_subpool present");
+        TEST_ASSERT(vsp->n_slots == 38u, "resident n_slots == 38");
+        TEST_ASSERT(vsp->n_scratch == 2u, "tail n_scratch == 2");
+        TEST_ASSERT(vsp->scratch_busy != nullptr, "scratch_busy initialized");
+        TEST_ASSERT(sched.num_slots() == 4u + 38u, "scheduler num_slots excludes n_scratch");
+        TEST_ASSERT(vsp->cols.size() == 2u, "2 SoA columns");
+        TEST_ASSERT(vsp->cols[1].off == (38u + 2u) * col0_sz, "col1 offset accounts for n_slots + n_scratch");
+
+        // Atomic scratch_busy non-blocking acquire/contention/release.
+        TEST_ASSERT(vsp->scratch_busy->exchange(true, std::memory_order_acquire) == false, "first acquire succeeds");
+        TEST_ASSERT(vsp->scratch_busy->exchange(true, std::memory_order_acquire) == true,  "second acquire contends");
+        vsp->scratch_busy->store(false, std::memory_order_release);
+        TEST_ASSERT(vsp->scratch_busy->exchange(true, std::memory_order_acquire) == false, "re-acquire succeeds after release");
+        vsp->scratch_busy->store(false, std::memory_order_release);
+    }
+
+    // 3. Pure-device pool (pool_bytes == 0): n_scratch == 0 so no permanent slots are sacrificed.
+    {
+        expert_scheduler sched;
+        TEST_ASSERT(sched.init(topo, *dio, {f}, 0, {r1}), "init pure-device 40 VRAM + 0 RAM");
+        const auto* vsp = sched.vram_subpool(0);
+        TEST_ASSERT(vsp != nullptr, "pure-device vram_subpool present");
+        TEST_ASSERT(vsp->n_slots == 40u, "pure-device keeps all 40 slots");
+        TEST_ASSERT(vsp->n_scratch == 0u, "pure-device reserves 0 scratch slots");
+        TEST_ASSERT(vsp->scratch_busy == nullptr, "pure-device has null scratch_busy");
+    }
+
+    dio->close_file(f);
+    std::printf("[+] test_scheduler_decode_scratch_slots PASSED\n"); std::fflush(stdout);
+    return true;
+}
+
 int main() {
     bool ok = true;
     ok = test_scheduler_load_and_pin() && ok;
@@ -590,6 +662,7 @@ int main() {
     ok = test_est2_and_markov_persistence() && ok;
     ok = test_scheduler_nine_markov_prefetch() && ok;
     ok = test_scheduler_llc_evicts_replica_before_sole() && ok;
+    ok = test_scheduler_decode_scratch_slots() && ok;
     if (ok) { std::printf("ALL SCHEDULER TESTS PASSED\n"); return 0; }
     std::printf("SOME SCHEDULER TESTS FAILED\n");
     return 1;

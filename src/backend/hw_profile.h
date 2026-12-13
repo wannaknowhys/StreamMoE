@@ -214,6 +214,22 @@ public:
         return c_dev < c_cpu;
     }
 
+    // Returns true when async H2D DMA + GPU compute for `k_miss` decode RAM misses
+    // beats CPU in-place compute + mixed-execution split overhead (~0.35 ms).
+    bool should_use_decode_scratch_dma(const std::string& dev, double expert_mb,
+                                       uint32_t k_miss, double avg_tok_per_miss,
+                                       double mixed_overhead_ns = 350'000.0) const {
+        if (dev.empty() || k_miss == 0 || expert_mb <= 0.0) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = devs_.find(dev);
+        const double dma_rate = (it != devs_.end() && it->second.samples_dma > 0)
+            ? it->second.dma_h2d_ns_per_mb : 120'000.0;
+        const double t_dma = std::max(50'000.0, dma_rate * std::max(0.1, expert_mb * static_cast<double>(k_miss)));
+        const double t_gpu = static_cast<double>(k_miss) * predict_expert_work_ns_unlocked(dev, expert_mb, avg_tok_per_miss);
+        const double t_cpu = static_cast<double>(k_miss) * predict_expert_work_ns_unlocked("CPU", expert_mb, avg_tok_per_miss);
+        return (t_dma + t_gpu) < (t_cpu + mixed_overhead_ns);
+    }
+
     // Returns true when this device still needs initial exact calibration samples (< 16)
     // for the given regime (bandwidth vs compute).
     bool needs_calibration(const std::string& dev, bool is_compute_regime) const {

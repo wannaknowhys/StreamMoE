@@ -301,12 +301,14 @@ public:
         uint32_t group      = 0;
         uint32_t slot_begin = 0;
         uint32_t n_slots    = 0;
+        uint32_t n_scratch  = 0;   // transient decode tail slots [n_slots, n_slots + n_scratch), compute-thread owned
         size_t   expert_size = 0;  // total bytes per expert = sum of column strides
         uint8_t* base       = nullptr;   // region base (RAM pool, vram host map,
                                           // or a device address when !host_mapped)
         bool     host_mapped = true;     // false: base is a device address (DMA only)
         void*    dev_buf    = nullptr;   // device buffer handle (executor shells)
         std::vector<column_t> cols;      // per-tensor SoA columns (ORDER, group topo order)
+        std::unique_ptr<std::atomic<bool>> scratch_busy; // non-blocking compute-thread guard for tail scratch slots
         // Column (off, stride) of the branch tag in this sub-pool, else false.
         bool column_of(const std::string& tag, size_t& off, size_t& stride) const {
             for (const auto& c : cols) {
@@ -416,6 +418,18 @@ public:
     void        record_compute_sample(uint32_t pool, double time_ns,
                                       uint32_t n_experts, double total_tok_hits,
                                       uint32_t layer, bool upper_bound_only = false);
+    // Minimum pool threshold (n_total < 32 -> 0) and triple cap:
+    // min(8, floor(0.05 * n_total), floor(32 MiB / expert_size)).
+    static uint32_t compute_scratch_slots(uint32_t n_total, size_t expert_size) {
+        if (n_total < 32u || expert_size == 0) return 0u;
+        constexpr uint32_t kMaxScratch = 8u;
+        constexpr size_t   kMaxScratchBytes = 32u * 1024u * 1024u;
+        const uint32_t by_pct   = n_total / 20u;
+        const uint32_t by_bytes = static_cast<uint32_t>(kMaxScratchBytes / expert_size);
+        return std::min(kMaxScratch, std::min(by_pct, by_bytes));
+    }
+    bool        should_use_decode_scratch_dma(uint32_t pool, uint32_t layer,
+                                              uint32_t k_miss, double avg_tok_per_miss) const;
     double   decode_compute_ema_ns()  const { return decode_compute_ema_ns_.load(std::memory_order_relaxed); }
     double   decode_pin_wait_ema_ns() const { return decode_pin_wait_ema_ns_.load(std::memory_order_relaxed); }
     double   prefill_compute_ema_ns() const { return prefill_compute_ema_ns_.load(std::memory_order_relaxed); }

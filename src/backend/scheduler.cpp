@@ -99,20 +99,48 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
     const uint32_t per_layer = topo.n_expert;   // experts per layer = one layer's worst-case active set
     // Realized device slots per group (mirror the region-append skip rules
     // below: null base, out-of-range group, or zero slots count as absent).
-    std::vector<uint32_t> dev_slots(topo.groups.size(), 0);
-    for (const auto& reg : vregions) {
-        if (reg.base == nullptr || reg.group >= topo.groups.size() || reg.n_slots == 0) continue;
-        dev_slots[reg.group] += reg.n_slots;
+    // Reserve decode tail scratch slots only when a RAM pool exists (pool_bytes > 0)
+    // and only on the primary (first valid) device region for each (pool, group).
+    std::vector<uint32_t> reg_scratch(vregions.size(), 0);
+    if (pool_bytes > 0) {
+        std::vector<uint64_t> seen_primary;
+        seen_primary.reserve(vregions.size());
+        for (size_t i = 0; i < vregions.size(); ++i) {
+            const auto& reg = vregions[i];
+            if (reg.base == nullptr || reg.group >= topo.groups.size() || reg.n_slots == 0) continue;
+            const uint64_t pg_key = (static_cast<uint64_t>(reg.pool) << 32) | static_cast<uint64_t>(reg.group);
+            if (std::find(seen_primary.begin(), seen_primary.end(), pg_key) != seen_primary.end()) continue;
+            seen_primary.push_back(pg_key);
+            uint32_t sc = compute_scratch_slots(reg.n_slots, topo.groups[reg.group].expert_size);
+            if (sc >= reg.n_slots) sc = 0;
+            reg_scratch[i] = sc;
+        }
     }
-    size_t sum_ram_floor = 0;
+
+    std::vector<uint32_t> dev_slots(topo.groups.size(), 0);
     std::vector<uint32_t> need_ram_slots(topo.groups.size(), 0);
     std::vector<size_t> ram_floor(topo.groups.size(), 0);
-    for (size_t i = 0; i < topo.groups.size(); ++i) {
-        // Total-pool 1-layer floor: sum of slots across ALL pools (device +
-        // RAM) for group i must hold at least one full expert layer.
-        need_ram_slots[i] = (dev_slots[i] >= per_layer) ? 0 : (per_layer - dev_slots[i]);
-        ram_floor[i] = static_cast<size_t>(need_ram_slots[i]) * topo.groups[i].expert_size;
-        sum_ram_floor += ram_floor[i];
+    size_t sum_ram_floor = 0;
+    auto compute_floors = [&]() {
+        dev_slots.assign(topo.groups.size(), 0);
+        for (size_t i = 0; i < vregions.size(); ++i) {
+            const auto& reg = vregions[i];
+            if (reg.base == nullptr || reg.group >= topo.groups.size() || reg.n_slots == 0) continue;
+            dev_slots[reg.group] += (reg.n_slots - reg_scratch[i]);
+        }
+        sum_ram_floor = 0;
+        for (size_t i = 0; i < topo.groups.size(); ++i) {
+            // Total-pool 1-layer floor: sum of slots across ALL pools (device +
+            // RAM) for group i must hold at least one full expert layer.
+            need_ram_slots[i] = (dev_slots[i] >= per_layer) ? 0 : (per_layer - dev_slots[i]);
+            ram_floor[i] = static_cast<size_t>(need_ram_slots[i]) * topo.groups[i].expert_size;
+            sum_ram_floor += ram_floor[i];
+        }
+    };
+    compute_floors();
+    if (sum_ram_floor > pool_bytes) {
+        std::fill(reg_scratch.begin(), reg_scratch.end(), 0u);
+        compute_floors();
     }
     if (sum_ram_floor > pool_bytes) {
         LOG_ERROR("expert_scheduler: pool " << (pool_bytes / (1024 * 1024)) << " MB too small: needs at least "
@@ -169,7 +197,8 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
     // pointer when the region is host-mapped, or a device address (CUDA) /
     // the fake base (Vulkan) when it is not (DMA only - see host_mapped).
     uint32_t max_pool = 0;
-    for (const auto& reg : vregions) {
+    for (size_t i = 0; i < vregions.size(); ++i) {
+        const auto& reg = vregions[i];
         if (reg.base == nullptr || reg.group >= n_groups || reg.n_slots == 0) {
             LOG_WARN("expert_scheduler: skipping vram region pool=" << reg.pool
                      << " group=" << reg.group << " (base=" << (void*)reg.base
@@ -177,18 +206,21 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
             continue;
         }
         const size_t es = topo.groups[reg.group].expert_size;
+        const uint32_t sc = reg_scratch[i];
         subpool_t sp;
         sp.pool = reg.pool;
         sp.group = reg.group;
         sp.slot_begin = num_slots_;
-        sp.n_slots = reg.n_slots;
+        sp.n_slots = reg.n_slots - sc;
+        sp.n_scratch = sc;
         sp.expert_size = es;
         sp.base = reg.base;
         sp.host_mapped = reg.host_mapped;
         sp.dev_buf = reg.buf;
-        fill_cols(sp, reg.group, reg.n_slots);
+        sp.scratch_busy = (sc > 0) ? std::make_unique<std::atomic<bool>>(false) : nullptr;
+        fill_cols(sp, reg.group, sp.n_slots + sp.n_scratch);
         subpools_.push_back(std::move(sp));
-        num_slots_ += reg.n_slots;
+        num_slots_ += (reg.n_slots - sc);
         if (reg.pool > max_pool) max_pool = reg.pool;
     }
     n_pools_ = max_pool + 1;
@@ -325,7 +357,8 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
     for (const auto& sp : subpools_) {
         LOG_INFO("  subpool: pool=" << sp.pool << " group=" << sp.group
                  << " slots [" << sp.slot_begin << ", " << (sp.slot_begin + sp.n_slots)
-                 << ") x " << (sp.expert_size / 1024) << "KB @ " << (void*) sp.base);
+                 << ")" << (sp.n_scratch > 0 ? (" +" + std::to_string(sp.n_scratch) + " scratch") : "")
+                 << " x " << (sp.expert_size / 1024) << "KB @ " << (void*) sp.base);
     }
     for (size_t gi = 0; gi < n_groups; ++gi) {
         std::string tdesc;
@@ -847,6 +880,15 @@ void expert_scheduler::record_compute_sample(uint32_t pool, double time_ns,
     const double exp_mb = (gidx != static_cast<uint32_t>(-1)) ? group_expert_mb(gidx) : 12.0;
     hw_profile_store::instance().record_compute(
         pool_device_name(pool), time_ns, exp_mb, n_experts, total_tok_hits, upper_bound_only);
+}
+
+bool expert_scheduler::should_use_decode_scratch_dma(uint32_t pool, uint32_t layer,
+                                                     uint32_t k_miss, double avg_tok_per_miss) const {
+    if (k_miss == 0 || pool == 0) return false;
+    const uint32_t gidx = group_of(layer);
+    const double exp_mb = (gidx != static_cast<uint32_t>(-1)) ? group_expert_mb(gidx) : 12.0;
+    const std::string dev = pool_device_name(pool);
+    return hw_profile_store::instance().should_use_decode_scratch_dma(dev, exp_mb, k_miss, avg_tok_per_miss);
 }
 
 int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool,

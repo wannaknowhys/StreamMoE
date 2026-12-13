@@ -67,6 +67,8 @@ struct route_b_chain_state_t {
     std::unordered_map<const ggml_tensor*, std::string> node_dev;
     std::unordered_map<const ggml_tensor*, ggml_backend_dev_t> node_physical;
     std::vector<route_b_relay_t> relays;
+    std::unordered_map<int32_t, std::vector<const route_b_relay_t *>> relays_by_layer;
+    bool relays_index_dirty = true;
     std::vector<ggml_tensor*> relay_views;
     ggml_context * relay_ctx = nullptr;
 #if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
@@ -480,6 +482,8 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     // (numerics unchanged). Covers cross-layer carry, `cur` (before the closure)
     // and `moe_out` (before the tail) uniformly.
     g_relays.clear();
+    st().relays_by_layer.clear();
+    st().relays_index_dirty = true;
     g_relay_views.clear();
     if (g_relay_ctx) { ggml_free(g_relay_ctx); g_relay_ctx = nullptr; }
     {
@@ -564,6 +568,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                 if (!dst) continue;
                 if (is_new) {
                     g_relays.push_back({ root, dst, L, stage });
+                    st().relays_index_dirty = true;
                 }
                 if (p == root) {
                     c->src[s] = dst;
@@ -1273,6 +1278,20 @@ const char * route_b_node_device(const ggml_tensor * node) {
 }
 
 const std::vector<route_b_relay_t> & route_b_relays() { return g_relays; }
+
+const std::vector<const route_b_relay_t *> & route_b_relays_for_layer(int32_t layer) {
+    static const std::vector<const route_b_relay_t *> k_empty;
+    auto & state = st();
+    if (state.relays_index_dirty) {
+        state.relays_by_layer.clear();
+        for (const auto & r : state.relays) {
+            state.relays_by_layer[r.layer].push_back(&r);
+        }
+        state.relays_index_dirty = false;
+    }
+    auto it = state.relays_by_layer.find(layer);
+    return it == state.relays_by_layer.end() ? k_empty : it->second;
+}
 
 bool route_b_in_arena(const void * p) {
     if (!p) return false;

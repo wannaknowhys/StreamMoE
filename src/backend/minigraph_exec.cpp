@@ -134,6 +134,33 @@ static pinned_staging_t g_pinned_d2h;
 static pinned_staging_t g_pinned_d2d;
 static std::vector<uint8_t> g_d2d_fallback_buf;
 
+// Fixed-size zeroed pinned host buffer per device for async decode zeroing
+// (avoids ggml_backend_tensor_memset hard syncs on cudaStreamPerThread).
+struct pinned_zero_t {
+    struct entry_t {
+        ggml_backend_buffer_t buf  = nullptr;
+        size_t                size = 0;
+    };
+    std::unordered_map<ggml_backend_dev_t, entry_t> entries_;
+
+    const void * get(ggml_backend_dev_t d, size_t needed) {
+        if (!d || needed == 0 || needed > 256u * 1024u) return nullptr;
+        entry_t & e = entries_[d];
+        if (e.buf && needed <= e.size) return ggml_backend_buffer_get_base(e.buf);
+        ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(d);
+        if (!host_buft) return nullptr;
+        const size_t alloc_sz = 256u * 1024u; // fixed 256 KiB cap -> never frees in-use buffer
+        ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(host_buft, alloc_sz);
+        if (!b) return nullptr;
+        void * ptr = ggml_backend_buffer_get_base(b);
+        std::memset(ptr, 0, alloc_sz);
+        e.buf  = b;
+        e.size = alloc_sz;
+        return ptr;
+    }
+};
+static pinned_zero_t g_pinned_zero;
+
 static inline ggml_backend_dev_t tensor_device(const ggml_tensor * t) {
     if (!t) return nullptr;
     ggml_backend_buffer_t buf = tensor_resolve_buffer(t);
@@ -549,7 +576,7 @@ static void dispatch_relay_batch(const std::vector<const route_b_relay_t *> & ba
     if (batch.empty()) return;
 #ifdef STREAM_MOE_TEMP
     static tmr_acc_t g_relay_dec{ "relay_dec" }, g_relay_pre{ "relay_pre" };
-    tmr_scope_guard_t _relay_guard{ (g_ubatch_nt == 1) ? g_relay_dec : g_relay_pre };
+    tmr_scope_guard_t _relay_guard{ (g_ubatch_nt >= 1 && g_ubatch_nt <= 8) ? g_relay_dec : g_relay_pre };
 #endif
 
     // Partition items by transfer direction
@@ -909,57 +936,65 @@ static std::vector<const route_b_relay_t*> select_relays(
         const relay_scope_t & s,
         std::unordered_set<const route_b_relay_t*> & executed) {
     std::vector<const route_b_relay_t*> batch;
-    for (const auto & r : route_b_relays()) {
-        if (!r.src || !r.dst) continue;
-        if (executed.count(&r)) continue;
+    auto scan_list = [&](const std::vector<const route_b_relay_t*> & rels) {
+        for (const route_b_relay_t * rp : rels) {
+            if (!rp) continue;
+            const auto & r = *rp;
+            if (!r.src || !r.dst) continue;
+            if (executed.count(&r)) continue;
 
-        if (s.layer_head >= 0) {
-            bool match = false;
-            if (s.incoming) {
-                if (r.layer == s.layer && s.seg_has_tail) {
-                    match = (r.stage == ROUTE_B_XFER_TAIL);
-                } else if (r.layer == s.layer_head && s.seg_has_head) {
-                    match = (r.stage == ROUTE_B_XFER_LAYER_FRONT);
+            if (s.layer_head >= 0) {
+                bool match = false;
+                if (s.incoming) {
+                    if (r.layer == s.layer && s.seg_has_tail) {
+                        match = (r.stage == ROUTE_B_XFER_TAIL);
+                    } else if (r.layer == s.layer_head && s.seg_has_head) {
+                        match = (r.stage == ROUTE_B_XFER_LAYER_FRONT);
+                    }
+                } else {
+                    if (r.layer == s.layer && s.seg_has_tail) {
+                        match = (r.stage == ROUTE_B_XFER_TAIL);
+                    } else if (r.layer == s.layer_head) {
+                        // Relays produced by the tail (e.g. carry to the next layer)
+                        // trigger when the tail portion flushes; relays produced by
+                        // the head (including CLOSURE inputs) only when the head
+                        // flushes.
+                        const bool src_tail = relay_src_in_set(r.src, s.tail_nodes);
+                        if (s.seg_has_tail && r.stage == ROUTE_B_XFER_LAYER_FRONT && src_tail) match = true;
+                        if (s.seg_has_head && (r.stage == ROUTE_B_XFER_LAYER_FRONT || r.stage == ROUTE_B_XFER_CLOSURE) && !src_tail) match = true;
+                    }
                 }
+                if (!match) continue;
             } else {
-                if (r.layer == s.layer && s.seg_has_tail) {
-                    match = (r.stage == ROUTE_B_XFER_TAIL);
-                } else if (r.layer == s.layer_head) {
-                    // Relays produced by the tail (e.g. carry to the next layer)
-                    // trigger when the tail portion flushes; relays produced by
-                    // the head (including CLOSURE inputs) only when the head
-                    // flushes.
-                    const bool src_tail = relay_src_in_set(r.src, s.tail_nodes);
-                    if (s.seg_has_tail && r.stage == ROUTE_B_XFER_LAYER_FRONT && src_tail) match = true;
-                    if (s.seg_has_head && (r.stage == ROUTE_B_XFER_LAYER_FRONT || r.stage == ROUTE_B_XFER_CLOSURE) && !src_tail) match = true;
+                if (r.layer != s.layer) continue;
+                if (s.incoming) {
+                    if (std::strcmp(s.stage, "head") == 0 && (r.stage == ROUTE_B_XFER_TAIL || r.stage == ROUTE_B_XFER_CLOSURE)) continue;
+                    if (std::strcmp(s.stage, "tail") == 0 && r.stage != ROUTE_B_XFER_TAIL) continue;
+                } else {
+                    if (std::strcmp(s.stage, "head") == 0 && r.stage == ROUTE_B_XFER_TAIL) continue;
+                    if (std::strcmp(s.stage, "tail") == 0 && r.stage != ROUTE_B_XFER_TAIL) continue;
                 }
             }
-            if (!match) continue;
-        } else {
-            if (r.layer != s.layer) continue;
+
+            const ggml_tensor * match_t = s.incoming ? r.dst : r.src;
+            const char * d = route_b_node_device(match_t);
+            const std::string key = d ? d : "";
+            if (key != s.dev) continue;
+
+            if (s.graph_nodes && relay_src_in_set(r.src, s.graph_nodes)) continue;
             if (s.incoming) {
-                if (std::strcmp(s.stage, "head") == 0 && (r.stage == ROUTE_B_XFER_TAIL || r.stage == ROUTE_B_XFER_CLOSURE)) continue;
-                if (std::strcmp(s.stage, "tail") == 0 && r.stage != ROUTE_B_XFER_TAIL) continue;
-            } else {
-                if (std::strcmp(s.stage, "head") == 0 && r.stage == ROUTE_B_XFER_TAIL) continue;
-                if (std::strcmp(s.stage, "tail") == 0 && r.stage != ROUTE_B_XFER_TAIL) continue;
+                const char * sd = route_b_node_device(r.src);
+                const std::string src_key = sd ? sd : "";
+                if (s.flushed_devs && s.flushed_devs->count(src_key)) continue;
             }
+
+            batch.push_back(&r);
+            executed.insert(&r);
         }
-
-        const ggml_tensor * match_t = s.incoming ? r.dst : r.src;
-        const char * d = route_b_node_device(match_t);
-        const std::string key = d ? d : "";
-        if (key != s.dev) continue;
-
-        if (s.graph_nodes && relay_src_in_set(r.src, s.graph_nodes)) continue;
-        if (s.incoming) {
-            const char * sd = route_b_node_device(r.src);
-            const std::string src_key = sd ? sd : "";
-            if (s.flushed_devs && s.flushed_devs->count(src_key)) continue;
-        }
-
-        batch.push_back(&r);
-        executed.insert(&r);
+    };
+    scan_list(route_b_relays_for_layer(s.layer));
+    if (s.layer_head >= 0 && s.layer_head != s.layer) {
+        scan_list(route_b_relays_for_layer(s.layer_head));
     }
     return batch;
 }
@@ -1588,6 +1623,11 @@ struct device_target_t {
     ggml_tensor *          acc_cur = nullptr;        // latest chained view of acc for SET_ROWS / ADD_INPLACE
     bool                   moe_out_same_dev = false; // moe_out buffer is resident on this device
     bool                   supports_set_rows = false; // backend supports GGML_OP_SET_ROWS (F32 + I32)
+    uint8_t *              stage_host_buf         = nullptr; // pinned host staging mirror (g_pinned_h2d)
+    size_t                 stage_host_cap         = 0;
+    size_t                 stage_host_dirty_begin = 0;
+    size_t                 stage_host_dirty_end   = 0;
+    bool                   stage_can_async        = false;
 };
 
 struct chain_ctx_t {
@@ -1708,6 +1748,7 @@ struct bucket_build_t {
     const mix_round_t *        r = nullptr;
     uint32_t *                 t_round = nullptr;   // scratch slice (n_active)
     const uint32_t *           order   = nullptr;   // scatter_plan tight order
+    const expert_scheduler::subpool_t * round_sp = nullptr; // owning subpool for this round
     // fixed-size per-round dedup tables (closure <= ~20 nodes, gathers <= ~4);
     // replaces the former unordered_maps (no per-round allocation).
     static constexpr int MAX_TWIN = 64, MAX_GATHER = 16;
@@ -1819,6 +1860,31 @@ static ggml_tensor * bucket_ref_leaf(chain_ctx_t & c, enum ggml_type type,
     return l;
 }
 
+// Coalesce buffered control-plane stage uploads into one async H2D transfer
+// right before graph submission (or before an intervening sync/D2D copy).
+static void flush_stage_host(device_target_t * dev) {
+    if (!dev || !dev->be || !dev->stage || !dev->stage_host_buf ||
+        dev->stage_host_dirty_end <= dev->stage_host_dirty_begin) {
+        return;
+    }
+    const size_t begin  = dev->stage_host_dirty_begin;
+    const size_t nbytes = dev->stage_host_dirty_end - begin;
+    ggml_tensor slice{};
+    slice.type   = GGML_TYPE_I8;
+    slice.ne[0]  = static_cast<int64_t>(nbytes);
+    slice.ne[1]  = 1;
+    slice.ne[2]  = 1;
+    slice.ne[3]  = 1;
+    slice.nb[0]  = 1;
+    slice.nb[1]  = nbytes;
+    slice.nb[2]  = nbytes;
+    slice.nb[3]  = nbytes;
+    slice.buffer = dev->stage;
+    slice.data   = stmoe_buffer_offset(dev->stage, begin);
+    ggml_backend_tensor_set_async(dev->be, &slice, dev->stage_host_buf + begin, 0, nbytes);
+    dev->stage_host_dirty_begin = dev->stage_host_dirty_end = dev->stage_used;
+}
+
 // Leaf over host source data: CPU references it in place; device uploads it to
 // the target staging buffer and binds the device tensor.
 static ggml_tensor * bucket_upload_leaf(chain_ctx_t & c, enum ggml_type type,
@@ -1838,9 +1904,19 @@ static ggml_tensor * bucket_upload_leaf(chain_ctx_t & c, enum ggml_type type,
         c.dev->stage_used = off + bytes;
         l->buffer = c.dev->stage;
         l->data   = stmoe_buffer_offset(c.dev->stage, off);
-        // Backend-agnostic upload into the stage buffer (iron rule). The fake
-        // base pointer makes the stage buffer's set_tensor resolve `off`.
-        tensor_write_host(l, host_data, 0, bytes);
+        if (c.dev->stage_can_async && c.dev->stage_host_buf && off + bytes <= c.dev->stage_host_cap) {
+            if (c.dev->stage_host_dirty_end <= c.dev->stage_host_dirty_begin) {
+                c.dev->stage_host_dirty_begin = off;
+            }
+            std::memcpy(c.dev->stage_host_buf + off, host_data, bytes);
+            c.dev->stage_host_dirty_end = std::max(c.dev->stage_host_dirty_end, off + bytes);
+        } else {
+            flush_stage_host(c.dev);
+            // Backend-agnostic upload into the stage buffer (iron rule). The fake
+            // base pointer makes the stage buffer's set_tensor resolve `off`.
+            tensor_write_host(l, host_data, 0, bytes);
+            c.dev->stage_host_dirty_begin = c.dev->stage_host_dirty_end = c.dev->stage_used;
+        }
     } else {
         l->data = const_cast<void *>(host_data);
     }
@@ -1890,13 +1966,28 @@ static ggml_tensor * bucket_source_leaf(chain_ctx_t & c, const ggml_tensor * src
         l->buffer = c.dev->stage;
         l->data   = stmoe_buffer_offset(c.dev->stage, off);
         if (src_host && src->data) {
-            tensor_write_host(l, src->data, 0, bytes);
+            const void * src_host_ptr = src->data;
+            if (c.dev->stage_can_async && c.dev->stage_host_buf && off + bytes <= c.dev->stage_host_cap) {
+                if (c.dev->stage_host_dirty_end <= c.dev->stage_host_dirty_begin) {
+                    c.dev->stage_host_dirty_begin = off;
+                }
+                std::memcpy(c.dev->stage_host_buf + off, src_host_ptr, bytes);
+                c.dev->stage_host_dirty_end = std::max(c.dev->stage_host_dirty_end, off + bytes);
+            } else {
+                flush_stage_host(c.dev);
+                tensor_write_host(l, src_host_ptr, 0, bytes);
+                c.dev->stage_host_dirty_begin = c.dev->stage_host_dirty_end = c.dev->stage_used;
+            }
         } else if (tensor_resolve_buffer(src)) {
+            flush_stage_host(c.dev);
             copy_tensor_d2d(src, l);
+            c.dev->stage_host_dirty_begin = c.dev->stage_host_dirty_end = c.dev->stage_used;
         } else {
+            flush_stage_host(c.dev);
             std::vector<uint8_t> tmp(bytes);
             tensor_read_host(src, tmp.data(), 0, bytes);
             tensor_write_host(l, tmp.data(), 0, bytes);
+            c.dev->stage_host_dirty_begin = c.dev->stage_host_dirty_end = c.dev->stage_used;
         }
     } else if (src_host) {
         l->data = const_cast<void *>(src->data);
@@ -2164,10 +2255,13 @@ static ggml_tensor * append_mm_bucket(bucket_build_t & b, ggml_tensor * nd) {
     if (gidx == static_cast<uint32_t>(-1)) return nullptr;
 
     // slot-local ids for the bucket rows (all tokens): reuse pool-region index.
-    const int32_t se0 = (int32_t) b.ids_exp[0];
-    const int32_t slot0 = pin_slot(*c.pins, pn.layer, (uint32_t) se0);
-    if (slot0 < 0) return nullptr;
-    const expert_scheduler::subpool_t * sp = c.sched->subpool_of_slot(slot0);
+    const expert_scheduler::subpool_t * sp = b.round_sp;
+    if (!sp) {
+        const int32_t se0 = (int32_t) b.ids_exp[0];
+        const int32_t slot0 = pin_slot(*c.pins, pn.layer, (uint32_t) se0);
+        if (slot0 < 0) return nullptr;
+        sp = c.sched->subpool_of_slot(slot0);
+    }
     if (!sp) return nullptr;
     size_t col_off = 0, col_stride = 0; uint32_t col_index = 0;
     if (!c.sched->column_layout(*sp, w->name, col_off, col_stride, col_index)) return nullptr;
@@ -2180,10 +2274,11 @@ static ggml_tensor * append_mm_bucket(bucket_build_t & b, ggml_tensor * nd) {
     ggml_tensor * ids_leaf = bucket_upload_leaf(c, GGML_TYPE_I32, ne_ids, nb_ids,
                                                 b.ids_slot);
 
+    const uint32_t sp_stride_slots = sp->n_slots + sp->n_scratch;
     ggml_tensor * w3d = ggml_new_tensor_3d(c.ctx, w->type, w->ne[0], w->ne[1], 1);
-    w3d->ne[2] = static_cast<int32_t>(sp->n_slots);
+    w3d->ne[2] = static_cast<int32_t>(sp_stride_slots);
     w3d->nb[2] = col_stride;
-    w3d->nb[3] = col_stride * sp->n_slots;
+    w3d->nb[3] = col_stride * sp_stride_slots;
     if (c.dev) {
         ggml_backend_buffer_t wbuf = reinterpret_cast<ggml_backend_buffer_t>(sp->dev_buf);
         w3d->buffer = wbuf;
@@ -2372,9 +2467,15 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     // Multi-region device pools (e.g. Vulkan >2 GB split into 2+ vk::DeviceMemory
     // subpools) must not mix experts from different subpool buffers in one
     // MUL_MAT_ID round because w3d binds a single sp->dev_buf.
-    std::vector<int32_t> expert_pool(n_expert, -1);
-    std::vector<int32_t> expert_bucket(n_expert, -1);
-    std::vector<std::pair<uint32_t, const expert_scheduler::subpool_t *>> buckets;
+    static thread_local std::vector<int32_t> tl_expert_pool;
+    static thread_local std::vector<int32_t> tl_expert_bucket;
+    static thread_local std::vector<std::pair<uint32_t, const expert_scheduler::subpool_t *>> tl_buckets;
+    auto & expert_pool   = tl_expert_pool;
+    auto & expert_bucket = tl_expert_bucket;
+    auto & buckets       = tl_buckets;
+    expert_pool.assign(n_expert, -1);
+    expert_bucket.assign(n_expert, -1);
+    buckets.clear();
     for (const auto & h : pins) {
         if (h.expert >= n_expert) continue;
         expert_pool[h.expert] = (int32_t) h.pool;
@@ -2391,6 +2492,140 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             buckets.push_back({ h.pool, sp });
         }
         expert_bucket[h.expert] = bid;
+    }
+
+    // Phase 2 (Decode-Time Tail Scratch-Slot DMA, docs/DECODE_SCRATCH_SLOT_DMA.md):
+    // When a small batch (n_t <= 8) hits one primary GPU subpool with 1..n_scratch
+    // RAM misses, copy those RAM experts asynchronously into tail slots [n_slots,
+    // n_slots + n_scratch) via ggml_backend_tensor_set_async so the whole layer
+    // stays single_dev_target == true and preserves Tier-2 [MoE(L) + Tail(L)] fusion.
+    struct scratch_guard_t {
+        std::atomic<bool> * busy   = nullptr;
+        ggml_backend_t      be     = nullptr;
+        bool                synced = false;
+        ~scratch_guard_t() {
+            if (busy) {
+                if (!synced && be) ggml_backend_synchronize(be);
+                busy->store(false, std::memory_order_release);
+            }
+        }
+    } scratch_guard;
+    bool use_scratch_dma = false;
+    const expert_scheduler::subpool_t * scratch_target_sp = nullptr;
+    static thread_local std::vector<int32_t> tl_scratch_local_slot;
+    struct scratch_miss_t {
+        uint32_t                           expert;
+        int32_t                            ram_slot;
+        const expert_scheduler::subpool_t * ram_sp;
+        uint32_t                           tok_hits;
+    };
+    static thread_local std::vector<scratch_miss_t> tl_ram_misses;
+    static thread_local std::vector<uint32_t>       tl_exp_tok_hits;
+    static thread_local std::vector<int32_t>        tl_pin_ram_slot;
+#ifdef STREAM_MOE_TEMP
+    const bool scratch_force_cpu_dev  = std::getenv("STREAM_MOE_TMP_FORCE_CPU") != nullptr;
+    const bool scratch_test_split_env = std::getenv("STREAM_MOE_TMP_BUCKET_ROUNDS") != nullptr;
+#else
+    const bool scratch_force_cpu_dev  = false;
+    const bool scratch_test_split_env = false;
+#endif
+    if (n_t <= 8u && !scratch_force_cpu_dev && !scratch_test_split_env) {
+        int32_t target_bid = -1;
+        uint32_t target_pool = 0;
+        const expert_scheduler::subpool_t * target_sp = nullptr;
+        bool has_ram_bucket = false;
+        bool multi_dev_buckets = false;
+        for (size_t bi = 0; bi < buckets.size(); ++bi) {
+            if (buckets[bi].first == 0) {
+                has_ram_bucket = true;
+            } else {
+                if (target_bid >= 0) { multi_dev_buckets = true; break; }
+                target_bid  = static_cast<int32_t>(bi);
+                target_pool = buckets[bi].first;
+                target_sp   = buckets[bi].second;
+            }
+        }
+        if (has_ram_bucket && !multi_dev_buckets && target_bid >= 0 &&
+            target_sp && target_sp->n_scratch > 0 && target_sp->scratch_busy && target_sp->dev_buf) {
+            device_exec_ctx_t * target_dv = stream_moe_backend_device_exec(target_pool);
+            ggml_backend_buffer_t dst_buf = reinterpret_cast<ggml_backend_buffer_t>(target_sp->dev_buf);
+            if (target_dv && target_dv->be &&
+                ggml_backend_buffer_get_type(dst_buf) == ggml_backend_get_default_buffer_type(target_dv->be)) {
+                tl_exp_tok_hits.assign(n_expert, 0u);
+                for (size_t q = 0; q < (size_t) n_k * n_t; ++q) {
+                    const int32_t e = ids_compact[q];
+                    if (e >= 0 && e < static_cast<int32_t>(n_expert)) {
+                        ++tl_exp_tok_hits[static_cast<size_t>(e)];
+                    }
+                }
+                tl_pin_ram_slot.assign(n_expert, -1);
+                for (const auto & h : pins) {
+                    if (h.pinned && h.pool == 0 && h.layer == static_cast<uint32_t>(layer) && h.expert < n_expert) {
+                        tl_pin_ram_slot[h.expert] = h.slot;
+                    }
+                }
+                tl_ram_misses.clear();
+                bool cols_ok = true;
+                double total_miss_hits = 0.0;
+                for (uint32_t e = 0; e < n_expert; ++e) {
+                    if (tl_exp_tok_hits[e] == 0 || expert_pool[e] != 0) continue;
+                    const int32_t rslot = tl_pin_ram_slot[e];
+                    const expert_scheduler::subpool_t * rsp = (rslot >= 0) ? sched.subpool_of_slot(rslot) : nullptr;
+                    if (!rsp || !rsp->base || rsp->cols.size() != target_sp->cols.size()) {
+                        cols_ok = false; break;
+                    }
+                    for (size_t ci = 0; ci < target_sp->cols.size(); ++ci) {
+                        if (rsp->cols[ci].stride != target_sp->cols[ci].stride) {
+                            cols_ok = false; break;
+                        }
+                    }
+                    if (!cols_ok) break;
+                    tl_ram_misses.push_back({ e, rslot, rsp, tl_exp_tok_hits[e] });
+                    total_miss_hits += static_cast<double>(tl_exp_tok_hits[e]);
+                }
+                if (cols_ok && !tl_ram_misses.empty() && tl_ram_misses.size() <= target_sp->n_scratch) {
+                    const char * bname = ggml_backend_name(target_dv->be);
+                    if (bname && bname[0] != '\0') sched.register_pool_device_name(target_pool, bname);
+                    const double avg_tok_per_miss = total_miss_hits / static_cast<double>(tl_ram_misses.size());
+                    if (sched.should_use_decode_scratch_dma(target_pool, static_cast<uint32_t>(layer),
+                            static_cast<uint32_t>(tl_ram_misses.size()), avg_tok_per_miss) &&
+                        !target_sp->scratch_busy->exchange(true, std::memory_order_acquire)) {
+                        scratch_guard.busy   = target_sp->scratch_busy.get();
+                        scratch_guard.be     = target_dv->be;
+                        scratch_guard.synced = false;
+                        use_scratch_dma      = true;
+                        scratch_target_sp    = target_sp;
+                        tl_scratch_local_slot.assign(n_expert, -1);
+                        for (size_t j = 0; j < tl_ram_misses.size(); ++j) {
+                            const auto & m = tl_ram_misses[j];
+                            const uint32_t local_slot = target_sp->n_slots + static_cast<uint32_t>(j);
+                            tl_scratch_local_slot[m.expert] = static_cast<int32_t>(local_slot);
+                            expert_pool[m.expert]   = static_cast<int32_t>(target_pool);
+                            expert_bucket[m.expert] = target_bid;
+                            for (size_t ci = 0; ci < target_sp->cols.size(); ++ci) {
+                                const auto & dst_col = target_sp->cols[ci];
+                                const auto & src_col = m.ram_sp->cols[ci];
+                                const size_t dst_off = dst_col.off + static_cast<size_t>(local_slot) * dst_col.stride;
+                                const uint8_t * src_ptr = m.ram_sp->col_slice(src_col, static_cast<uint32_t>(m.ram_slot));
+                                ggml_tensor dst_slice{};
+                                dst_slice.type   = GGML_TYPE_I8;
+                                dst_slice.ne[0]  = static_cast<int64_t>(dst_col.stride);
+                                dst_slice.ne[1]  = 1;
+                                dst_slice.ne[2]  = 1;
+                                dst_slice.ne[3]  = 1;
+                                dst_slice.nb[0]  = 1;
+                                dst_slice.nb[1]  = dst_col.stride;
+                                dst_slice.nb[2]  = dst_col.stride;
+                                dst_slice.nb[3]  = dst_col.stride;
+                                dst_slice.buffer = dst_buf;
+                                dst_slice.data   = stmoe_buffer_offset(dst_buf, dst_off);
+                                ggml_backend_tensor_set_async(target_dv->be, &dst_slice, src_ptr, 0, dst_col.stride);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     const uint32_t n_buckets = buckets.empty() ? n_pools : (uint32_t) buckets.size();
 
@@ -2917,7 +3152,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
 
         device_exec_ctx_t * dv = stream_moe_backend_device_exec(t.pool);
         const size_t base = ex->layout_ok ? ((ex->result_bytes + 127u) & ~size_t(127u)) : 0;
-        const size_t moe_arena_bytes = base + acc_bytes + pool_bump[t.pool];
+        const size_t acc_reserve = direct_out ? 0 : acc_bytes;
+        const size_t moe_arena_bytes = base + acc_reserve + pool_bump[t.pool];
 
         // 3-in-1 shared device scratch arena: if the active route_b_chain plan's
         // within-layer scratch window has enough unused dead tail after layer L's
@@ -2940,7 +3176,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             t.arena          = rb_buf;
             t.arena_base_off = safe_tail_off;
             t.acc_off        = safe_tail_off + base;
-            t.arena_used     = safe_tail_off + base + acc_bytes;
+            t.arena_used     = safe_tail_off + base + acc_reserve;
             t.arena_size     = rb_off_scratch + rb_scratch_size;
             t.arena_map      = static_cast<uint8_t *>(stmoe_dev_buffer_host_ptr(rb_buf));
         } else {
@@ -2951,31 +3187,54 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             t.arena          = dv->arena;
             t.arena_base_off = 0;
             t.acc_off        = base;
-            t.arena_used     = base + acc_bytes;
+            t.arena_used     = base + acc_reserve;
             t.arena_size     = dv->arena ? ggml_backend_buffer_get_size(dv->arena) : 0;
             t.arena_map      = dv->arena_map;
         }
         t.stage      = dv->stage;
         t.stage_map  = dv->stage_map;
         t.stage_size = dv->stage ? ggml_backend_buffer_get_size(dv->stage) : 0;
+        t.stage_can_async = (t.stage != nullptr && t.be != nullptr &&
+                             ggml_backend_buffer_get_type(t.stage) == ggml_backend_get_default_buffer_type(t.be));
+        if (t.stage_can_async) {
+            static constexpr size_t kAsyncStageCap = 4u * 1024u * 1024u;
+            void * hp = g_pinned_h2d.ensure(ggml_backend_get_device(t.be), kAsyncStageCap);
+            t.stage_host_buf = static_cast<uint8_t *>(hp);
+            t.stage_host_cap = hp ? kAsyncStageCap : 0;
+            t.stage_host_dirty_begin = 0;
+            t.stage_host_dirty_end   = 0;
+        }
         t.gf = ggml_new_graph_custom(ctx, (n_t <= 8) ? 512 : 4096, false);
-        t.acc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, n_t);
-        t.acc->nb[0] = 4; t.acc->nb[1] = (size_t) d_out * 4;
-        const bool moe_out_contiguous = moe_out && moe_out->data &&
-            moe_out->nb[0] == sizeof(float) && moe_out->nb[1] == (size_t) d_out * sizeof(float);
-        if (!direct_out && single_dev_target && moe_out_same_dev && moe_out_contiguous) {
-            t.acc->buffer = moe_out->buffer;
-            t.acc->data   = moe_out->data;
+        if (direct_out) {
+            t.acc     = nullptr;
+            t.acc_cur = nullptr;
         } else {
-            t.acc->buffer = t.arena;
-            t.acc->data   = stmoe_buffer_offset(t.arena, t.acc_off);
+            t.acc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, n_t);
+            t.acc->nb[0] = 4; t.acc->nb[1] = (size_t) d_out * 4;
+            const bool moe_out_contiguous = moe_out && moe_out->data &&
+                moe_out->nb[0] == sizeof(float) && moe_out->nb[1] == (size_t) d_out * sizeof(float);
+            if (single_dev_target && moe_out_same_dev && moe_out_contiguous) {
+                t.acc->buffer = moe_out->buffer;
+                t.acc->data   = moe_out->data;
+            } else {
+                t.acc->buffer = t.arena;
+                t.acc->data   = stmoe_buffer_offset(t.arena, t.acc_off);
+            }
+            if (t.arena_map && t.acc->buffer == t.arena) {
+                std::memset(t.arena_map + t.acc_off, 0, acc_bytes);
+            } else if (acc_bytes <= 256u * 1024u && t.be && t.acc->buffer &&
+                       ggml_backend_buffer_get_type(t.acc->buffer) == ggml_backend_get_default_buffer_type(t.be)) {
+                const void * zptr = g_pinned_zero.get(ggml_backend_get_device(t.be), acc_bytes);
+                if (zptr) {
+                    ggml_backend_tensor_set_async(t.be, t.acc, zptr, 0, acc_bytes);
+                } else {
+                    ggml_backend_tensor_memset(t.acc, 0, 0, acc_bytes);
+                }
+            } else {
+                ggml_backend_tensor_memset(t.acc, 0, 0, acc_bytes);
+            }
+            t.acc_cur = t.acc;
         }
-        if (t.arena_map && t.acc->buffer == t.arena) {
-            std::memset(t.arena_map + t.acc_off, 0, acc_bytes);
-        } else {
-            ggml_backend_tensor_memset(t.acc, 0, 0, acc_bytes);
-        }
-        t.acc_cur = t.acc;
     }
 
     if (!direct_out && !single_dev_target) {
@@ -3039,11 +3298,13 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
 #ifdef STREAM_MOE_TEMP
     static tmr_acc_t g_rounds_dec{ "chain_rounds_dec" }, g_rounds_pre{ "chain_rounds_pre" },
                       g_tail_dec{ "chain_tail_dec" }, g_tail_pre{ "chain_tail_pre" };
-    tmr_acc_t & _rt = (n_t == 1) ? g_rounds_dec : g_rounds_pre;
-    tmr_acc_t & _tt = (n_t == 1) ? g_tail_dec : g_tail_pre;
+    tmr_acc_t & _rt = (n_t >= 1 && n_t <= 8) ? g_rounds_dec : g_rounds_pre;
+    tmr_acc_t & _tt = (n_t >= 1 && n_t <= 8) ? g_tail_dec : g_tail_pre;
     auto _ch_t0 = std::chrono::steady_clock::now();
 #endif
-    std::vector<int32_t> slot_by_exp(n_expert, -1);
+    static thread_local std::vector<int32_t> tl_slot_by_exp;
+    auto & slot_by_exp = tl_slot_by_exp;
+    slot_by_exp.assign(n_expert, -1);
     for (const auto & h : pins) {
         if (h.pinned && h.layer == static_cast<uint32_t>(layer) && h.expert < n_expert) {
             slot_by_exp[h.expert] = h.slot;
@@ -3054,8 +3315,9 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         const int32_t * t_sorted;
         uint32_t        n_active;
     };
-    std::vector<cpu_scatter_entry_t> cpu_scatters;
-    cpu_scatters.reserve(n_rounds);
+    static thread_local std::vector<cpu_scatter_entry_t> tl_cpu_scatters;
+    auto & cpu_scatters = tl_cpu_scatters;
+    cpu_scatters.clear();
 
     ggml_tensor * cpu_result = nullptr;
     for (uint32_t ri = 0; ri < n_rounds; ++ri) {
@@ -3133,6 +3395,18 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     continue;
                 }
                 if (e < 0 || e >= static_cast<int32_t>(n_expert)) { ok = false; break; }
+                if (use_scratch_dma && dt != nullptr && tl_scratch_local_slot[static_cast<size_t>(e)] >= 0) {
+                    const expert_scheduler::subpool_t * osp = scratch_target_sp;
+                    if (!osp) { ok = false; break; }
+                    if (!round_sp) round_sp = osp;
+                    else if (osp != round_sp) {
+                        LOG_ERROR("stream_moe: mixed subpool in round L" << layer);
+                        ok = false; break;
+                    }
+                    b.ids_exp[idx]  = e;
+                    b.ids_slot[idx] = tl_scratch_local_slot[static_cast<size_t>(e)];
+                    continue;
+                }
                 const int32_t slot = slot_by_exp[static_cast<size_t>(e)];
                 if (slot < 0) { ok = false; break; }
                 const expert_scheduler::subpool_t * osp = c.sched->subpool_of_slot(slot);
@@ -3154,6 +3428,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         }
 #endif
         b.clear_round();
+        b.round_sp = round_sp;
         b.n_arena = 0; b.n_heap = 0;
         ggml_tensor * last = append_bucket_chain_compact(b);
         if (!last) { LOG_ERROR("stream_moe: chain_buckets append failed L" << layer); return GGML_STATUS_FAILED; }
@@ -3313,8 +3588,12 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         }
 
         if (can_fuse_tail) {
-            std::unordered_set<const ggml_tensor*> fused_tail_nodes;
-            std::unordered_set<const ggml_tensor*> fused_graph_nodes;
+            static thread_local std::unordered_set<const ggml_tensor*> tl_fused_tail_nodes;
+            static thread_local std::unordered_set<const ggml_tensor*> tl_fused_graph_nodes;
+            auto & fused_tail_nodes  = tl_fused_tail_nodes;
+            auto & fused_graph_nodes = tl_fused_graph_nodes;
+            fused_tail_nodes.clear();
+            fused_graph_nodes.clear();
             for (const auto * nd : plan_tail->tail) {
                 if (!nd) continue;
                 fused_tail_nodes.insert(nd);
@@ -3509,10 +3788,12 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             const char * bname = ggml_backend_name(t.be);
             if (bname && bname[0] != '\0') c.sched->register_pool_device_name(t.pool, bname);
         }
+        flush_stage_host(&t);
         hw_dev_submit_t0[t.pool] = std::chrono::steady_clock::now();
         for (int si = 0; si < submit_n; ++si) {
             if (ggml_backend_graph_compute_async(t.be, t.gf) != GGML_STATUS_SUCCESS) {
                 LOG_ERROR("stream_moe: device graph submit failed pool " << t.pool);
+                if (t.be) ggml_backend_synchronize(t.be);
                 return GGML_STATUS_FAILED;
             }
         }
@@ -3528,9 +3809,12 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 const bool is_comp = (it_hit->second >= 16.0 && avg_tok > 4.0);
                 if (c.sched->should_probe_device_compute(t.pool, is_comp)) {
                     ggml_backend_synchronize(t.be);
+                    if (t.be == scratch_guard.be) scratch_guard.synced = true;
                     const double exact_ns = std::chrono::duration<double, std::nano>(
                         std::chrono::steady_clock::now() - hw_dev_submit_t0[t.pool]).count();
-                    c.sched->record_compute_sample(t.pool, exact_ns, dev_n_exp, it_hit->second, layer, false);
+                    if (!use_scratch_dma) {
+                        c.sched->record_compute_sample(t.pool, exact_ns, dev_n_exp, it_hit->second, layer, false);
+                    }
                     hw_dev_probed[t.pool] = true;
                 }
             }
@@ -3608,7 +3892,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         const auto hw_sync_t0 = std::chrono::steady_clock::now();
         if (!can_async_gpu_fold) {
             ggml_backend_synchronize(t.be);
-            if (c.sched && hw_total_tok_hits > 0.0 && !hw_dev_probed[t.pool]) {
+            if (t.be == scratch_guard.be) scratch_guard.synced = true;
+            if (!use_scratch_dma && c.sched && hw_total_tok_hits > 0.0 && !hw_dev_probed[t.pool]) {
                 const auto hw_sync_t1 = std::chrono::steady_clock::now();
                 auto it_sub = hw_dev_submit_t0.find(t.pool);
                 auto it_hit = hw_dev_tok_hits.find(t.pool);
@@ -3694,7 +3979,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     return fst;
                 }
                 ggml_backend_synchronize(t.be);
-                if (c.sched && hw_total_tok_hits > 0.0 && !hw_dev_probed[t.pool]) {
+                if (t.be == scratch_guard.be) scratch_guard.synced = true;
+                if (!use_scratch_dma && c.sched && hw_total_tok_hits > 0.0 && !hw_dev_probed[t.pool]) {
                     const auto hw_sync_t1 = std::chrono::steady_clock::now();
                     auto it_sub = hw_dev_submit_t0.find(t.pool);
                     auto it_hit = hw_dev_tok_hits.find(t.pool);
@@ -4265,7 +4551,7 @@ static enum ggml_status exec_dense_head(int32_t layer, ggml_context * ctx,
                                         std::unordered_set<const route_b_relay_t *> & executed_relays) {
 #ifdef STREAM_MOE_TEMP
     static tmr_acc_t g_head_dec{ "head_dec" }, g_head_pre{ "head_pre" };
-    tmr_scope_guard_t _hguard{ (g_ubatch_nt == 1) ? g_head_dec : g_head_pre };
+    tmr_scope_guard_t _hguard{ (g_ubatch_nt >= 1 && g_ubatch_nt <= 8) ? g_head_dec : g_head_pre };
 #endif
     const moe_layer_exec_t * ex = moe_chain_layer_exec(layer);
 #ifdef STREAM_MOE_TEMP
@@ -4382,9 +4668,9 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
     static tmr_acc_t g_burst_dec{ "burst_dec" }, g_burst_pre{ "burst_pre" },
                       g_pin_dec{ "pin_dec" }, g_pin_pre{ "pin_pre" },
                       g_unpin_dec{ "unpin_dec" }, g_unpin_pre{ "unpin_pre" };
-    tmr_acc_t & _bt = (_n_t == 1) ? g_burst_dec : g_burst_pre;
-    tmr_acc_t & _pt = (_n_t == 1) ? g_pin_dec : g_pin_pre;
-    tmr_acc_t & _ut = (_n_t == 1) ? g_unpin_dec : g_unpin_pre;
+    tmr_acc_t & _bt = (_n_t >= 1 && _n_t <= 8) ? g_burst_dec : g_burst_pre;
+    tmr_acc_t & _pt = (_n_t >= 1 && _n_t <= 8) ? g_pin_dec : g_pin_pre;
+    tmr_acc_t & _ut = (_n_t >= 1 && _n_t <= 8) ? g_unpin_dec : g_unpin_pre;
     auto _burst_t0 = std::chrono::steady_clock::now();
     struct _burst_guard_t { tmr_acc_t & a; std::chrono::steady_clock::time_point t0;
         _burst_guard_t(tmr_acc_t & a_, std::chrono::steady_clock::time_point t0_) : a(a_), t0(t0_) {}
@@ -4589,7 +4875,7 @@ static enum ggml_status exec_fused_tail_and_head(int32_t layer_tail, int32_t lay
                                                  std::unordered_set<const route_b_relay_t *> & executed_relays) {
 #ifdef STREAM_MOE_TEMP
     static tmr_acc_t g_fth_dec{ "fused_tail_head_dec" }, g_fth_pre{ "fused_tail_head_pre" };
-    tmr_scope_guard_t _fguard{ (g_ubatch_nt == 1) ? g_fth_dec : g_fth_pre };
+    tmr_scope_guard_t _fguard{ (g_ubatch_nt >= 1 && g_ubatch_nt <= 8) ? g_fth_dec : g_fth_pre };
 #endif
     // 1. Pre-tail: copy closure-produced tensors (e.g. moe_out) to the tail's device.
     // Match against ex_tail->compute explicitly (not just src_key == closure_dev),
@@ -4599,8 +4885,10 @@ static enum ggml_status exec_fused_tail_and_head(int32_t layer_tail, int32_t lay
         const moe_layer_exec_t * ex_tail = moe_chain_layer_exec(layer_tail);
         std::vector<const route_b_relay_t *> batch;
         if (ex_tail && !ex_tail->compute.empty()) {
-            for (const auto & r : route_b_relays()) {
-                if (r.layer != layer_tail || !r.src || !r.dst) continue;
+            for (const route_b_relay_t * rp : route_b_relays_for_layer(layer_tail)) {
+                if (!rp) continue;
+                const auto & r = *rp;
+                if (!r.src || !r.dst) continue;
                 if (executed_relays.count(&r)) continue;
                 if (r.stage != ROUTE_B_XFER_TAIL) continue;
                 if (std::find(ex_tail->compute.begin(), ex_tail->compute.end(), r.src) == ex_tail->compute.end()) continue;
@@ -4652,7 +4940,7 @@ static enum ggml_status exec_dense_tail(int32_t layer, ggml_context * ctx,
                                         std::unordered_set<const route_b_relay_t *> & executed_relays) {
 #ifdef STREAM_MOE_TEMP
     static tmr_acc_t g_tail_dec{ "dense_tail_dec" }, g_tail_pre{ "dense_tail_pre" };
-    tmr_scope_guard_t _tguard{ (g_ubatch_nt == 1) ? g_tail_dec : g_tail_pre };
+    tmr_scope_guard_t _tguard{ (g_ubatch_nt >= 1 && g_ubatch_nt <= 8) ? g_tail_dec : g_tail_pre };
 #endif
     // Pre-tail: copy closure-produced tensors (e.g. moe_out) to the tail's device.
     // Match against ex->compute explicitly so tail-produced tensors on the same
@@ -4662,8 +4950,10 @@ static enum ggml_status exec_dense_tail(int32_t layer, ggml_context * ctx,
         const moe_layer_exec_t * ex = moe_chain_layer_exec(layer);
         std::vector<const route_b_relay_t *> batch;
         if (ex && !ex->compute.empty()) {
-            for (const auto & r : route_b_relays()) {
-                if (r.layer != layer || !r.src || !r.dst) continue;
+            for (const route_b_relay_t * rp : route_b_relays_for_layer(layer)) {
+                if (!rp) continue;
+                const auto & r = *rp;
+                if (!r.src || !r.dst) continue;
                 if (executed_relays.count(&r)) continue;
                 if (r.stage != ROUTE_B_XFER_TAIL) continue;
                 if (std::find(ex->compute.begin(), ex->compute.end(), r.src) == ex->compute.end()) continue;
@@ -4733,7 +5023,7 @@ enum ggml_status moe_exec_mul_mat_id(
     }
     trace_begin_ubatch(g_ubatch_nt);
     static tmr_acc_t g_eval_dec{ "eval_dec" }, g_eval_pre{ "eval_pre" };
-    tmr_scope_guard_t _eguard{ (g_ubatch_nt == 1) ? g_eval_dec : g_eval_pre };
+    tmr_scope_guard_t _eguard{ (g_ubatch_nt >= 1 && g_ubatch_nt <= 8) ? g_eval_dec : g_eval_pre };
 #endif
 #ifdef STREAM_MOE_TEMP
     if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG")) {

@@ -96,6 +96,8 @@ struct route_b_relay_t {
 };
 // All transfers of the current graph build (empty when single-device / CPU-only).
 const std::vector<route_b_relay_t> & route_b_relays();
+// Relays tagged with a specific layer (O(1) lookup, lazily indexed from route_b_relays()).
+const std::vector<const route_b_relay_t *> & route_b_relays_for_layer(int32_t layer);
 
 // True for llama's fused ops (FLASH_ATTN_EXT / LIGHTNING_INDEXER / DSV4_HC_*)
 // whose fusion llama_context::resolve probes against the layer's device.
