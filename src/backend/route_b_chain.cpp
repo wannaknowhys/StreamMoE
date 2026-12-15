@@ -79,6 +79,7 @@ struct route_b_chain_state_t {
     std::map<int, std::vector<ggml_tensor*>> layer_nodes;
     std::map<int, std::vector<ggml_tensor*>> layer_nodes_all;
     std::unordered_map<const ggml_tensor*, int> official_layer;
+    std::unordered_map<const ggml_tensor*, int32_t> use_count;
     std::map<int, moe_layer_plan_t> layer_plan;
 };
 
@@ -238,6 +239,19 @@ void verify_layer_consumers(const ggml_cgraph * gf) {
 void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     if (g_layer_nodes.empty()) return;
     ++g_build_id;
+
+    // Record official whole-graph consumer counts so Route-B subgraphs can seed
+    // visited_hash_set / use_counts for backend fusion passes safely.
+    st().use_count.clear();
+    st().use_count.reserve(static_cast<size_t>(gf->n_nodes) * 2);
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const ggml_tensor * nd = gf->nodes[i];
+        if (!nd) continue;
+        const size_t h = ggml_hash_find(&gf->visited_hash_set, nd);
+        if (h != GGML_HASHSET_FULL && ggml_bitset_get(gf->visited_hash_set.used, h)) {
+            st().use_count[nd] = gf->use_counts[h];
+        }
+    }
 
     // Token count of this build (ids ne[1]) - for the arena-size debug log.
     int64_t n_tok = -1;
@@ -754,6 +768,123 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                     else if (it->second < ep.second) it->second = ep.second;
                 }
             }
+            // Extend input lifetimes across fusible op chains (analogous to upstream
+            // ggml_cuda_fusion_add_alloc_deps) so pack_interval never aliases a
+            // fusion's live input with its fused output (e.g. ssm_conv + silu,
+            // rms_norm + mul [+ add/rope], unary + mul, topk_moe).
+            {
+                auto bump_src_lifetime = [&](const ggml_tensor * node, int end_t) {
+                    if (!node) return;
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        const ggml_tensor * src = node->src[s];
+                        if (!src) continue;
+                        while (src && src->view_src) src = src->view_src;
+                        auto rit = src ? relay_dst_to_src.find(src) : relay_dst_to_src.end();
+                        if (rit != relay_dst_to_src.end()) {
+                            src = rit->second;
+                            while (src && src->view_src) src = src->view_src;
+                        }
+                        if (!src) continue;
+                        auto it = last_etime.find(src);
+                        if (it == last_etime.end() || it->second < end_t) last_etime[src] = end_t;
+                    }
+                };
+                const size_t n_un = unit.nodes.size();
+                auto op_at = [&](size_t idx) -> enum ggml_op {
+                    return (idx < n_un && unit.nodes[idx]) ? unit.nodes[idx]->op : GGML_OP_NONE;
+                };
+                for (size_t ui = 0; ui < n_un; ++ui) {
+                    const ggml_tensor * n0 = unit.nodes[ui];
+                    if (!n0) continue;
+                    size_t fuse_end = ui;
+                    switch (n0->op) {
+                        case GGML_OP_SSM_CONV:
+                            if (op_at(ui + 1) == GGML_OP_UNARY) fuse_end = ui + 1;
+                            else if (op_at(ui + 1) == GGML_OP_ADD && op_at(ui + 2) == GGML_OP_UNARY) fuse_end = ui + 2;
+                            break;
+                        case GGML_OP_RMS_NORM:
+                            if (op_at(ui + 1) == GGML_OP_MUL) {
+                                fuse_end = ui + 1;
+                                if (op_at(ui + 2) == GGML_OP_ADD) fuse_end = ui + 2;
+                                else if (op_at(ui + 2) == GGML_OP_ROPE) {
+                                    fuse_end = ui + 2;
+                                    if (op_at(ui + 3) == GGML_OP_VIEW && op_at(ui + 4) == GGML_OP_SET_ROWS) fuse_end = ui + 4;
+                                }
+                            } else if (op_at(ui + 1) == GGML_OP_SCALE) {
+                                fuse_end = ui + 1;
+                            }
+                            break;
+                        case GGML_OP_NORM:
+                            if (op_at(ui + 1) == GGML_OP_MUL) {
+                                fuse_end = (op_at(ui + 2) == GGML_OP_ADD) ? ui + 2 : ui + 1;
+                            }
+                            break;
+                        case GGML_OP_UNARY:
+                            if (op_at(ui + 1) == GGML_OP_MUL || op_at(ui + 1) == GGML_OP_SQR) {
+                                fuse_end = ui + 1;
+                            } else if (op_at(ui + 1) == GGML_OP_SCALE && op_at(ui + 2) == GGML_OP_DSV4_HC_POST) {
+                                fuse_end = ui + 2;
+                            } else if (op_at(ui + 1) == GGML_OP_RESHAPE || op_at(ui + 1) == GGML_OP_SQRT) {
+                                for (size_t k = ui + 2; k < std::min(n_un, ui + 14); ++k) {
+                                    if (op_at(k) == GGML_OP_GET_ROWS) {
+                                        fuse_end = k;
+                                        if (op_at(k + 1) == GGML_OP_RESHAPE && op_at(k + 2) == GGML_OP_SUM_ROWS &&
+                                            op_at(k + 4) == GGML_OP_DIV && op_at(k + 5) == GGML_OP_RESHAPE) {
+                                            fuse_end = (op_at(k + 6) == GGML_OP_SCALE) ? k + 6 : k + 5;
+                                        } else if (op_at(k + 1) == GGML_OP_SCALE) {
+                                            fuse_end = k + 1;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            break;
+                        case GGML_OP_SOFT_MAX:
+                            if (op_at(ui + 1) == GGML_OP_RESHAPE) {
+                                for (size_t k = ui + 2; k < std::min(n_un, ui + 14); ++k) {
+                                    if (op_at(k) == GGML_OP_GET_ROWS) {
+                                        fuse_end = k;
+                                        if (op_at(k + 1) == GGML_OP_RESHAPE && op_at(k + 2) == GGML_OP_SUM_ROWS &&
+                                            op_at(k + 4) == GGML_OP_DIV && op_at(k + 5) == GGML_OP_RESHAPE) {
+                                            fuse_end = (op_at(k + 6) == GGML_OP_SCALE) ? k + 6 : k + 5;
+                                        } else if (op_at(k + 1) == GGML_OP_SCALE) {
+                                            fuse_end = k + 1;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            break;
+                        case GGML_OP_SCALE:
+                            if (op_at(ui + 1) == GGML_OP_UNARY && op_at(ui + 2) == GGML_OP_SCALE) {
+                                fuse_end = (op_at(ui + 3) == GGML_OP_DSV4_HC_POST) ? ui + 3 : ui + 2;
+                            }
+                            break;
+                        case GGML_OP_ROPE:
+                            if (op_at(ui + 1) == GGML_OP_VIEW && op_at(ui + 2) == GGML_OP_SET_ROWS) {
+                                fuse_end = ui + 2;
+                            }
+                            break;
+                        case GGML_OP_MUL_MAT:
+                        case GGML_OP_MUL_MAT_ID:
+                            if (op_at(ui + 1) == n0->op && op_at(ui + 2) == GGML_OP_GLU) {
+                                fuse_end = ui + 2;
+                            }
+                            break;
+                        default:
+                            break;
+                    }
+                    if (fuse_end > ui) {
+                        auto eit = etime.find(unit.nodes[fuse_end]);
+                        if (eit != etime.end()) {
+                            const int end_t = eit->second;
+                            for (size_t k = ui; k < fuse_end; ++k) {
+                                bump_src_lifetime(unit.nodes[k], end_t);
+                            }
+                        }
+                    }
+                }
+            }
             std::vector<ggml_tensor*> cns;
             std::vector<int> cstart;
             for (ggml_tensor * nd : unit.nodes) {
@@ -1076,6 +1207,19 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             if (t && t->buffer) nd->buffer = t->buffer;
         }
     }
+    // Pin relay producers and prefill-export retained tensors so backend fusion
+    // never elides their materialized outputs as internal subgraph intermediates.
+    {
+        constexpr int32_t kPinnedUseCount = 1 << 20;
+        for (const route_b_relay_t & r : g_relays) {
+            if (r.src) st().use_count[r.src] = kPinnedUseCount;
+        }
+#if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
+        for (const ggml_tensor * t : g_export_retained) {
+            if (t) st().use_count[t] = kPinnedUseCount;
+        }
+#endif
+    }
     // Host plan drives the debug/report paths and the CPU executor.
     region_plan_t & hostp = g_plans[""];
     g_arena = hostp.buf;
@@ -1309,6 +1453,13 @@ bool route_b_in_arena(const void * p) {
 
 int route_b_build_id() { return g_build_id; }
 const void * route_b_active_chain_key() { return g_active_chain_key; }
+
+int32_t route_b_global_use_count(const ggml_tensor * t) {
+    if (!t) return -1;
+    const auto & uc = st().use_count;
+    auto it = uc.find(t);
+    return (it == uc.end()) ? -1 : it->second;
+}
 
 #if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
 void route_b_set_export_retained(const std::vector<const ggml_tensor*> & ts) {

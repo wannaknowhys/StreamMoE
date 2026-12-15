@@ -124,6 +124,10 @@ int route_b_build_id();
 // Active per-context route_b chain state pointer (used to scope executor graph caches).
 const void * route_b_active_chain_key();
 
+// Return the official whole-graph consumer count for a main-graph node recorded
+// during layout_arena (-1 if unknown, or a high sentinel when externally pinned).
+int32_t route_b_global_use_count(const struct ggml_tensor * t);
+
 #if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
 // Prefill export: tensors the export reads after graph compute (via the sched
 // eval callback). Whole-layer ownership reuses arena slots inside a layer, so

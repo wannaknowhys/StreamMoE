@@ -459,6 +459,131 @@ static void live_dump_one(const std::filesystem::path & dir, uint64_t call, size
 }
 #endif
 
+static void fix_view_buffers(ggml_cgraph * gf);
+
+// True when `nd` is a pure alias/view op whose root storage lives on `be`.
+// Keeping device-local view/reshape/transpose/permute nodes in subgraphs preserves
+// upstream op patterns (e.g. topk_moe, rope + view + set_rows) and exact consumer
+// counts while excluding MoE-closure alias views whose root buffer is null or host.
+static bool is_backend_local_alias(const ggml_tensor * nd, ggml_backend_t be) {
+    if (!nd || !nd->data) return false;
+    const ggml_tensor * r = nd;
+    while (r && r->view_src) r = r->view_src;
+    if (!r || !r->data || !r->buffer) return false;
+    if (!be) return true;
+    ggml_backend_dev_t bdev = ggml_backend_get_device(be);
+    if (!bdev) return true;
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(r->buffer);
+    if (!buft) return false;
+    if (ggml_backend_dev_type(bdev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return ggml_backend_buft_is_host(buft);
+    }
+    return ggml_backend_buft_get_device(buft) == bdev;
+}
+
+// Seed ggml visited_hash_set and use_counts for subgraphs assembled without
+// ggml_build_forward_expand so backend fusion passes (ggml_can_fuse*) can match.
+// An official main-graph node keeps its whole-graph consumer count only when
+// every consumer is present in `g`; otherwise it receives a non-matching sentinel
+// so its intermediate buffer is still materialized for external consumers/relays.
+static void seed_fusion_use_counts(ggml_cgraph * g) {
+    if (!g || g->n_nodes <= 0) return;
+    constexpr int32_t kNoFuseUses = 1 << 20;
+    static thread_local std::unordered_map<const ggml_tensor *, int32_t> tl_local;
+    tl_local.clear();
+    if (tl_local.bucket_count() < static_cast<size_t>(g->n_nodes) * 2) {
+        tl_local.reserve(static_cast<size_t>(g->n_nodes) * 2);
+    }
+    for (int i = 0; i < g->n_nodes; ++i) {
+        const ggml_tensor * nd = g->nodes[i];
+        if (!nd) continue;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (const ggml_tensor * src = nd->src[s]) {
+                ++tl_local[src];
+            }
+        }
+    }
+    for (int i = 0; i < g->n_nodes; ++i) {
+        ggml_tensor * nd = g->nodes[i];
+        if (!nd) continue;
+        const int32_t global = route_b_global_use_count(nd);
+        size_t h = ggml_hash_find(&g->visited_hash_set, nd);
+        const bool present = (h != GGML_HASHSET_FULL) && ggml_bitset_get(g->visited_hash_set.used, h);
+        const auto it = tl_local.find(nd);
+        const int32_t local = (it == tl_local.end()) ? 0 : it->second;
+        if (global >= 0) {
+            if (!present) {
+                h = ggml_hash_find_or_insert(&g->visited_hash_set, nd);
+                if (h == GGML_HASHSET_FULL) continue;
+            }
+            g->use_counts[h] = (local == global) ? global : kNoFuseUses;
+        } else if (!present) {
+            h = ggml_hash_find_or_insert(&g->visited_hash_set, nd);
+            if (h == GGML_HASHSET_FULL) continue;
+            g->use_counts[h] = local;
+        }
+    }
+    // Safety net for unfenced backend fusions (e.g. ssm_conv+silu, rms_norm+mul,
+    // norm+mul, unary+mul, softcap in ggml-cuda/fusion.cu) that do not call
+    // ggml_cuda_check_fusion_memory_ranges: if a short-horizon consumer writes
+    // into a byte range overlapping an external input of an earlier node, pin
+    // the intermediate node(s) so fusion is suppressed rather than clobbering.
+    auto tensor_range = [](const ggml_tensor * t, uintptr_t & lo, uintptr_t & hi) -> bool {
+        if (!t || !t->data || !t->buffer) return false;
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        if (!buft) return false;
+        const size_t sz = ggml_backend_buft_get_alloc_size(buft, t);
+        if (sz == 0) return false;
+        lo = reinterpret_cast<uintptr_t>(t->data);
+        hi = lo + sz;
+        return hi > lo;
+    };
+    auto pin_node = [&](const ggml_tensor * t) {
+        if (!t) return;
+        const size_t h = ggml_hash_find(&g->visited_hash_set, t);
+        if (h != GGML_HASHSET_FULL && ggml_bitset_get(g->visited_hash_set.used, h)) {
+            g->use_counts[h] = kNoFuseUses;
+        }
+    };
+    for (int i = 0; i < g->n_nodes; ++i) {
+        const ggml_tensor * n0 = g->nodes[i];
+        if (!n0) continue;
+        if (n0->op != GGML_OP_SSM_CONV && n0->op != GGML_OP_RMS_NORM &&
+            n0->op != GGML_OP_NORM && n0->op != GGML_OP_UNARY && n0->op != GGML_OP_SCALE) {
+            continue;
+        }
+        const int j_max = std::min(g->n_nodes - 1, i + 2);
+        for (int j = i + 1; j <= j_max; ++j) {
+            const ggml_tensor * dst = g->nodes[j];
+            if (!dst || dst->view_src || is_alias_op(dst)) continue;
+            uintptr_t d0 = 0, d1 = 0;
+            if (!tensor_range(dst, d0, d1)) continue;
+            bool overlaps = false;
+            for (int k = i; k < j && !overlaps; ++k) {
+                const ggml_tensor * nk = g->nodes[k];
+                if (!nk) continue;
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    const ggml_tensor * src = nk->src[s];
+                    if (!src || src->op == GGML_OP_NONE) continue;
+                    bool internal = false;
+                    for (int m = i; m < j; ++m) {
+                        if (g->nodes[m] == src) { internal = true; break; }
+                    }
+                    if (internal) continue;
+                    uintptr_t s0 = 0, s1 = 0;
+                    if (tensor_range(src, s0, s1) && d0 < s1 && s0 < d1) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+            }
+            if (overlaps) {
+                for (int k = i; k < j; ++k) pin_node(g->nodes[k]);
+            }
+        }
+    }
+}
+
 static enum ggml_status run_dense_subgraph(ggml_context * ctx, ggml_backend_t backend,
                                            const std::vector<ggml_tensor*> & list,
                                            [[maybe_unused]] int32_t layer, [[maybe_unused]] const char * stage) {
@@ -530,11 +655,17 @@ static enum ggml_status run_dense_subgraph(ggml_context * ctx, ggml_backend_t ba
     if (list.empty()) return GGML_STATUS_SUCCESS;
     std::vector<ggml_tensor*> nodes;
     nodes.reserve(list.size());
+    bool has_compute = false;
     for (ggml_tensor * nd : list) {
-        if (!nd || is_alias_op(nd) || !nd->data) continue;
+        if (!nd || !nd->data || nd->op == GGML_OP_NONE) continue;
+        if (is_alias_op(nd)) {
+            if (!is_backend_local_alias(nd, backend)) continue;
+        } else {
+            has_compute = true;
+        }
         nodes.push_back(nd);
     }
-    if (nodes.empty()) return GGML_STATUS_SUCCESS;
+    if (!has_compute || nodes.empty()) return GGML_STATUS_SUCCESS;
 #ifdef STREAM_MOE_TEMP
     const char * tr = std::getenv("STREAM_MOE_TMP_TRACE_NODE");
     if (tr && *tr) {
@@ -563,6 +694,8 @@ static enum ggml_status run_dense_subgraph(ggml_context * ctx, ggml_backend_t ba
         return GGML_STATUS_ALLOC_FAILED;
     }
     for (ggml_tensor * nd : nodes) g->nodes[g->n_nodes++] = nd;
+    fix_view_buffers(g);
+    seed_fusion_use_counts(g);
     return ggml_backend_graph_compute(backend, g);
 }
 
@@ -2920,7 +3053,9 @@ static tier2_fusion_check_t check_tier2_fusion(
         if (!ggml_backend_supports_op(be, nd)) return res;
     }
     for (const auto * nd : plan_tail->tail) {
-        if (nd && !is_alias_op(nd) && nd->data && nd->op != GGML_OP_NONE) ++res.tail_need;
+        if (!nd || !nd->data || nd->op == GGML_OP_NONE) continue;
+        if (is_alias_op(nd) && !is_backend_local_alias(nd, be)) continue;
+        ++res.tail_need;
     }
     if (base_nodes + static_cast<int>(res.tail_need) > graph_cap) {
         if (out_tail_overflow) *out_tail_overflow = true;
@@ -2932,7 +3067,11 @@ static tier2_fusion_check_t check_tier2_fusion(
         bool ok = is_segment_on_device(plan_head_next->head, dev_name);
         if (ok) {
             for (const auto * nd : plan_head_next->head) {
-                if (!nd || is_alias_op(nd) || nd->op == GGML_OP_NONE) continue;
+                if (!nd || nd->op == GGML_OP_NONE) continue;
+                if (is_alias_op(nd)) {
+                    if (is_backend_local_alias(nd, be)) ++res.head_need;
+                    continue;
+                }
                 if (!nd->data || !ggml_backend_supports_op(be, nd)) {
                     ok = false;
                     break;
@@ -3143,9 +3282,10 @@ static void dispatch_tier2_relays_from_list(
     }
 }
 
-static void append_non_alias_nodes(ggml_cgraph * gf, const std::vector<ggml_tensor *> & nodes) {
+static void append_non_alias_nodes(ggml_cgraph * gf, const std::vector<ggml_tensor *> & nodes, ggml_backend_t be) {
     for (ggml_tensor * nd : nodes) {
-        if (!nd || is_alias_op(nd) || !nd->data || nd->op == GGML_OP_NONE) continue;
+        if (!nd || !nd->data || nd->op == GGML_OP_NONE) continue;
+        if (is_alias_op(nd) && !is_backend_local_alias(nd, be)) continue;
         gf->nodes[gf->n_nodes++] = nd;
     }
 }
@@ -4219,12 +4359,13 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                         fix_layer_input_layouts(ex_head);
                     }
                 }
-                append_non_alias_nodes(pgf, plan_tail->tail);
+                append_non_alias_nodes(pgf, plan_tail->tail, t.be);
                 if (tier2.can_fuse_head && plan_head_next) {
-                    append_non_alias_nodes(pgf, plan_head_next->head);
+                    append_non_alias_nodes(pgf, plan_head_next->head, t.be);
                 }
             }
             fix_view_buffers(pgf);
+            seed_fusion_use_counts(pgf);
 
             if (cacheable && c.owned.empty()) {
                 p3a_moe_entry_t entry;
@@ -4471,10 +4612,10 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         if (can_fuse_tail) {
             dispatch_tier2_incoming_relays(layer, next_layer, can_fuse_head, single_dev_name,
                                            plan_tail, plan_head_next, executed_relays, cpu, single_dt->be);
-            append_non_alias_nodes(single_dt->gf, plan_tail->tail);
+            append_non_alias_nodes(single_dt->gf, plan_tail->tail, single_dt->be);
             out_fused_tail = true;
             if (can_fuse_head) {
-                append_non_alias_nodes(single_dt->gf, plan_head_next->head);
+                append_non_alias_nodes(single_dt->gf, plan_head_next->head, single_dt->be);
                 out_fused_head_next = true;
             }
             can_fuse_head_next = can_fuse_head;
@@ -4532,7 +4673,10 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     // back via DMA, and fold every target's partial sum into moe_out.
     for (device_target_t & t : dev_targets) {
         if (!t.gf || t.gf->n_nodes == 0) continue;
-        if (!t_gf_views_fixed) fix_view_buffers(t.gf);
+        if (!t_gf_views_fixed) {
+            fix_view_buffers(t.gf);
+            seed_fusion_use_counts(t.gf);
+        }
 #ifdef STREAM_MOE_TEMP
         if (const char * dg = std::getenv("STREAM_MOE_TMP_DEVGRAPH_DUMP")) {
             static bool dumped = false;
@@ -4831,12 +4975,13 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                                     fix_layer_input_layouts(ex_head);
                                 }
                             }
-                            append_non_alias_nodes(gf_fold, plan_tail->tail);
+                            append_non_alias_nodes(gf_fold, plan_tail->tail, t.be);
                             if (fuse_mode == 2u && plan_head_next) {
-                                append_non_alias_nodes(gf_fold, plan_head_next->head);
+                                append_non_alias_nodes(gf_fold, plan_head_next->head, t.be);
                             }
                         }
                         fix_view_buffers(gf_fold);
+                        seed_fusion_use_counts(gf_fold);
 
                         fentry.key      = fkey;
                         fentry.pctx     = pctx;
@@ -4896,6 +5041,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     ggml_cgraph * gf_fold  = ggml_new_graph_custom(ctx, 16, false);
                     ggml_build_forward_expand(gf_fold, fold_add);
                     fix_view_buffers(gf_fold);
+                    seed_fusion_use_counts(gf_fold);
                     const ggml_status fst = ggml_backend_graph_compute_async(t.be, gf_fold);
                     if (fst != GGML_STATUS_SUCCESS) {
                         LOG_ERROR("stream_moe: gpu mixed fold failed L" << layer);
