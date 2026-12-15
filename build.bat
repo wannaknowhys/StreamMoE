@@ -131,10 +131,13 @@ rem   upstream_vulkan_dump: static vulkan backend for Vulkan0 comparison.
 rem   StreamMoE_dump: dynamic multi-DLL export build (route_b,prefill_export +
 rem         ggml-cpu-*.dll + ggml-vulkan.dll + ggml-cuda.dll); runs default to CPU
 rem         unless --dense-placement / --moe-expert-pools / -ngl is given.
-rem   StreamMoE_latest / StreamMoE_dump_dbg / StreamMoE_cuda: static builds (-march=znver3).
+rem   StreamMoE_dump_dbg: dynamic multi-DLL diagnostic build (RelWithDebInfo +
+rem         STREAM_MOE_LATEST + STREAM_MOE_TEMP + ggml-cpu-*.dll + ggml-vulkan.dll + ggml-cuda.dll).
+rem   StreamMoE_latest / StreamMoE_cuda: static builds (-march=znver3).
 set STREAM_MOE_DL=OFF
-if "%TAG%"=="StreamMoE"      set STREAM_MOE_DL=ON
-if "%TAG%"=="StreamMoE_dump" set STREAM_MOE_DL=ON
+if "%TAG%"=="StreamMoE"          set STREAM_MOE_DL=ON
+if "%TAG%"=="StreamMoE_dump"     set STREAM_MOE_DL=ON
+if "%TAG%"=="StreamMoE_dump_dbg" set STREAM_MOE_DL=ON
 set STREAM_MOE_SHARED=OFF
 set STREAM_MOE_BACKEND_DL=OFF
 set STREAM_MOE_NATIVE=ON
@@ -419,7 +422,9 @@ if not exist "!CUDA_HOST_COMPILER!" (
     exit /b 1
 )
 if "%CUDA_ARCHS%"=="" (
-    if /i "%STREAM_MOE_DL%"=="ON" (
+    set "STREAM_MOE_PORTABLE_CUDA=OFF"
+    if /i "%STREAM_MOE_DL%"=="ON" if /i not "%TAG%"=="StreamMoE_dump_dbg" set "STREAM_MOE_PORTABLE_CUDA=ON"
+    if /i "!STREAM_MOE_PORTABLE_CUDA!"=="ON" (
         set "CUDA_ARCHS=50-virtual;60-real;61-virtual;70-virtual;75-virtual;80-virtual;86-real;89-real;90-virtual"
         echo !CUDA_TOOLKIT_ROOT! | findstr /R /C:"v12\.8" /C:"v12\.9" >nul && set "CUDA_ARCHS=!CUDA_ARCHS!;120a-real"
         echo !CUDA_TOOLKIT_ROOT! | findstr /R /C:"v12\.9" >nul && set "CUDA_ARCHS=!CUDA_ARCHS!;121a-real"
