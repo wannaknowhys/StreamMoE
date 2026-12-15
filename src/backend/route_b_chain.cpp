@@ -77,6 +77,8 @@ struct route_b_chain_state_t {
 #endif
     std::map<int, moe_layer_exec_t> layer_exec;
     std::map<int, std::vector<ggml_tensor*>> layer_nodes;
+    std::unordered_map<const ggml_tensor*, int32_t> node_to_layer;
+    bool node_to_layer_dirty = true;
     std::map<int, std::vector<ggml_tensor*>> layer_nodes_all;
     std::unordered_map<const ggml_tensor*, int> official_layer;
     std::unordered_map<const ggml_tensor*, int32_t> use_count;
@@ -1658,11 +1660,14 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     // anonymous per-topk convergence adds. View/layout nodes are left to the
     // scheduler (pass4 follows view_src). The same traversal fills the
     // whole-layer burst capture (exec order per layer).
-    std::vector<char> chain;
-    std::vector<int> layer;
+    static thread_local std::vector<char> tl_assign_chain;
+    static thread_local std::vector<int> tl_assign_layer;
+    auto & chain = tl_assign_chain;
+    auto & layer = tl_assign_layer;
     int n_anchors = 0;
     collect_chain(gf, chain, layer, n_anchors);
     g_layer_exec.clear();
+    st().node_to_layer_dirty = true;
     for (int i = 0; i < gf->n_nodes; ++i) {
         if (!chain[i]) continue;
         ggml_tensor * nd = gf->nodes[i];
@@ -1795,6 +1800,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     {
         std::map<int, std::vector<ggml_tensor*>> & all = g_layer_nodes_all;
         g_layer_nodes.clear();
+        st().node_to_layer_dirty = true;
         std::unordered_set<const ggml_tensor *> kv_gather_chain;
         for (auto & kv : all) {
             for (auto * nd : kv.second) {
@@ -2298,6 +2304,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     }
 #endif
 
+    st().node_to_layer_dirty = true;
     // Consumed; clear so the next graph build starts from a clean side channel.
     g_official_layer.clear();
     return true;
@@ -2305,17 +2312,23 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
 
 int32_t moe_chain_layer_of_node(const ggml_tensor * node) {
     if (!node) return -1;
-    for (const auto & kv : g_layer_exec) {
-        for (const auto * cn : kv.second.compute) {
-            if (cn == node) return kv.first;
+    auto & s = st();
+    if (s.node_to_layer_dirty) {
+        s.node_to_layer.clear();
+        for (const auto & kv : s.layer_exec) {
+            for (const auto * cn : kv.second.compute) {
+                if (cn) s.node_to_layer.emplace(cn, kv.first);
+            }
         }
-    }
-    for (const auto & kv : g_layer_nodes) {
-        for (const auto * cn : kv.second) {
-            if (cn == node) return kv.first;
+        for (const auto & kv : s.layer_nodes) {
+            for (const auto * cn : kv.second) {
+                if (cn) s.node_to_layer.emplace(cn, kv.first);
+            }
         }
+        s.node_to_layer_dirty = false;
     }
-    return -1;
+    auto it = s.node_to_layer.find(node);
+    return it == s.node_to_layer.end() ? -1 : it->second;
 }
 
 const moe_layer_exec_t * moe_chain_layer_exec(int32_t layer) {
@@ -2586,39 +2599,95 @@ static int name_layer_suffix(const char * name) {
 // (external-consumer / ping-pong checks) and assign_backend (which privatises
 // the WHOLE closure - including the anonymous per-topk convergence adds that
 // carry no ffn_moe_ name).
+struct chain_csr_scratch_t {
+    std::unordered_map<const ggml_tensor*, int> node_idx;
+    std::vector<int> deg;
+    std::vector<int> off;
+    std::vector<int> cur;
+    std::vector<int> edges;
+    std::vector<int> q;
+    std::vector<char> inq;
+};
+
+static chain_csr_scratch_t & chain_csr_scratch() {
+    static thread_local chain_csr_scratch_t tl;
+    return tl;
+}
+
 static void collect_chain(const ggml_cgraph * gf, std::vector<char>& chain,
                           std::vector<int>& layer, int& n_anchors) {
     const int N = gf->n_nodes;
     chain.assign(N, 0);
     layer.assign(N, -1);
     n_anchors = 0;
-    std::vector<int> q;
-    std::vector<char> inq(N, 0);
+    if (N <= 0) return;
+
+    auto & sc = chain_csr_scratch();
+    sc.node_idx.clear();
+    if (sc.node_idx.bucket_count() < (size_t) N * 2) sc.node_idx.reserve((size_t) N);
+    for (int i = 0; i < N; ++i) {
+        sc.node_idx.emplace(gf->nodes[i], i);
+    }
+
+    sc.deg.assign(N, 0);
+    int total_edges = 0;
+    for (int j = 0; j < N; ++j) {
+        const ggml_tensor * nj = gf->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = nj->src[s];
+            if (!src) continue;
+            auto it = sc.node_idx.find(src);
+            if (it != sc.node_idx.end()) {
+                sc.deg[it->second]++;
+                total_edges++;
+            }
+        }
+    }
+
+    sc.off.resize(N + 1);
+    sc.off[0] = 0;
+    for (int i = 0; i < N; ++i) sc.off[i + 1] = sc.off[i] + sc.deg[i];
+    sc.cur.assign(sc.off.begin(), sc.off.begin() + N);
+    sc.edges.resize(total_edges);
+    for (int j = 0; j < N; ++j) {
+        const ggml_tensor * nj = gf->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = nj->src[s];
+            if (!src) continue;
+            auto it = sc.node_idx.find(src);
+            if (it != sc.node_idx.end()) {
+                sc.edges[sc.cur[it->second]++] = j;
+            }
+        }
+    }
+
+    sc.q.clear();
+    sc.inq.assign(N, 0);
     for (int i = 0; i < N; ++i) {
         if (is_routed_mm(gf->nodes[i])) {
             layer[i] = mm_layer(gf->nodes[i]);
-            q.push_back(i); inq[i] = 1;
+            sc.q.push_back(i); sc.inq[i] = 1;
             n_anchors++;
         }
     }
-    for (size_t h = 0; h < q.size(); ++h) {
-        const int i = q[h];
+    for (size_t h = 0; h < sc.q.size(); ++h) {
+        const int i = sc.q[h];
         const ggml_tensor * ni = gf->nodes[i];
         const bool is_out = ni->name && strstr(ni->name, "ffn_moe_out") != nullptr;
-        for (int j = 0; j < N; ++j) {
-            if (chain[j] || inq[j]) continue;
-            if (layer[j] != -1) continue;
-            const ggml_tensor * nj = gf->nodes[j];
-            bool uses = false;
-            for (int s = 0; s < GGML_MAX_SRC; ++s) if (nj->src[s] == ni) { uses = true; break; }
-            if (!uses) continue;
-            if (is_out) continue;              // consumer of moe_out: outside the chain
-            layer[j] = layer[i];
-            inq[j] = 1;
-            q.push_back(j);
+        if (!is_out) {
+            const int e0 = sc.off[i];
+            const int e1 = sc.off[i + 1];
+            for (int e = e0; e < e1; ++e) {
+                const int j = sc.edges[e];
+                if (chain[j] || sc.inq[j]) continue;
+                if (layer[j] != -1) continue;
+                layer[j] = layer[i];
+                sc.inq[j] = 1;
+                sc.q.push_back(j);
+            }
         }
         chain[i] = 1;
-        inq[i] = 0;
+        sc.inq[i] = 0;
     }
 }
 
@@ -2645,11 +2714,14 @@ bool moe_chain_verify_graph(ggml_cgraph * gf) {
 
     // ---- capture: topological closure (BFS from routed mm anchors), shared
     // with assign_backend.
-    std::vector<int> layer;
-    std::vector<char> chain;
+    static thread_local std::vector<int> tl_verify_layer;
+    static thread_local std::vector<char> tl_verify_chain;
+    auto & layer = tl_verify_layer;
+    auto & chain = tl_verify_chain;
     int n_anchors = 0;
     collect_chain(gf, chain, layer, n_anchors);
 
+#ifdef STREAM_MOE_CHAIN_DEBUG
     // ---- debug print: per-layer tree (graph order = execution order), capture
     // span, and odd/even ping-pong buffer budgets (compute nodes only, views
     // skipped; even = first compute node, odd = second).
@@ -2658,9 +2730,7 @@ bool moe_chain_verify_graph(ggml_cgraph * gf) {
     for (int i = 0; i < N; ++i) {
         if (chain[i]) { by_layer[layer[i]].push_back(i); chain_total++; }
     }
-#ifdef STREAM_MOE_CHAIN_DEBUG
     fprintf(stderr, "[route_b_cap] anchors=%d chain_nodes=%d/%d\n", n_anchors, chain_total, N);
-#endif
     size_t g_even_max = 0, g_odd_max = 0;
     for (auto & kv : by_layer) {
         const int L = kv.first;
@@ -2668,31 +2738,24 @@ bool moe_chain_verify_graph(ggml_cgraph * gf) {
         size_t even_max = 0, odd_max = 0;
         const ggml_tensor * even_node = nullptr, * odd_node = nullptr;
         int ncomp = 0;
-#ifdef STREAM_MOE_CHAIN_DEBUG
         fprintf(stderr, "  L%d chain (%zu):\n", L, v.size());
-#endif
         for (size_t k = 0; k < v.size(); ++k) {
             const ggml_tensor * nd = gf->nodes[v[k]];
-#ifdef STREAM_MOE_CHAIN_DEBUG
             fprintf(stderr, "    [%2zu] %-14s %-40s nb=%zu\n", k, ggml_op_name(nd->op),
                     nd->name ? nd->name : "?", ggml_nbytes(nd));
-#endif
             if (chain_is_view_op(nd)) continue;
             const size_t nb = ggml_nbytes(nd);
             if ((ncomp & 1) == 0) { if (nb > even_max) { even_max = nb; even_node = nd; } }
             else                  { if (nb > odd_max)  { odd_max  = nb; odd_node  = nd; } }
             ncomp++;
         }
-#ifdef STREAM_MOE_CHAIN_DEBUG
         fprintf(stderr, "  L%d compute=%d -> even_buf=%zuMB (nb %s)  odd_buf=%zuMB (nb %s)\n",
                 L, ncomp,
                 even_max / (1024 * 1024), even_node && even_node->name ? even_node->name : "?",
                 odd_max / (1024 * 1024), odd_node && odd_node->name ? odd_node->name : "?");
-#endif
         if (even_max > g_even_max) g_even_max = even_max;
         if (odd_max > g_odd_max) g_odd_max = odd_max;
     }
-#ifdef STREAM_MOE_CHAIN_DEBUG
     fprintf(stderr, "[route_b_cap] ping-pong budget (per layer): even_buf=%zuMB  odd_buf=%zuMB  total=%zuMB\n",
             g_even_max / (1024 * 1024), g_odd_max / (1024 * 1024),
             (g_even_max + g_odd_max) / (1024 * 1024));
@@ -2773,6 +2836,7 @@ bool moe_chain_verify_graph(ggml_cgraph * gf) {
     // ---- external-consumer check: no node OUTSIDE the chain may reference a
     // chain node except the moe_out end (which post-norm/dense legitimately
     // consumes). Topology-only - no name heuristics, no unnamed exemptions.
+    const auto & node_idx = chain_csr_scratch().node_idx;
     int violations = 0;
     for (int j = 0; j < N && violations < 8; ++j) {
         if (chain[j]) continue;
@@ -2781,8 +2845,8 @@ bool moe_chain_verify_graph(ggml_cgraph * gf) {
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             const ggml_tensor * src = cj->src[s];
             if (!src) continue;
-            int si = -1;
-            for (int k = 0; k < N; ++k) if (gf->nodes[k] == src) { si = k; break; }
+            auto it = node_idx.find(src);
+            int si = (it != node_idx.end()) ? it->second : -1;
             if (si < 0 || !chain[si]) continue;
             if (src->name && strstr(src->name, "ffn_moe_out")) continue;   // end: allowed
             fprintf(stderr,
