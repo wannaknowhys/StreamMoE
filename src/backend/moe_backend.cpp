@@ -517,7 +517,6 @@ void stream_moe_prefetch_ple_nodes(const ggml_cgraph* cgraph) {
             }
         }
         if (matched.empty()) continue;
-        if (matched.size() < 2 && !b.cache->is_direct_mode()) continue;
         combined.clear();
         wave_counts.clear();
         wave_counts.reserve(matched.size());
@@ -530,6 +529,22 @@ void stream_moe_prefetch_ple_nodes(const ggml_cgraph* cgraph) {
         }
         if (matched.size() < 2 && combined.size() <= 128) continue;
         b.cache->prefetch_rows_waves(combined.data(), wave_counts.data(), wave_counts.size());
+    }
+}
+
+void stream_moe_prefetch_ple_prompt_waves(const ggml_tensor* ple_tensor,
+                                          const int32_t* ids,
+                                          const size_t* wave_counts,
+                                          size_t n_waves,
+                                          bool only_if_idle) {
+    if (!ple_tensor || !ple_tensor->buffer || !ple_tensor->buffer->buft) return;
+    if (!ids || !wave_counts || n_waves == 0) return;
+    ggml_backend_buffer_type_t buft = ple_tensor->buffer->buft;
+    for (const auto& b : g_ple_bindings) {
+        if (b.buft == buft && b.cache) {
+            b.cache->prefetch_prompt_waves(ids, wave_counts, n_waves, only_if_idle);
+            return;
+        }
     }
 }
 

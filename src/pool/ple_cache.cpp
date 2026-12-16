@@ -77,6 +77,18 @@ ple_cache::~ple_cache() {
         }
     }
     chunks_.clear();
+    if (bg_staging_) {
+        async_dio_engine::free_aligned(bg_staging_);
+        bg_staging_ = nullptr;
+        bg_staging_bytes_ = 0;
+    }
+    if (bg_dio_) {
+        for (dio_file_t* f : bg_shards_) {
+            if (f) bg_dio_->close_file(f);
+        }
+        bg_shards_.clear();
+        bg_dio_.reset();
+    }
     if (dio_) {
         for (dio_file_t* f : shards_) {
             if (f) dio_->close_file(f);
@@ -436,11 +448,12 @@ uint32_t ple_cache::alloc_or_evict_slot() {
     for (uint32_t f = min_freq_; f <= kMaxFreq && victim == kInvalidSlot; ++f) {
         uint32_t cur = bucket_tail_[f];
         while (cur != kInvalidSlot) {
-            if (slot_meta(cur).pin_epoch != cur_epoch_) {
+            const slot_meta_t& cm = slot_meta(cur);
+            if (cm.pin_epoch != cur_epoch_ && (cm.flags & kSlotFlagPrefetched) == 0) {
                 victim = cur;
                 break;
             }
-            cur = slot_meta(cur).prev;
+            cur = cm.prev;
         }
     }
     // Fallback if every single slot was touched in this same batch (extremely rare).
@@ -601,6 +614,7 @@ bool ple_cache::fetch_missing_rows(const std::vector<uint32_t>& missing) {
                 slot_meta_t& m = slot_meta(slot);
                 m.row_id = it.row_id;
                 m.pin_epoch = cur_epoch_;
+                m.flags = 0;
                 map_insert(it.row_id, slot);
                 bucket_push_head(slot, 1);
                 min_freq_ = 1;
@@ -779,6 +793,239 @@ bool ple_cache::fetch_direct_slice(const int32_t* ids, size_t n_ids,
     return true;
 }
 
+bool ple_cache::ensure_bg_dio() {
+    if (bg_dio_) return true;
+    if (bg_dio_failed_) return false;
+    auto eng = async_dio_engine::create();
+    if (!eng) {
+        LOG_WARN("ple_cache: failed to create background async_dio_engine, falling back to sync");
+        bg_dio_failed_ = true;
+        return false;
+    }
+    std::vector<dio_file_t*> opened;
+    opened.reserve(cfg_.shard_paths.size());
+    for (const auto& path : cfg_.shard_paths) {
+        dio_file_t* f = eng->open_file(path);
+        if (!f) {
+            LOG_WARN("ple_cache: bg DIO failed to open shard '" << path << "', falling back to sync");
+            for (dio_file_t* of : opened) eng->close_file(of);
+            bg_dio_failed_ = true;
+            return false;
+        }
+        opened.push_back(f);
+    }
+    bg_dio_ = std::move(eng);
+    bg_shards_ = std::move(opened);
+    if (!ensure_bg_staging(4u * 1024u * 1024u)) {
+        LOG_WARN("ple_cache: bg DIO staging alloc failed, falling back to sync");
+        for (dio_file_t* f : bg_shards_) bg_dio_->close_file(f);
+        bg_shards_.clear();
+        bg_dio_.reset();
+        bg_dio_failed_ = true;
+        return false;
+    }
+    return true;
+}
+
+bool ple_cache::ensure_bg_staging(size_t bytes) {
+    const size_t aligned = (bytes + 4095ull) & ~4095ull;
+    if (aligned <= bg_staging_bytes_ && bg_staging_) return true;
+    uint8_t* nb = static_cast<uint8_t*>(async_dio_engine::alloc_aligned(aligned, 4096));
+    if (!nb) return false;
+    if (bg_staging_) async_dio_engine::free_aligned(bg_staging_);
+    bg_staging_ = nb;
+    bg_staging_bytes_ = aligned;
+    return true;
+}
+
+void ple_cache::run_cached_wave_job(uint64_t cur_gen, size_t n_waves) {
+    if (!ensure_bg_dio()) return;
+
+    // Cap lookahead to 70% of cache capacity so prefetched waves never evict
+    // unconsumed earlier waves (leaves >= 30% headroom for active execution).
+    const size_t max_lookahead = std::max<size_t>(1, (max_slots_ * 7u) / 10u);
+
+    constexpr uint64_t kAlign   = 4096ull;
+    constexpr uint64_t kMaxGap  = 4096ull;
+    constexpr uint64_t kMaxSpan = 256ull * 1024ull;
+    constexpr size_t   kWaveMax = 64;
+    if (bg_done_.size() < kWaveMax) bg_done_.assign(kWaveMax, nullptr);
+
+    size_t off = 0;
+    for (size_t w = 0; w < n_waves; ++w) {
+        const size_t cnt = async_req_wave_counts_[w];
+        {
+            std::unique_lock<std::mutex> alk(async_mtx_);
+            async_cv_.wait(alk, [&]() {
+                if (async_stop_ || cached_cancel_gen_ >= cur_gen) return true;
+                if (w <= cached_consumed_waves_) return true;
+                return cached_in_flight_rows_ < max_lookahead;
+            });
+            if (async_stop_ || cached_cancel_gen_ >= cur_gen) return;
+        }
+
+        // Phase 1 (brief lock): identify unique missing row IDs for this wave.
+        bg_missing_.clear();
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            const int32_t* wids = async_req_ids_.data() + off;
+            for (size_t i = 0; i < cnt; ++i) {
+                const int32_t raw_id = wids[i];
+                if (raw_id < 0 || static_cast<uint64_t>(raw_id) >= cfg_.n_rows) continue;
+                const uint32_t rid = static_cast<uint32_t>(raw_id);
+                if (map_find(rid) == kInvalidSlot) {
+                    bg_missing_.push_back(rid);
+                }
+            }
+        }
+
+        size_t inserted_this_wave = 0;
+        if (!bg_missing_.empty()) {
+            std::sort(bg_missing_.begin(), bg_missing_.end());
+            bg_missing_.erase(std::unique(bg_missing_.begin(), bg_missing_.end()), bg_missing_.end());
+
+            const auto t0 = std::chrono::steady_clock::now();
+            bg_fetch_items_.clear();
+            bg_fetch_items_.reserve(bg_missing_.size());
+            for (uint32_t rid : bg_missing_) {
+                row_loc_t loc;
+                if (!locate_row(rid, loc)) continue;
+                bg_fetch_items_.push_back({ rid, loc.shard_idx, loc.file_off, 0u });
+            }
+            std::sort(bg_fetch_items_.begin(), bg_fetch_items_.end(),
+                [](const fetch_item_t& a, const fetch_item_t& b) {
+                    if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
+                    return a.file_off < b.file_off;
+                });
+
+            bg_spans_.clear();
+            bg_spans_.reserve(bg_fetch_items_.size());
+            size_t i = 0;
+            while (i < bg_fetch_items_.size()) {
+                const uint32_t sh = bg_fetch_items_[i].shard_idx;
+                const uint64_t start_aligned = bg_fetch_items_[i].file_off & ~(kAlign - 1ull);
+                uint64_t end_aligned = (bg_fetch_items_[i].file_off + row_bytes_ + kAlign - 1ull) & ~(kAlign - 1ull);
+                size_t j = i + 1;
+                while (j < bg_fetch_items_.size() && bg_fetch_items_[j].shard_idx == sh) {
+                    const uint64_t next_start = bg_fetch_items_[j].file_off & ~(kAlign - 1ull);
+                    const uint64_t next_end = (bg_fetch_items_[j].file_off + row_bytes_ + kAlign - 1ull) & ~(kAlign - 1ull);
+                    if (next_start <= end_aligned + kMaxGap && (next_end - start_aligned) <= kMaxSpan) {
+                        if (next_end > end_aligned) end_aligned = next_end;
+                        ++j;
+                    } else {
+                        break;
+                    }
+                }
+                bg_spans_.push_back({ sh, start_aligned, end_aligned - start_aligned, i, j - i });
+                i = j;
+            }
+
+            uint64_t total_reads = 0;
+            uint64_t total_bytes = 0;
+            size_t s_idx = 0;
+            while (s_idx < bg_spans_.size()) {
+                {
+                    std::lock_guard<std::mutex> alk(async_mtx_);
+                    if (async_stop_ || cached_cancel_gen_ >= cur_gen) return;
+                }
+
+                const size_t wave_n = std::min(kWaveMax, bg_spans_.size() - s_idx);
+                size_t wave_bytes = 0;
+                bg_span_buf_off_.resize(wave_n);
+                for (size_t k = 0; k < wave_n; ++k) {
+                    bg_span_buf_off_[k] = wave_bytes;
+                    wave_bytes += static_cast<size_t>(bg_spans_[s_idx + k].aligned_len);
+                }
+                if (!ensure_bg_staging(wave_bytes)) {
+                    LOG_ERROR("ple_cache: bg staging resize failed for " << wave_bytes << " bytes");
+                    break;
+                }
+
+                // Phase 2 (lock-free DIO): submit & wait on dedicated bg_dio_.
+                bg_reqs_.assign(wave_n, aio_req_t{});
+                for (size_t k = 0; k < wave_n; ++k) {
+                    const dio_span_t& sp = bg_spans_[s_idx + k];
+                    bg_reqs_[k].file        = bg_shards_[sp.shard_idx];
+                    bg_reqs_[k].file_offset = sp.aligned_off;
+                    bg_reqs_[k].aligned_buf = bg_staging_ + bg_span_buf_off_[k];
+                    bg_reqs_[k].aligned_len = static_cast<uint32_t>(sp.aligned_len);
+                    bg_reqs_[k].user_data   = reinterpret_cast<void*>(k);
+                }
+
+                const int32_t submitted = bg_dio_->submit_batch(bg_reqs_.data(), static_cast<uint32_t>(wave_n));
+                if (submitted != static_cast<int32_t>(wave_n)) {
+                    LOG_ERROR("ple_cache: bg DIO submit_batch returned " << submitted << " expected " << wave_n);
+                    break;
+                }
+
+                size_t completed = 0;
+                bool io_ok = true;
+                while (completed < wave_n) {
+                    const uint32_t rem = static_cast<uint32_t>(wave_n - completed);
+                    const uint32_t got = bg_dio_->wait_events(bg_done_.data(), rem, 1u, 0xFFFFFFFFu);
+                    if (got == 0) { io_ok = false; break; }
+                    for (uint32_t e = 0; e < got; ++e) {
+                        if (!bg_done_[e] || bg_done_[e]->error_code != 0) {
+                            io_ok = false;
+                            break;
+                        }
+                    }
+                    if (!io_ok) break;
+                    completed += static_cast<size_t>(got);
+                }
+                if (!io_ok) break;
+
+                total_reads += wave_n;
+                total_bytes += wave_bytes;
+
+                // Phase 3 (brief lock): scatter fetched rows into cache slots.
+                {
+                    std::lock_guard<std::mutex> lk(mutex_);
+                    for (size_t k = 0; k < wave_n; ++k) {
+                        const dio_span_t& sp = bg_spans_[s_idx + k];
+                        const uint8_t* base = bg_staging_ + bg_span_buf_off_[k];
+                        for (size_t m_idx = 0; m_idx < sp.item_count; ++m_idx) {
+                            const fetch_item_t& it = bg_fetch_items_[sp.first_item + m_idx];
+                            if (map_find(it.row_id) != kInvalidSlot) continue;
+                            const size_t rel = static_cast<size_t>(it.file_off - sp.aligned_off);
+                            const uint32_t slot = alloc_or_evict_slot();
+                            std::memcpy(slot_data(slot), base + rel, row_bytes_);
+                            slot_meta_t& sm = slot_meta(slot);
+                            sm.row_id = it.row_id;
+                            sm.pin_epoch = 0;
+                            sm.flags = kSlotFlagPrefetched;
+                            map_insert(it.row_id, slot);
+                            bucket_push_head(slot, 1);
+                            min_freq_ = 1;
+                            ++inserted_this_wave;
+                        }
+                    }
+                }
+
+                s_idx += wave_n;
+            }
+
+            const auto t1 = std::chrono::steady_clock::now();
+            const uint64_t ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+            dio_reads_.fetch_add(total_reads, std::memory_order_relaxed);
+            dio_bytes_.fetch_add(total_bytes, std::memory_order_relaxed);
+            dio_ns_.fetch_add(ns, std::memory_order_relaxed);
+        }
+
+        off += cnt;
+        {
+            std::lock_guard<std::mutex> alk(async_mtx_);
+            if (w < cached_wave_inserted_.size()) {
+                cached_wave_inserted_[w] = inserted_this_wave;
+            }
+            cached_in_flight_rows_ += inserted_this_wave;
+            async_waves_done_ = w + 1;
+        }
+        async_cv_.notify_all();
+    }
+}
+
 void ple_cache::async_prefetch_loop() {
     uint64_t last_gen = 0;
     for (;;) {
@@ -794,18 +1041,22 @@ void ple_cache::async_prefetch_loop() {
             n_waves = async_total_waves_;
         }
 
-        size_t budget_rows_rem = (row_bytes_ > 0) ? (kDirectBatchMaxBytes / row_bytes_) : 0;
-        size_t off = 0;
-        for (size_t w = 0; w < n_waves; ++w) {
-            const size_t cnt = async_req_wave_counts_[w];
-            fetch_direct_slice(async_req_ids_.data() + off, cnt, budget_rows_rem,
-                               direct_waves_[w].ids, direct_waves_[w].data);
-            off += cnt;
-            {
-                std::lock_guard<std::mutex> alk(async_mtx_);
-                async_waves_done_ = w + 1;
+        if (direct_mode_) {
+            size_t budget_rows_rem = (row_bytes_ > 0) ? (kDirectBatchMaxBytes / row_bytes_) : 0;
+            size_t off = 0;
+            for (size_t w = 0; w < n_waves; ++w) {
+                const size_t cnt = async_req_wave_counts_[w];
+                fetch_direct_slice(async_req_ids_.data() + off, cnt, budget_rows_rem,
+                                   direct_waves_[w].ids, direct_waves_[w].data);
+                off += cnt;
+                {
+                    std::lock_guard<std::mutex> alk(async_mtx_);
+                    async_waves_done_ = w + 1;
+                }
+                async_cv_.notify_all();
             }
-            async_cv_.notify_all();
+        } else {
+            run_cached_wave_job(cur_gen, n_waves);
         }
 
         {
@@ -826,6 +1077,53 @@ bool ple_cache::prefetch_rows_direct(const int32_t* ids, size_t n_ids) {
     return fetch_direct_slice(ids, n_ids, budget_rows_rem, direct_batch_ids_, direct_batch_data_);
 }
 
+bool ple_cache::enqueue_cached_waves(const int32_t* ids, const size_t* wave_counts,
+                                     size_t n_waves, bool is_prompt, bool only_if_idle) {
+    size_t total = 0;
+    for (size_t w = 0; w < n_waves; ++w) total += wave_counts[w];
+    if (total == 0) return true;
+
+    {
+        std::lock_guard<std::mutex> alk(async_mtx_);
+        if (only_if_idle && cached_prompt_active_ && cached_consumed_waves_ < async_total_waves_) {
+            return true;
+        }
+        if (async_job_done_gen_ != async_job_gen_) {
+            cached_cancel_gen_ = async_job_gen_;
+        }
+    }
+    async_cv_.notify_all();
+    wait_async_idle();
+
+    if (!prefetch_thread_.joinable()) {
+        async_stop_ = false;
+        prefetch_thread_ = std::thread(&ple_cache::async_prefetch_loop, this);
+    }
+
+    async_req_ids_.assign(ids, ids + total);
+    async_req_wave_counts_.assign(wave_counts, wave_counts + n_waves);
+    cached_wave_inserted_.assign(n_waves, 0);
+
+    {
+        std::lock_guard<std::mutex> alk(async_mtx_);
+        async_waves_done_      = 0;
+        async_total_waves_     = n_waves;
+        async_active_waves_    = n_waves;
+        cached_consumed_waves_ = 0;
+        cached_in_flight_rows_ = 0;
+        cached_prompt_active_  = is_prompt;
+        ++async_job_gen_;
+    }
+    async_cv_.notify_all();
+    return true;
+}
+
+bool ple_cache::prefetch_prompt_waves(const int32_t* ids, const size_t* wave_counts,
+                                      size_t n_waves, bool only_if_idle) {
+    if (direct_mode_ || !ids || !wave_counts || n_waves == 0) return true;
+    return enqueue_cached_waves(ids, wave_counts, n_waves, /*is_prompt=*/true, only_if_idle);
+}
+
 bool ple_cache::prefetch_rows_waves(const int32_t* ids, const size_t* wave_counts, size_t n_waves) {
     if (!ids || !wave_counts || n_waves == 0) return true;
     size_t total = 0;
@@ -833,7 +1131,10 @@ bool ple_cache::prefetch_rows_waves(const int32_t* ids, const size_t* wave_count
     if (total == 0) return true;
 
     if (!direct_mode_) {
-        return prefetch_rows(ids, total);
+        if (total <= kAsyncDirectThreshold) {
+            return prefetch_rows(ids, total);
+        }
+        return enqueue_cached_waves(ids, wave_counts, n_waves, /*is_prompt=*/false, /*only_if_idle=*/true);
     }
     if (total <= kAsyncDirectThreshold) {
         return prefetch_rows_direct(ids, total);
@@ -905,6 +1206,30 @@ enum ggml_status ple_cache::exec_get_rows(ggml_tensor* dst) {
         return exec_get_rows_direct(dst);
     }
 
+    // If background cached prefetch is active for this wave, wait (without holding
+    // mutex_) for our wave to land in cache to avoid duplicate DIO reads.
+    bool has_consumed_wave = false;
+    size_t consumed_wave = 0;
+    uint64_t consumed_gen = 0;
+    {
+        std::unique_lock<std::mutex> alk(async_mtx_);
+        if (async_total_waves_ > 0 &&
+            cached_consumed_waves_ < async_total_waves_ &&
+            cached_consumed_waves_ < async_req_wave_counts_.size() &&
+            async_req_wave_counts_[cached_consumed_waves_] == n_ids) {
+            consumed_wave = cached_consumed_waves_;
+            consumed_gen  = async_job_gen_;
+            has_consumed_wave = true;
+            async_cv_.wait(alk, [&]() {
+                return async_stop_ ||
+                       async_job_gen_ != consumed_gen ||
+                       async_waves_done_ > consumed_wave ||
+                       async_job_done_gen_ == consumed_gen;
+            });
+        }
+    }
+
+    {
     std::lock_guard<std::mutex> lk(mutex_);
     ++cur_epoch_;
 
@@ -926,7 +1251,9 @@ enum ggml_status ple_cache::exec_get_rows(ggml_tensor* dst) {
         const uint32_t slot = map_find(rid);
         if (slot != kInvalidSlot) {
             ++hits;
-            slot_meta(slot).pin_epoch = cur_epoch_;
+            slot_meta_t& hm = slot_meta(slot);
+            hm.pin_epoch = cur_epoch_;
+            hm.flags = 0;
             touch_slot(slot);
         } else {
             ++misses;
@@ -987,6 +1314,26 @@ enum ggml_status ple_cache::exec_get_rows(ggml_tensor* dst) {
     access_since_decay_ += n_ids;
     if (access_since_decay_ >= decay_interval_) {
         age_decay_all();
+    }
+    } // release mutex_ before updating backpressure watermark
+
+    if (has_consumed_wave) {
+        {
+            std::lock_guard<std::mutex> alk(async_mtx_);
+            if (async_job_gen_ == consumed_gen && cached_consumed_waves_ == consumed_wave) {
+                const size_t ins = (consumed_wave < cached_wave_inserted_.size())
+                                       ? cached_wave_inserted_[consumed_wave]
+                                       : 0;
+                cached_in_flight_rows_ = (cached_in_flight_rows_ > ins)
+                                             ? (cached_in_flight_rows_ - ins)
+                                             : 0;
+                ++cached_consumed_waves_;
+                if (cached_consumed_waves_ >= async_total_waves_) {
+                    cached_prompt_active_ = false;
+                }
+            }
+        }
+        async_cv_.notify_all();
     }
 
     return GGML_STATUS_SUCCESS;

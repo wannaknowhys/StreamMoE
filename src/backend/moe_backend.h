@@ -42,6 +42,11 @@ bool stream_moe_is_ple_buft(ggml_backend_buffer_type_t buft);
 bool stream_moe_is_ple_node(const ggml_tensor* op);
 enum ggml_status stream_moe_exec_ple_get_rows(ggml_tensor* op);
 void stream_moe_prefetch_ple_nodes(const ggml_cgraph* cgraph);
+void stream_moe_prefetch_ple_prompt_waves(const ggml_tensor* ple_tensor,
+                                          const int32_t* ids,
+                                          const size_t* wave_counts,
+                                          size_t n_waves,
+                                          bool only_if_idle);
 
 // Default (compute) buffer type for this backend: plain host memory for the
 // node outputs (cur/ids/dst) that other backends consume across splits.

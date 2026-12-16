@@ -67,10 +67,18 @@ public:
     // at graph entry so multiple modules coalesce into one Direct I/O wave).
     bool prefetch_rows(const int32_t* ids, size_t n_ids);
 
-    // Wave-aware pre-fetch for multi-node graphs. In direct mode with large
-    // batches (e.g. prefill), dispatches per-node waves on a background Direct I/O
-    // thread so GPU compute overlaps with PLE SSD reads.
+    // Wave-aware pre-fetch for multi-node graphs (single ubatch). In both direct
+    // and cached modes with large batches (e.g. prefill), dispatches waves on a
+    // background Direct I/O thread so GPU compute overlaps with PLE SSD reads.
     bool prefetch_rows_waves(const int32_t* ids, const size_t* wave_counts, size_t n_waves);
+
+    // Multi-ubatch / full-prompt lookahead pre-fetch for bounded RAM cache mode.
+    // Waves are fetched in order on the background Direct I/O thread with
+    // cache-capacity backpressure so prefetched rows never thrash unconsumed waves.
+    // No-op in direct mode (no persistent cache). If `only_if_idle` is true, skips
+    // when a larger prompt-level prefetch queue is already active.
+    bool prefetch_prompt_waves(const int32_t* ids, const size_t* wave_counts,
+                               size_t n_waves, bool only_if_idle = false);
 
     // Execute GGML_OP_GET_ROWS on a virtual STREAMMOE_PLE weight tensor.
     // Reads indices from dst->src[1] via ggml_backend_tensor_get and writes
@@ -98,8 +106,9 @@ private:
         uint32_t next      = kInvalidSlot;
         uint16_t pin_epoch = 0;
         uint8_t  freq      = 0;
-        uint8_t  pad       = 0;
+        uint8_t  flags     = 0;
     };
+    static constexpr uint8_t kSlotFlagPrefetched = 1u;
     static_assert(sizeof(slot_meta_t) == 16, "slot_meta_t must be 16 bytes");
 
     struct hash_entry_t {
@@ -171,6 +180,11 @@ private:
                                         std::vector<uint32_t>& out_ids,
                                         std::vector<uint8_t>& out_data);
     void             async_prefetch_loop();
+    void             run_cached_wave_job(uint64_t cur_gen, size_t n_waves);
+    bool             enqueue_cached_waves(const int32_t* ids, const size_t* wave_counts,
+                                          size_t n_waves, bool is_prompt, bool only_if_idle);
+    bool             ensure_bg_dio();
+    bool             ensure_bg_staging(size_t bytes);
     void             wait_async_idle();
     enum ggml_status exec_get_rows_direct(ggml_tensor* dst);
 
@@ -234,20 +248,38 @@ private:
         uint32_t rid     = 0;
     };
 
-    // Background Direct I/O worker for large prefill direct-mode batches.
+    // Background Direct I/O worker for large prefill batches (direct & cached modes).
     std::mutex                 async_mtx_;
     std::condition_variable    async_cv_;
     std::thread                prefetch_thread_;
-    bool                       async_stop_         = false;
-    uint64_t                   async_job_gen_      = 0;
-    uint64_t                   async_job_done_gen_ = 0;
-    size_t                     async_waves_done_   = 0;
-    size_t                     async_total_waves_  = 0;
-    size_t                     async_active_waves_ = 0;
+    bool                       async_stop_             = false;
+    uint64_t                   async_job_gen_          = 0;
+    uint64_t                   async_job_done_gen_     = 0;
+    uint64_t                   cached_cancel_gen_      = 0;
+    size_t                     async_waves_done_       = 0;
+    size_t                     async_total_waves_      = 0;
+    size_t                     async_active_waves_     = 0;
+    size_t                     cached_consumed_waves_  = 0;
+    size_t                     cached_in_flight_rows_  = 0;
+    bool                       cached_prompt_active_   = false;
     std::vector<int32_t>       async_req_ids_;
     std::vector<size_t>        async_req_wave_counts_;
+    std::vector<size_t>        cached_wave_inserted_;
     std::vector<direct_wave_t> direct_waves_;
     std::vector<unresolved_row_t> tmp_unresolved_;
+
+    // Dedicated background DIO engine & scratch for lock-free cached-mode prefetch.
+    std::unique_ptr<async_dio_engine> bg_dio_;
+    std::vector<dio_file_t*>          bg_shards_;
+    uint8_t*                          bg_staging_       = nullptr;
+    size_t                            bg_staging_bytes_ = 0;
+    bool                              bg_dio_failed_    = false;
+    std::vector<uint32_t>             bg_missing_;
+    std::vector<fetch_item_t>         bg_fetch_items_;
+    std::vector<dio_span_t>           bg_spans_;
+    std::vector<aio_req_t>            bg_reqs_;
+    std::vector<aio_req_t*>           bg_done_;
+    std::vector<size_t>               bg_span_buf_off_;
 
     // Reusable hot-path scratch vectors to avoid per-call heap churn.
     std::vector<int32_t>      tmp_ids_;

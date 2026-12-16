@@ -384,7 +384,7 @@ index 4c430861d..9aab2fb12 100644
  }
  
 diff --git a/include/llama.h b/include/llama.h
-index b4a6ee628..45c764be7 100644
+index b4a6ee628..46dede57b 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -12,6 +12,10 @@
@@ -430,6 +430,24 @@ index b4a6ee628..45c764be7 100644
  
      LLAMA_API int64_t llama_time_us(void);
  
+@@ -1017,6 +1032,17 @@ extern "C" {
+               struct llama_batch   batch),
+             "use llama_process with LLAMA_PROCESS_TYPE_DECODE instead");
+ 
++#ifdef STREAM_MOE_ROUTE_B
++    // Optional full-prompt lookahead prefetch for bounded RAM PLE cache.
++    // `tokens` holds [0..n_tokens) where [0..n_past) is already cached prefix
++    // (used for n-gram history) and [n_past..n_tokens) will be prefilled.
++    LLAMA_API void llama_ple_prefetch_tokens(
++            struct llama_context * ctx,
++            const llama_token    * tokens,
++            int32_t                n_tokens,
++            int32_t                n_past);
++#endif
++
+     //
+     // Extended batch API
+     //
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index 426c48741..b4badef49 100644
 --- a/src/CMakeLists.txt
@@ -442,7 +460,7 @@ index 426c48741..b4badef49 100644
 +# StreamMoE route-B engine sources live in the parent repo (no-op when building standalone without it).
 +include(${CMAKE_CURRENT_SOURCE_DIR}/../../../src/cmake/stmoe_routeb_sources.cmake OPTIONAL)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 15d644e41..a7c10a9a8 100644
+index 15d644e41..795d246c3 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,4 +1,7 @@
@@ -647,15 +665,15 @@ index 15d644e41..a7c10a9a8 100644
          if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              ret = GGML_STATUS_ALLOC_FAILED;
-@@ -1866,8 +1961,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1866,7 +1961,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          }
  
          gf_res_prev_active = res;
 +#ifdef STREAM_MOE_ROUTE_B
 +        gf_res_prev_valid[sched_slot] = true;
 +#endif
-     }
- 
++    }
++
 +#ifdef STREAM_MOE_ROUTE_B
 +    if (sched_alt && model.route_b_enabled()) {
 +        for (auto & b : backends) {
@@ -665,12 +683,11 @@ index 15d644e41..a7c10a9a8 100644
 +                break;
 +            }
 +        }
-+    }
+     }
 +#endif
-+
+ 
      // set the input data for the input tensors
      {
-         //const auto t_start_us = ggml_time_us();
 @@ -2152,7 +2262,15 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
      return false; // all sequences use backend sampling
  }
@@ -687,7 +704,27 @@ index 15d644e41..a7c10a9a8 100644
      if (!memory) {
          LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
          return encode(batch_inp);
-@@ -2528,6 +2646,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2379,6 +2497,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+     }
+ 
++#ifdef STREAM_MOE_ROUTE_B
++    // Batch-level PLE lookahead fallback for callers that do not invoke llama_ple_prefetch_tokens()
++    // at prompt start (skipped automatically if a prompt-level prefetch queue is already active).
++    if (model.per_layer_tok_embd != nullptr && batch_inp.tokens.size() > cparams.n_ubatch) {
++        std::vector<llama_token> ple_toks;
++        ple_toks.reserve(batch_inp.tokens.size());
++        for (const auto & tok : batch_inp.tokens) {
++            ple_toks.push_back(tok.id);
++        }
++        ple_prefetch_tokens(ple_toks.data(), (int32_t) ple_toks.size(), 0, /*only_if_idle=*/true);
++    }
++#endif
++
+     do {
+         const auto & ubatch = mctx->get_ubatch();
+ 
+@@ -2528,6 +2659,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          // [TAG_EXTRACT_TARGET_EMBEDDINGS]
          bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
  
@@ -698,7 +735,7 @@ index 15d644e41..a7c10a9a8 100644
          // extract nextn embeddings before
          // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
          {
-@@ -2564,6 +2686,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2564,6 +2699,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
              copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
              copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
@@ -706,7 +743,7 @@ index 15d644e41..a7c10a9a8 100644
          }
  
          n_outputs_prev += n_outputs;
-@@ -3050,6 +3173,9 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3050,6 +3186,9 @@ ggml_cgraph * llama_context::graph_reserve(
          res->reset();
      }
      gf_res_prev_active = nullptr;
@@ -716,7 +753,7 @@ index 15d644e41..a7c10a9a8 100644
  
      // store the n_outputs as it is, and restore it afterwards
      // TODO: not sure if needed, might simplify in the future by removing this
-@@ -3069,6 +3195,9 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3069,6 +3208,9 @@ ggml_cgraph * llama_context::graph_reserve(
      res->reset();
  
      auto * gf = model.build_graph(gparams);
@@ -726,7 +763,7 @@ index 15d644e41..a7c10a9a8 100644
  
      // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
      if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
-@@ -3177,6 +3306,10 @@ ggml_status llama_context::graph_compute(
+@@ -3177,6 +3319,10 @@ ggml_status llama_context::graph_compute(
  
      copy_experts.reset();
  
@@ -737,7 +774,7 @@ index 15d644e41..a7c10a9a8 100644
      auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
-@@ -3286,12 +3419,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3286,12 +3432,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
  }
  
  llm_graph_cb llama_context::graph_get_cb() const {
@@ -756,7 +793,7 @@ index 15d644e41..a7c10a9a8 100644
  
          // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
          // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
-@@ -4212,6 +4351,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+@@ -4212,6 +4364,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
              ggml_backend_t             backend = backend_ptr.get();
              ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
              ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
@@ -768,7 +805,7 @@ index 15d644e41..a7c10a9a8 100644
          }
      }
      return ret;
-@@ -4367,9 +4511,15 @@ void llama_context::opt_epoch_iter(
+@@ -4367,9 +4524,15 @@ void llama_context::opt_epoch_iter(
  
              // the optimizer graph is allocated outside sched, so the next decode must rebuild
              gf_res_prev_active = nullptr;
@@ -784,7 +821,7 @@ index 15d644e41..a7c10a9a8 100644
  
              struct ggml_context * ctx_compute_opt;
              {
-@@ -4484,6 +4634,9 @@ llama_context_params llama_context_default_params() {
+@@ -4484,6 +4647,9 @@ llama_context_params llama_context_default_params() {
          /*.yarn_orig_ctx               =*/ 0,
          /*.cb_eval                     =*/ nullptr,
          /*.cb_eval_user_data           =*/ nullptr,
@@ -794,7 +831,7 @@ index 15d644e41..a7c10a9a8 100644
          /*.type_k                      =*/ GGML_TYPE_F16,
          /*.type_v                      =*/ GGML_TYPE_F16,
          /*.moe_cache_size              =*/ 0,
-@@ -4507,6 +4660,9 @@ llama_context_params llama_context_default_params() {
+@@ -4507,6 +4673,9 @@ llama_context_params llama_context_default_params() {
  llama_context * llama_init_from_model(
                   llama_model * model,
          llama_context_params   params) {
@@ -804,11 +841,52 @@ index 15d644e41..a7c10a9a8 100644
      if (!model) {
          LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
          return nullptr;
+@@ -5127,6 +5296,30 @@ int llama_context::decode(const llama_batch & batch_inp) {
+     return decode(*compat.batch_ext);
+ }
+ 
++#ifdef STREAM_MOE_ROUTE_B
++void llama_context::ple_prefetch_tokens(const llama_token * tokens, int32_t n_tokens, int32_t n_past, bool only_if_idle) {
++    if (!model.per_layer_tok_embd || !tokens || n_tokens <= 0 || n_past >= n_tokens) {
++        return;
++    }
++    const int32_t n_ub = (int32_t) std::max<uint32_t>(1u, cparams.n_ubatch);
++    std::vector<int32_t> ids;
++    std::vector<size_t>  wave_counts;
++    if (model.ple_compute_row_ids(tokens, n_tokens, n_past, n_ub, ids, wave_counts)) {
++        stream_moe::stream_moe_prefetch_ple_prompt_waves(
++                model.per_layer_tok_embd, ids.data(), wave_counts.data(), wave_counts.size(), only_if_idle);
++    }
++}
++
++void llama_ple_prefetch_tokens(
++        llama_context     * ctx,
++        const llama_token * tokens,
++        int32_t             n_tokens,
++        int32_t             n_past) {
++    if (!ctx) return;
++    ctx->ple_prefetch_tokens(tokens, n_tokens, n_past, /*only_if_idle=*/false);
++}
++#endif
++
+ ///
+ 
+ int32_t llama_encode(
 diff --git a/src/llama-context.h b/src/llama-context.h
-index e7ababe51..e9127f961 100644
+index e7ababe51..a0e3b73a0 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -289,6 +289,7 @@ public:
+@@ -167,6 +167,9 @@ struct llama_context {
+     // compat version
+     int encode(const llama_batch & batch_inp);
+     int decode(const llama_batch & batch_inp);
++#ifdef STREAM_MOE_ROUTE_B
++    void ple_prefetch_tokens(const llama_token * tokens, int32_t n_tokens, int32_t n_past, bool only_if_idle = false);
++#endif
+ 
+     //
+     // state save/load
+@@ -289,6 +292,7 @@ public:
  
      bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
  
@@ -816,7 +894,7 @@ index e7ababe51..e9127f961 100644
  private:
      llm_graph_result * get_gf_res_prev();
  
-@@ -409,6 +410,17 @@ private:
+@@ -409,6 +413,17 @@ private:
      std::vector<swap_info> output_swaps;
  
      ggml_backend_sched_ptr sched;
@@ -834,7 +912,7 @@ index e7ababe51..e9127f961 100644
  
      sched_params sched_params_cur;
  
-@@ -462,6 +474,9 @@ private:
+@@ -462,6 +477,9 @@ private:
      llm_graph_result_ptr gf_res_reserve;
  
      llm_graph_result * gf_res_prev_active = nullptr;
@@ -892,11 +970,129 @@ index bf14ad6f2..5c87b7750 100644
  
      const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
  
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 56f432f27..dfe3ea234 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1046,6 +1046,10 @@ struct llama_model {
+     void print_info() const;
+ 
+     ggml_backend_dev_t dev_layer(int il) const;
++    ggml_backend_dev_t dev_layer_physical(int il) const;
++    ggml_backend_dev_t dev_kv_physical(int il) const;
++    bool route_b_enabled() const;
++    const void * route_b_key() const;
+     ggml_backend_dev_t dev_output() const;
+ 
+     ggml_backend_buffer_type_t select_buft(int il) const;
+@@ -1092,6 +1096,27 @@ struct llama_model {
+     // optional, runs after the scale pass
+     virtual void post_arch_tensors(llama_model_loader &) {}
+ 
++#ifdef STREAM_MOE_ROUTE_B
++    // Compute PLE/Engram row IDs for [n_past, n_tokens) using tokens[0..n_past) as
++    // n-gram history, partitioned into waves of n_ubatch tokens (one wave per ubatch
++    // per PLE module). Returns false if this model has no PLE table.
++    virtual bool ple_compute_row_ids(
++            const llama_token * tokens,
++            int32_t             n_tokens,
++            int32_t             n_past,
++            int32_t             n_ubatch,
++            std::vector<int32_t> & out_ids,
++            std::vector<size_t>  & out_wave_counts) const {
++        GGML_UNUSED(tokens);
++        GGML_UNUSED(n_tokens);
++        GGML_UNUSED(n_past);
++        GGML_UNUSED(n_ubatch);
++        GGML_UNUSED(out_ids);
++        GGML_UNUSED(out_wave_counts);
++        return false;
++    }
++#endif
++
+ protected:
+     llama_model_params params;
+ 
 diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
-index 8011859a7..539ec82ac 100644
+index 8011859a7..26b71a59a 100644
 --- a/src/models/deepseek41.cpp
 +++ b/src/models/deepseek41.cpp
-@@ -1011,7 +1011,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
+@@ -279,6 +279,74 @@ void llama_model_deepseek41::engram_hash(int e, const llama_ubatch & ubatch, con
+     }
+ }
+ 
++#ifdef STREAM_MOE_ROUTE_B
++bool llama_model_deepseek41::ple_compute_row_ids(
++        const llama_token * tokens,
++        int32_t             n_tokens,
++        int32_t             n_past,
++        int32_t             n_ubatch,
++        std::vector<int32_t> & out_ids,
++        std::vector<size_t>  & out_wave_counts) const {
++    if (!per_layer_tok_embd || hparams.ple_n_heads == 0 || !tokens || n_ubatch <= 0 || engram_token_map.empty()) {
++        return false;
++    }
++    if (n_past < 0) n_past = 0;
++    if (n_past >= n_tokens) return false;
++
++    int n_engram = 0;
++    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++        if (hparams.is_ple(il)) ++n_engram;
++    }
++    if (n_engram == 0) return false;
++
++    const int64_t n_gram = hparams.ple_ngram_size;
++    const int64_t n_head = hparams.ple_heads_per_ngram;
++    const int64_t n_cols = hparams.ple_n_heads;
++    const int64_t pad    = engram_token_map[hparams.engram_pad_id];
++    const int32_t n_eval = n_tokens - n_past;
++
++    const auto cid = [&](llama_token t) -> int64_t {
++        return t < 0 || t >= (llama_token) engram_token_map.size() ? DSV41_ENGRAM_DEAD : engram_token_map[t];
++    };
++
++    out_ids.clear();
++    out_ids.reserve((size_t) n_eval * (size_t) n_cols * (size_t) n_engram);
++    out_wave_counts.clear();
++    out_wave_counts.reserve((((size_t) n_eval + (size_t) n_ubatch - 1) / (size_t) n_ubatch) * (size_t) n_engram);
++
++    std::vector<uint64_t> toks(n_gram);
++    for (int32_t u0 = n_past; u0 < n_tokens; u0 += n_ubatch) {
++        const int32_t u1 = std::min(u0 + n_ubatch, n_tokens);
++        for (int e = 0; e < n_engram; ++e) {
++            const uint64_t * mult   = hparams.ple_layer_multipliers.data() + (size_t) e * n_gram;
++            const uint32_t * primes = hparams.ple_head_vocab_sizes.data()  + (size_t) e * n_cols;
++            const uint32_t * offs   = hparams.ple_head_offsets.data()      + (size_t) e * n_cols;
++            const size_t wave_start = out_ids.size();
++            for (int32_t p = u0; p < u1; ++p) {
++                int64_t c = (tokens[p] == LLAMA_TOKEN_NULL) ? DSV41_ENGRAM_DEAD : cid(tokens[p]);
++                bool blocked = (c == DSV41_ENGRAM_DEAD);
++                toks[0] = blocked ? pad : c;
++                for (int64_t s = 1; s < n_gram; ++s) {
++                    c = (p - s < 0) ? DSV41_ENGRAM_DEAD : cid(tokens[p - s]);
++                    blocked = blocked || (c == DSV41_ENGRAM_DEAD);
++                    toks[s] = blocked ? pad : c;
++                }
++                uint64_t rolling = toks[0] * mult[0];
++                for (int64_t o = 1; o < n_gram; ++o) {
++                    rolling ^= toks[o] * mult[o];
++                    for (int64_t h = 0; h < n_head; ++h) {
++                        const int64_t col = (o - 1) * n_head + h;
++                        out_ids.push_back((int32_t) (rolling % primes[col] + offs[col]));
++                    }
++                }
++            }
++            out_wave_counts.push_back(out_ids.size() - wave_start);
++        }
++    }
++    return !out_wave_counts.empty();
++}
++#endif
++
+ static std::vector<uint8_t> pruning_helper(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context * mctx, int64_t keep_window) {
+     const auto & output_pos = mctx->get_output_pos();
+     if (!output_pos.empty()) {
+@@ -1011,7 +1079,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
          ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
          rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
          cb(rows, "engram_rows", il);
@@ -906,8 +1102,96 @@ index 8011859a7..539ec82ac 100644
          engram_rows.push_back(rows);
      }
      ggml_tensor * engram_keep = nullptr;
+diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
+index 2725c33a1..5fbb969c2 100644
+--- a/src/models/gemma4.cpp
++++ b/src/models/gemma4.cpp
+@@ -431,7 +431,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+         }
+         cur = build_norm(cur,
+                 model.layers[il].ffn_post_norm, nullptr,
+-                LLM_NORM_RMS, -1);
++                LLM_NORM_RMS, il);
+         cb(cur, "ffn_post_norm", il);
+ 
+         // residual connection
+@@ -690,3 +690,37 @@ int64_t llm_graph_input_gemma4_prune::max_outputs_per_slice(const llama_ubatch &
+     }
+     return res;
+ }
++
++#ifdef STREAM_MOE_ROUTE_B
++bool llama_model_gemma4::ple_compute_row_ids(
++        const llama_token * tokens,
++        int32_t             n_tokens,
++        int32_t             n_past,
++        int32_t             n_ubatch,
++        std::vector<int32_t> & out_ids,
++        std::vector<size_t>  & out_wave_counts) const {
++    if (!per_layer_tok_embd || !tokens || n_ubatch <= 0) {
++        return false;
++    }
++    if (n_past < 0) n_past = 0;
++    if (n_past >= n_tokens) return false;
++
++    const int32_t n_eval = n_tokens - n_past;
++    const int64_t n_rows = per_layer_tok_embd->ne[1];
++    out_ids.clear();
++    out_ids.reserve((size_t) n_eval);
++    out_wave_counts.clear();
++    out_wave_counts.reserve(((size_t) n_eval + (size_t) n_ubatch - 1) / (size_t) n_ubatch);
++
++    for (int32_t u0 = n_past; u0 < n_tokens; u0 += n_ubatch) {
++        const int32_t u1 = std::min(u0 + n_ubatch, n_tokens);
++        const size_t wave_start = out_ids.size();
++        for (int32_t p = u0; p < u1; ++p) {
++            const llama_token t = tokens[p];
++            out_ids.push_back((t >= 0 && t < n_rows) ? (int32_t) t : 0);
++        }
++        out_wave_counts.push_back(out_ids.size() - wave_start);
++    }
++    return !out_wave_counts.empty();
++}
++#endif
+diff --git a/src/models/models.h b/src/models/models.h
+index ebb1f2113..c5ebe73c6 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -1005,6 +1005,10 @@ struct llama_model_gemma4 : public llama_model_base {
+     };
+ 
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++#ifdef STREAM_MOE_ROUTE_B
++    bool ple_compute_row_ids(const llama_token * tokens, int32_t n_tokens, int32_t n_past, int32_t n_ubatch,
++            std::vector<int32_t> & out_ids, std::vector<size_t> & out_wave_counts) const override;
++#endif
+ };
+ 
+ struct llama_model_gemma4_assistant : public llama_model_base {
+@@ -1549,6 +1553,10 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
+     int engram_index(int il) const;
+ 
+     void engram_hash(int e, const llama_ubatch & ubatch, const std::vector<llama_token> & prev, std::vector<int32_t> & out) const;
++#ifdef STREAM_MOE_ROUTE_B
++    bool ple_compute_row_ids(const llama_token * tokens, int32_t n_tokens, int32_t n_past, int32_t n_ubatch,
++            std::vector<int32_t> & out_ids, std::vector<size_t> & out_wave_counts) const override;
++#endif
+ 
+     struct graph : public llama_model_deepseek4::graph {
+         graph(const llm_graph_params & params);
+@@ -3146,6 +3154,10 @@ struct llama_model_qwen4exp : public llama_model_base {
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
++#ifdef STREAM_MOE_ROUTE_B
++    bool ple_compute_row_ids(const llama_token * tokens, int32_t n_tokens, int32_t n_past, int32_t n_ubatch,
++            std::vector<int32_t> & out_ids, std::vector<size_t> & out_wave_counts) const override;
++#endif
+ 
+     struct graph : public llm_build_delta_net_base {
+         graph(const llm_graph_params & params);
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 83c00b2ff..8eeea8f09 100644
+index 83c00b2ff..db5f37f4c 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -478,8 +478,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
@@ -921,6 +1205,71 @@ index 83c00b2ff..8eeea8f09 100644
      }
  
      ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+@@ -1385,6 +1387,64 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+ }
+ 
++#ifdef STREAM_MOE_ROUTE_B
++bool llama_model_qwen4exp::ple_compute_row_ids(
++        const llama_token * tokens,
++        int32_t             n_tokens,
++        int32_t             n_past,
++        int32_t             n_ubatch,
++        std::vector<int32_t> & out_ids,
++        std::vector<size_t>  & out_wave_counts) const {
++    if (!per_layer_tok_embd || hparams.ple_n_heads == 0 || !tokens || n_ubatch <= 0) {
++        return false;
++    }
++    if (n_past < 0) n_past = 0;
++    if (n_past >= n_tokens) return false;
++
++    const llama_token img_tok = hparams.ple_image_token_id != 0
++        ? (llama_token) hparams.ple_image_token_id
++        : (llama_token) hparams.ple_eos_token_id;
++    const int64_t n_gram   = hparams.ple_ngram_size;
++    const int64_t n_heads  = hparams.ple_n_heads;
++    const int64_t per_gram = hparams.ple_heads_per_ngram;
++    const int64_t eos      = hparams.ple_eos_token_id;
++    const int32_t n_eval   = n_tokens - n_past;
++
++    out_ids.clear();
++    out_ids.reserve((size_t) n_eval * (size_t) n_heads);
++    out_wave_counts.clear();
++    out_wave_counts.reserve(((size_t) n_eval + (size_t) n_ubatch - 1) / (size_t) n_ubatch);
++
++    int64_t ctx[LLAMA_MAX_PLE_NGRAM];
++    for (int32_t u0 = n_past; u0 < n_tokens; u0 += n_ubatch) {
++        const int32_t u1 = std::min(u0 + n_ubatch, n_tokens);
++        const size_t wave_start = out_ids.size();
++        for (int32_t p = u0; p < u1; ++p) {
++            ctx[0] = (tokens[p] == LLAMA_TOKEN_NULL) ? img_tok : tokens[p];
++            bool cut = false;
++            for (int64_t s = 1; s < n_gram; ++s) {
++                const llama_token t = (cut || p - s < 0) ? LLAMA_TOKEN_NULL : tokens[p - s];
++                cut = cut || t < 0 || t == eos;
++                ctx[s] = cut ? eos : t;
++            }
++            for (int64_t n = 2; n <= n_gram; ++n) {
++                uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
++                for (int64_t j = 1; j < n; ++j) {
++                    mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
++                }
++                const int64_t base = (n - 2) * per_gram;
++                for (int64_t g = 0; g < per_gram; ++g) {
++                    const int64_t h_i = base + g;
++                    out_ids.push_back((int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]));
++                }
++            }
++        }
++        out_wave_counts.push_back(out_ids.size() - wave_start);
++    }
++    return !out_wave_counts.empty();
++}
++#endif
++
+ // Read a conv history out of its own recurrent row and write the new tail back.
+ // The shared build_conv_state cannot do this: qwen4exp has two such rows per layer.
+ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
 index f033ce8d6..141a4fb58 100644
 --- a/tools/server/server-common.cpp
@@ -950,7 +1299,7 @@ index f75796024..b82e4b590 100644
      // these are absolute timestamps (in us)
      // note: must be signed - they are subtracted before the later ones are set
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 65a1077ad..59dc3d60e 100644
+index 65a1077ad..89185bba3 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -24,6 +24,9 @@
@@ -995,7 +1344,27 @@ index 65a1077ad..59dc3d60e 100644
          const bool has_mmproj = !params.mmproj.path.empty();
          const bool has_draft = params.speculative.has_dft();
          const bool spec_mtp = std::find(params_base.speculative.types.begin(),
-@@ -5010,6 +5023,9 @@ private:
+@@ -4310,6 +4323,19 @@ private:
+ 
+                         slot.prompt.tokens.keep_first(n_past);
+ 
++#ifdef STREAM_MOE_ROUTE_B
++                        // Kick off full-prompt PLE lookahead prefetch (bounded by cache backpressure)
++                        // before the first batch enters llama_decode().
++                        if (slot.task->n_tokens() - n_past > (int32_t) n_ubatch) {
++                            const int32_t n_all = slot.task->n_tokens();
++                            std::vector<llama_token> ple_toks(n_all);
++                            for (int32_t i = 0; i < n_all; ++i) {
++                                ple_toks[i] = input_tokens[i];
++                            }
++                            llama_ple_prefetch_tokens(ctx_tgt, ple_toks.data(), n_all, n_past);
++                        }
++#endif
++
+                         // this is to signal the client that the request has started processing
+                         if (slot.task->params.stream) {
+                             if (slot.task->params.return_progress) {
+@@ -5010,6 +5036,9 @@ private:
              for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
                  n_accepted_per_pos[i]++;
              }

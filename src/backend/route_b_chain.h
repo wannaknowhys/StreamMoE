@@ -217,5 +217,10 @@ struct moe_layer_plan_t {
 const moe_layer_plan_t * moe_chain_layer_plan(int32_t layer);
 
 void stream_moe_prefetch_ple_nodes(const struct ggml_cgraph* cgraph);
+void stream_moe_prefetch_ple_prompt_waves(const struct ggml_tensor* ple_tensor,
+                                          const int32_t* ids,
+                                          const size_t* wave_counts,
+                                          size_t n_waves,
+                                          bool only_if_idle);
 
 } // namespace stream_moe
