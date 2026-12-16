@@ -477,6 +477,8 @@ bool expert_scheduler::submit_move(uint32_t layer, uint32_t expert,
         std::fprintf(stderr, "[move] L%u E%u pool %u->%u bytes=%zu\n", layer, expert, src_pool, dst_pool,
                      (size_t) ssp->cols.size() * (ssp->cols.empty() ? 0 : ssp->cols[0].stride));
 #endif
+    if (src_pool == 0 && dst_pool != 0) n_moves_r2v_.fetch_add(1, std::memory_order_relaxed);
+    else if (src_pool != 0 && dst_pool == 0) n_moves_v2r_.fetch_add(1, std::memory_order_relaxed);
     moves_in_flight_.fetch_add(1, std::memory_order_relaxed);
     t.high_priority = high_priority;
     {
@@ -734,6 +736,28 @@ void expert_scheduler::drain_moves() {
                     const uint32_t mg = group_of(t.layer);
                     const double exp_mb = (mg != static_cast<uint32_t>(-1)) ? group_expert_mb(mg) : 12.0;
                     hw_profile_store::instance().record_dma_h2d(pool_device_name(t.dst_pool), m_ns, exp_mb);
+                }
+            }
+            if (policy_cfg_.bbr_promo_cc && t.req_tsc > 0 && t.done_tsc > t.req_tsc) {
+                const double rtt_ns = static_cast<double>(tsc_delta_ns(t.done_tsc - t.req_tsc));
+                move_rtt_ema_ns_ = (move_rtt_ema_ns_ == 0.0) ? rtt_ns : (move_rtt_ema_ns_ * 0.85 + rtt_ns * 0.15);
+                if (move_rtt_base_ns_ == 0.0 || rtt_ns < move_rtt_base_ns_) {
+                    move_rtt_base_ns_ = (move_rtt_base_ns_ == 0.0) ? rtt_ns : (move_rtt_base_ns_ * 0.8 + rtt_ns * 0.2);
+                } else if (moves_in_flight_.load(std::memory_order_relaxed) <= 1) {
+                    move_rtt_base_ns_ = move_rtt_base_ns_ * 0.95 + rtt_ns * 0.05;
+                } else {
+                    move_rtt_base_ns_ = std::min(move_rtt_ema_ns_, move_rtt_base_ns_ * 1.001);
+                }
+                if (++move_knee_samples_ >= 16u && move_rtt_base_ns_ > 0.0) {
+                    move_knee_samples_ = 0;
+                    const double ratio = move_rtt_ema_ns_ / move_rtt_base_ns_;
+                    if (ratio > 1.80) {
+                        if (bbr_promo_max_if_ > 1u) --bbr_promo_max_if_;
+                        bbr_promo_admit_margin_ = std::min(4.0, bbr_promo_admit_margin_ * 1.25);
+                    } else if (ratio < 1.30) {
+                        if (bbr_promo_max_if_ < policy_cfg_.promo_max_if) ++bbr_promo_max_if_;
+                        bbr_promo_admit_margin_ = std::max(policy_cfg_.promo_admit_margin, bbr_promo_admit_margin_ * 0.92);
+                    }
                 }
             }
             // dst slot: IO_INFLIGHT (reserved at submit) -> READY; dir entry lands.
@@ -1018,21 +1042,28 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
                 if (!allow_fresh && last == 0 && (s < prefetched_slot_.size() && prefetched_slot_[s])) continue;
                 double val = 0.0;
                 if (is_non_llc) {
-                    // VRAM residency: rank directly by long-horizon Decayed-LFU across all layers
-                    // with recency tie-break and mild preference to overwrite replicated copies.
                     const size_t idx = static_cast<size_t>(L_u) * topo_->n_expert + e;
                     const double lfu = (idx < lfu_snap_.size()) ? lfu_snap_[idx] : 0.0;
                     const uint64_t recency = (cur > last) ? (cur - last) : 0;
-                    const double base = lfu + 1e-6 / (1.0 + static_cast<double>(recency));
-                    const double miss_cost = has_replica_in_lower(L_u, e) ? 1.0 : 1.08;
-                    val = base * miss_cost;
+                    double base = lfu + 1e-6 / (1.0 + static_cast<double>(recency));
+                    if (policy_cfg_.vram_use_dmod) {
+                        const double d_den = std::pow(static_cast<double>(d_mod), policy_cfg_.vram_dmod_pow);
+                        base /= std::max(1.0, d_den);
+                    }
+                    const double rep_mult = has_replica_in_lower(L_u, e) ? (1.08 * policy_cfg_.vram_replica_mult) : 1.08;
+                    val = base * rep_mult;
                 } else if (has_replica_in_higher(L_u, e)) {
-                    // Redundant LLC replica of an upper-tier expert: strictly lower priority than
-                    // any sole copy so RAM never evicts a unique expert to disk while duplicates exist.
-                    // Among duplicates, evict the hottest upper-tier expert first (least likely to demote).
                     const size_t idx = static_cast<size_t>(L_u) * topo_->n_expert + e;
                     const double lfu = (idx < lfu_snap_.size()) ? lfu_snap_[idx] : 0.0;
-                    val = 1e-9 / (1.0 + lfu);
+                    if (policy_cfg_.ram_replica_inv_lfu) {
+                        val = policy_cfg_.ram_replica_mult / (1.0 + lfu);
+                    } else {
+                        const double p_stat = stats_.get_combined_prob(L_u, e);
+                        double p_hit = (p_stat > 0.0)
+                            ? ((b_eff == 1u) ? p_stat : (1.0 - std::pow(1.0 - std::min(p_stat, 0.999), static_cast<double>(b_eff))))
+                            : ((b_eff >= 16u) ? 0.5 : (1.0 / (1.0 + static_cast<double>((cur > last) ? (cur - last) : 0))));
+                        val = std::max(1e-9, (p_hit * sole_cost * policy_cfg_.ram_replica_mult) / dist_denom);
+                    }
                 } else {
                     const double p_stat = stats_.get_combined_prob(L_u, e);
                     double p_hit = 0.0;
@@ -1104,7 +1135,16 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
             return victim;
         }
         bool allow_demote = true;
-        if (active_present_ && group_of(active_layer_) == gidx && active_n_left_ > 0) {
+        if (policy_cfg_.vram_drop_lfu_thresh >= 0.0 &&
+            (stats_.total_historical_tokens() > 0 || n_telemetry_events_.load(std::memory_order_relaxed) > 0)) {
+            const size_t vidx = static_cast<size_t>(v_layer) * topo_->n_expert + v_expert;
+            const double v_lfu = (vidx < lfu_snap_.size()) ? lfu_snap_[vidx] : 0.0;
+            if (v_lfu <= policy_cfg_.vram_drop_lfu_thresh) {
+                allow_demote = false;
+                n_vram_direct_drops_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (allow_demote && active_present_ && group_of(active_layer_) == gidx && active_n_left_ > 0) {
             uint32_t slack = 0;
             for (const auto& s : subpools_) {
                 if (s.group != gidx || s.n_slots == 0) continue;
@@ -1131,6 +1171,7 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
                     SCHED_DIAG("expert_scheduler: async demote L" << v_layer << " E" << v_expert
                               << " pool " << pool << " slot " << victim
                               << " -> pool " << lower_pool << " slot " << dst);
+                    n_alloc_evict_stalls_.fetch_add(1, std::memory_order_relaxed);
                     return -1;   // src slot stays EVICTING until drain_moves frees it
                 }
                 dir_->transition(v_layer, v_expert, lower_pool, EXPERT_ABSENT, SLOT_UNASSIGNED);
@@ -2088,9 +2129,9 @@ void expert_scheduler::maybe_promote_reactive(uint32_t layer, uint32_t n_t,
     if (gidx >= group_tiers_.size() || group_tiers_[gidx].size() < 2) return;
 
     const uint32_t dst_pool = group_tiers_[gidx][0];
-    static constexpr uint32_t MAX_REACTIVE_IF = 4u;
+    const uint32_t MAX_REACTIVE_IF = policy_cfg_.bbr_promo_cc ? bbr_promo_max_if_ : policy_cfg_.promo_max_if;
     const uint32_t cur_if = moves_in_flight_.load(std::memory_order_relaxed);
-    if (cur_if >= MAX_REACTIVE_IF) return;
+    if (MAX_REACTIVE_IF == 0u || cur_if >= MAX_REACTIVE_IF) return;
 
     const uint32_t B = std::max<uint32_t>(1u, n_t);
     const double exp_mb = group_expert_mb(gidx);
@@ -2122,7 +2163,7 @@ void expert_scheduler::maybe_promote_reactive(uint32_t layer, uint32_t n_t,
         if (!in_lower) continue;
 
         const double score = stats_.get_lfu_score(layer, e);
-        if (score <= 0.0 && dev_faster) continue;
+        if ((score <= 0.0 || score < policy_cfg_.promo_min_lfu) && dev_faster) continue;
 
         if (n_cand < k_lim) {
             uint32_t pos = n_cand++;
@@ -2151,7 +2192,8 @@ void expert_scheduler::maybe_promote_reactive(uint32_t layer, uint32_t n_t,
     for (uint32_t i = 0; i < n_cand; ++i) {
         if (moves_in_flight_.load(std::memory_order_relaxed) >= MAX_REACTIVE_IF) break;
         const double min_val = dev_faster ? top_s[i] : 0.0;
-        if (!promote_expert_nine(layer, top_e[i], dst_pool, protect_L, min_val, 1.08)) {
+        const double margin = policy_cfg_.bbr_promo_cc ? bbr_promo_admit_margin_ : policy_cfg_.promo_admit_margin;
+        if (!promote_expert_nine(layer, top_e[i], dst_pool, protect_L, min_val, margin)) {
             continue;
         }
         ++path_a_moves_this_layer_;

@@ -143,6 +143,12 @@ if(WIN32)
 endif()
 add_test(NAME test_scheduler COMMAND test_scheduler WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
+add_executable(sim_scheduler src/backend/scheduler.cpp src/io/staging_reader.cpp ${ASYNC_DIO_SRC} src/pool/expert_stats.cpp tests/sim_scheduler.cpp)
+streammoe_inc(sim_scheduler)
+if(WIN32)
+    target_link_libraries(sim_scheduler PRIVATE synchronization)
+endif()
+
 add_executable(test_slot tests/test_slot.cpp)
 streammoe_inc(test_slot)
 if(WIN32)

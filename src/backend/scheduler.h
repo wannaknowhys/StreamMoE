@@ -68,6 +68,23 @@ struct expert_handle_t {
 // ranges resolved at submit time - the worker never touches the scheduler, it
 // only memcpys. On completion the worker pushes the task to the done queue; the
 // scheduler thread performs the control-plane tail (drain_moves).
+struct sched_policy_cfg_t {
+    // VRAM eviction scoring (default: drop0.5_prot0.15_m1.5 + BBR move-RTT CC)
+    double   vram_replica_mult    = 0.15;       // frequency-reversible penalty when lower replica exists
+    bool     vram_use_dmod        = true;       // divide VRAM score by pow(d_mod, vram_dmod_pow)
+    double   vram_dmod_pow        = 0.50;
+    // RAM eviction scoring when VRAM replica exists
+    double   ram_replica_mult     = 0.15;       // frequency-reversible penalty when higher replica exists
+    bool     ram_replica_inv_lfu  = false;      // false: ram_val * ram_replica_mult
+    // VRAM direct drop (skip D2H demote when victim LFU <= threshold and no lower replica)
+    double   vram_drop_lfu_thresh = 0.5;        // <0 disabled
+    // Reactive promotion (maybe_promote_reactive)
+    double   promo_admit_margin   = 1.5;
+    uint32_t promo_max_if         = 2u;
+    double   promo_min_lfu        = 0.0;
+    bool     bbr_promo_cc         = true;       // BBR-style online move-lag congestion control
+};
+
 class expert_scheduler;
 struct move_task_t {
     uint32_t layer = 0, expert = 0;
@@ -410,6 +427,16 @@ public:
     uint32_t prefetch_budget()        const { return prefetch_budget_.load(std::memory_order_relaxed); }
     uint64_t telemetry_drops()        const { return telemetry_.drops(); }
     uint64_t telemetry_events()       const { return n_telemetry_events_.load(std::memory_order_relaxed); }
+    uint64_t moves_r2v()              const { return n_moves_r2v_.load(std::memory_order_relaxed); }
+    uint64_t moves_v2r()              const { return n_moves_v2r_.load(std::memory_order_relaxed); }
+    uint64_t vram_direct_drops()      const { return n_vram_direct_drops_.load(std::memory_order_relaxed); }
+    uint64_t alloc_evict_stalls()     const { return n_alloc_evict_stalls_.load(std::memory_order_relaxed); }
+    void     set_policy_cfg(const sched_policy_cfg_t& cfg) {
+        policy_cfg_ = cfg;
+        bbr_promo_max_if_ = cfg.promo_max_if;
+        bbr_promo_admit_margin_ = cfg.promo_admit_margin;
+    }
+    const sched_policy_cfg_t& policy_cfg() const { return policy_cfg_; }
 
     // Machine-level hardware capability profile hooks (Phase 2)
     uint32_t    n_experts_total() const { return topo_ ? topo_->n_expert : 0u; }
@@ -643,6 +670,16 @@ private:
     std::atomic<uint64_t>   n_pool_hits_[8]{};
     std::atomic<uint64_t>   n_pin_stalls_{0};
     std::atomic<uint64_t>   pin_stall_ns_{0};
+    std::atomic<uint64_t>   n_moves_r2v_{0};
+    std::atomic<uint64_t>   n_moves_v2r_{0};
+    std::atomic<uint64_t>   n_vram_direct_drops_{0};
+    std::atomic<uint64_t>   n_alloc_evict_stalls_{0};
+    sched_policy_cfg_t      policy_cfg_{};
+    double                  move_rtt_ema_ns_ = 0.0;
+    double                  move_rtt_base_ns_ = 0.0;
+    uint32_t                move_knee_samples_ = 0;
+    uint32_t                bbr_promo_max_if_ = 2u;
+    double                  bbr_promo_admit_margin_ = 1.5;
     std::atomic<bool>       prefetch_enabled_{true};
     std::atomic<uint32_t>   prefetch_budget_{4};
     uint32_t                prefetch_max_budget_ = 8;

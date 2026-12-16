@@ -48,6 +48,7 @@ set LLAMA_BUILD=%OUT%\llama-build
 if "%CMD%"=="llamalibs" goto llamalibs
 if "%CMD%"=="build" goto build
 if "%CMD%"=="test" goto test
+if "%CMD%"=="sim" goto sim
 if "%CMD%"=="clean" goto clean
 if "%CMD%"=="convert" goto convert
 if "%CMD%"=="harness" goto harness
@@ -291,6 +292,15 @@ echo [StreamMoE] Running ctest ...
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 echo [+] All unit tests passed for tag %TAG%!
 exit /b 0
+
+:sim
+"%CMAKE%" -S . -B "%OUT%\cmake" -G Ninja -DCMAKE_MAKE_PROGRAM="%NINJA%" -DCMAKE_C_COMPILER="%CLANG%" -DCMAKE_CXX_COMPILER="%CLANGXX%" -DCMAKE_RC_COMPILER="%RC%" -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_DIR="%CD%\%LLAMA_BUILD%" -DSTREAMMOE_LIBOMP="%LIBOMP%"
+if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
+"%NINJA%" -C "%OUT%\cmake" sim_scheduler
+if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
+copy /Y "%LIBOMP_DLL%" "%OUT%\bin\libomp.dll" >nul
+"%OUT%\bin\sim_scheduler.exe" %3
+exit /b %ERRORLEVEL%
 
 :asan
 rem ASan (AddressSanitizer) llama-server with route-B, using MSVC cl.exe - see
