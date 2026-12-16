@@ -260,7 +260,7 @@ public:
     // Multi-subpool prefill arena tail-slot borrowing (control-plane synchronized).
     // Route-B calls borrow_device_regions() for large prefill ubatches (n_tok > resident_ub)
     // and release_device_regions() when returning to decode or shrinking.
-    static constexpr size_t kBorrowRegionCount = 5; // carry1, carryN, sync, scratch, xfer
+    static constexpr size_t kBorrowRegionCount = 6; // carry1, carryN, sync, scratch, xfer, moe_exec
     struct borrowed_region_grant_t {
         void*    dev_buf       = nullptr; // ggml_backend_buffer_t of the owning subpool
         uint8_t* base_ptr      = nullptr; // exact device address (sp.base + base_off)

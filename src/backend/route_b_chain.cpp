@@ -43,12 +43,13 @@ struct shared_dev_buf_t {
 static std::unordered_map<std::string, shared_dev_buf_t> g_shared_dev_bufs;
 
 enum region_kind_t : size_t {
-    REG_CARRY1  = 0,
-    REG_CARRYN  = 1,
-    REG_SYNC    = 2,
-    REG_SCRATCH = 3,
-    REG_XFER    = 4,
-    REG_COUNT   = 5,
+    REG_CARRY1   = 0,
+    REG_CARRYN   = 1,
+    REG_SYNC     = 2,
+    REG_SCRATCH  = 3,
+    REG_XFER     = 4,
+    REG_MOE_EXEC = 5,
+    REG_COUNT    = 6,
 };
 
 struct region_slice_t {
@@ -122,7 +123,7 @@ struct region_plan_t {
     int64_t plan_n_tok = 0;
     region_slice_t regions[REG_COUNT];
     size_t off_carryN = 0, off_sync = 0, off_scratch = 0, off_xfer = 0;
-    size_t carry1_size = 0, carryN_size = 0, sync_size = 0, scratch_size = 0, xfer_size = 0;
+    size_t carry1_size = 0, carryN_size = 0, sync_size = 0, scratch_size = 0, xfer_size = 0, moe_exec_size = 0;
     size_t need = 0;
     std::unordered_map<const ggml_tensor*, size_t> carry1_off, carryN_off, sync_off, scratch_off, xfer_off;
     std::set<const ggml_tensor*> cross_device;   // carry a remote consumer reads
@@ -1077,11 +1078,9 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         plan.borrow_gen  = 0;
         for (size_t r = 0; r < REG_COUNT; ++r) plan.regions[r] = region_slice_t{};
 
+        plan.moe_exec_size = 0;
         if (!D.empty()) {
             plan.owns_buf = false;
-            const size_t reg_sizes[REG_COUNT] = {
-                plan.carry1_size, plan.carryN_size, plan.sync_size, plan.scratch_size, plan.xfer_size
-            };
             const int64_t res_ub = prefill_borrow_resident_ub();
             const int64_t max_ub = prefill_borrow_max_ub();
             const uint32_t max_pct = prefill_borrow_max_pct();
@@ -1089,6 +1088,55 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             const bool want_borrow = prefill_borrow_enabled() && bsched != nullptr &&
                                      max_pct > 0 && n_tok > res_ub &&
                                      (max_ub == 0 || n_tok <= max_ub);
+
+            if (want_borrow && !g_layer_exec.empty()) {
+                bool is_expert_dev = false;
+                auto ed_it = g_model_expert_pool_devs.find(g_active_model_key);
+                if (ed_it != g_model_expert_pool_devs.end()) {
+                    for (const auto & ed : ed_it->second) {
+                        if (ed == D) { is_expert_dev = true; break; }
+                    }
+                }
+                if (is_expert_dev) {
+                    auto align128 = [](size_t x) { return (x + 127u) & ~size_t(127u); };
+                    size_t max_moe_need = 0;
+                    for (const auto & lkv : g_layer_exec) {
+                        const moe_layer_exec_t & ex = lkv.second;
+                        size_t d_in = 0, d_out = 0, n_k = 0, n_t = 0;
+                        for (const ggml_tensor * cn : ex.compute) {
+                            if (!cn || cn->op != GGML_OP_MUL_MAT_ID) continue;
+                            if (d_in == 0 && cn->src[1]) d_in = static_cast<size_t>(cn->src[1]->ne[0]);
+                            if (n_k == 0 && cn->src[2]) {
+                                n_k = static_cast<size_t>(cn->src[2]->ne[0]);
+                                n_t = static_cast<size_t>(cn->src[2]->ne[1]);
+                            }
+                            d_out = static_cast<size_t>(cn->ne[0]);
+                        }
+                        if (!ex.compute.empty() && ex.compute.back()) {
+                            d_out = std::max(d_out, static_cast<size_t>(ex.compute.back()->ne[0]));
+                        }
+                        if (d_in == 0 || d_out == 0 || n_k == 0 || n_t == 0) continue;
+                        const size_t base = ex.layout_ok ? align128(ex.result_bytes) : 0;
+                        const size_t acc_reserve = align128(d_out * n_t * sizeof(float));
+                        const size_t cells = n_k * n_t;
+                        size_t bump = 0;
+                        if (n_k > 1) {
+                            bump += align128(cells * d_out * sizeof(float))
+                                  + align128(d_out * n_t * sizeof(float))
+                                  + align128(d_out * n_t * sizeof(float));
+                        }
+                        bump += align128(d_out * n_t * sizeof(float))
+                              + align128(d_in  * n_t * sizeof(float))
+                              + 4u * align128(cells * sizeof(float));
+                        max_moe_need = std::max(max_moe_need, align_up(base + acc_reserve + bump));
+                    }
+                    plan.moe_exec_size = max_moe_need;
+                }
+            }
+
+            const size_t reg_sizes[REG_COUNT] = {
+                plan.carry1_size, plan.carryN_size, plan.sync_size, plan.scratch_size, plan.xfer_size, plan.moe_exec_size
+            };
 
             bool borrowed_ok = false;
             if (want_borrow) {
@@ -1195,13 +1243,14 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                 }
                 if (plan.buf) {
                     char * sbase = static_cast<char *>(ggml_backend_buffer_get_base(plan.buf));
-                    const size_t offs[REG_COUNT] = { 0, plan.off_carryN, plan.off_sync, plan.off_scratch, plan.off_xfer };
-                    for (size_t r = 0; r < REG_COUNT; ++r) {
+                    const size_t offs[REG_COUNT] = { 0, plan.off_carryN, plan.off_sync, plan.off_scratch, plan.off_xfer, 0 };
+                    for (size_t r = 0; r < REG_MOE_EXEC; ++r) {
                         plan.regions[r].buf      = plan.buf;
                         plan.regions[r].base     = sbase + offs[r];
                         plan.regions[r].base_off = offs[r];
                         plan.regions[r].size     = reg_sizes[r];
                     }
+                    plan.regions[REG_MOE_EXEC] = region_slice_t{};
                 }
             }
         } else if (plan.need > plan.cap) {
@@ -1232,14 +1281,15 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         region_plan_t & plan = pkv.second;
         if (!plan.buf) continue;
         char * hbase = static_cast<char *>(ggml_backend_buffer_get_base(plan.buf));
-        const size_t offs[REG_COUNT]  = { 0, plan.off_carryN, plan.off_sync, plan.off_scratch, plan.off_xfer };
-        const size_t sizes[REG_COUNT] = { plan.carry1_size, plan.carryN_size, plan.sync_size, plan.scratch_size, plan.xfer_size };
-        for (size_t r = 0; r < REG_COUNT; ++r) {
+        const size_t offs[REG_COUNT]  = { 0, plan.off_carryN, plan.off_sync, plan.off_scratch, plan.off_xfer, 0 };
+        const size_t sizes[REG_COUNT] = { plan.carry1_size, plan.carryN_size, plan.sync_size, plan.scratch_size, plan.xfer_size, 0 };
+        for (size_t r = 0; r < REG_MOE_EXEC; ++r) {
             plan.regions[r].buf      = plan.buf;
             plan.regions[r].base     = hbase + offs[r];
             plan.regions[r].base_off = offs[r];
             plan.regions[r].size     = sizes[r];
         }
+        plan.regions[REG_MOE_EXEC] = region_slice_t{};
     }
 
     // Assign every captured node to its device's buffer/region (supports multi-subpool partitioned regions).
@@ -1707,7 +1757,7 @@ static void route_b_ensure_plan_bindings() {
             // Cached borrowed plan replayed after a decode released the borrow: re-acquire now.
             expert_scheduler * bsched = stream_moe_backend_scheduler_for_key(g_active_model_key);
             const size_t reg_sizes[REG_COUNT] = {
-                plan.carry1_size, plan.carryN_size, plan.sync_size, plan.scratch_size, plan.xfer_size
+                plan.carry1_size, plan.carryN_size, plan.sync_size, plan.scratch_size, plan.xfer_size, plan.moe_exec_size
             };
             expert_scheduler::borrowed_region_grant_t grants[REG_COUNT]{};
             expert_scheduler::borrow_summary_t summary{};
@@ -1746,14 +1796,15 @@ static void route_b_ensure_plan_bindings() {
         plan.cap     = sb.cap;
         plan.buf_gen = sb.gen;
         char * sbase = static_cast<char *>(ggml_backend_buffer_get_base(plan.buf));
-        const size_t offs[REG_COUNT]  = { 0, plan.off_carryN, plan.off_sync, plan.off_scratch, plan.off_xfer };
-        const size_t sizes[REG_COUNT] = { plan.carry1_size, plan.carryN_size, plan.sync_size, plan.scratch_size, plan.xfer_size };
-        for (size_t r = 0; r < REG_COUNT; ++r) {
+        const size_t offs[REG_COUNT]  = { 0, plan.off_carryN, plan.off_sync, plan.off_scratch, plan.off_xfer, 0 };
+        const size_t sizes[REG_COUNT] = { plan.carry1_size, plan.carryN_size, plan.sync_size, plan.scratch_size, plan.xfer_size, 0 };
+        for (size_t r = 0; r < REG_MOE_EXEC; ++r) {
             plan.regions[r].buf      = plan.buf;
             plan.regions[r].base     = sbase + offs[r];
             plan.regions[r].base_off = offs[r];
             plan.regions[r].size     = sizes[r];
         }
+        plan.regions[REG_MOE_EXEC] = region_slice_t{};
         any_rebound  = true;
     }
     if (!any_rebound) return;
@@ -1830,6 +1881,23 @@ bool route_b_device_scratch_window(const char * dev_name,
     if (out_buf)          *out_buf          = plan.regions[REG_SCRATCH].buf;
     if (out_off_scratch)  *out_off_scratch  = plan.regions[REG_SCRATCH].base_off;
     if (out_scratch_size) *out_scratch_size = plan.scratch_size;
+    return true;
+}
+
+bool route_b_device_moe_arena_window(const char * dev_name,
+                                     ggml_backend_buffer_t * out_buf,
+                                     size_t * out_off,
+                                     size_t * out_size) {
+    if (!dev_name || !*dev_name) return false;
+    auto pit = g_plans.find(dev_name);
+    if (pit == g_plans.end() || !pit->second.regions[REG_MOE_EXEC].buf ||
+        pit->second.regions[REG_MOE_EXEC].size == 0) {
+        return false;
+    }
+    const region_slice_t & reg = pit->second.regions[REG_MOE_EXEC];
+    if (out_buf)  *out_buf  = reg.buf;
+    if (out_off)  *out_off  = reg.base_off;
+    if (out_size) *out_size = reg.size;
     return true;
 }
 

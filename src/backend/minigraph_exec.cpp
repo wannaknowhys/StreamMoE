@@ -4002,6 +4002,23 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             rb_buf != nullptr && dv && ggml_backend_buffer_get_type(rb_buf) == dv->arena_buft &&
             rb_scratch_size >= base + moe_arena_bytes;
 
+        ggml_backend_buffer_t rb_moe_buf = nullptr;
+        size_t rb_moe_off = 0, rb_moe_size = 0;
+        const bool has_rb_moe_window = !can_carve_rb && dev_name &&
+            route_b_device_moe_arena_window(dev_name, &rb_moe_buf, &rb_moe_off, &rb_moe_size) &&
+            rb_moe_buf != nullptr && dv && ggml_backend_buffer_get_type(rb_moe_buf) == dv->arena_buft;
+        const bool can_use_rb_moe = has_rb_moe_window && rb_moe_size >= moe_arena_bytes;
+        if (has_rb_moe_window && !can_use_rb_moe) {
+            static bool s_logged_moe_short = false;
+            if (!s_logged_moe_short) {
+                s_logged_moe_short = true;
+                fprintf(stderr,
+                        "[stream_moe] prefill borrow moe_exec window too small on %s: have %.1f MiB < need %.1f MiB; "
+                        "falling back to dv->arena\n",
+                        dev_name, rb_moe_size / (1024.0 * 1024.0), moe_arena_bytes / (1024.0 * 1024.0));
+            }
+        }
+
         if (can_carve_rb) {
             if (!stream_moe_backend_device_ensure(t.pool, 0, stage_est)) {
                 LOG_ERROR("stream_moe: device stage alloc failed pool " << t.pool);
@@ -4014,6 +4031,17 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             t.arena_used     = safe_tail_off + base + acc_reserve;
             t.arena_size     = rb_off_scratch + rb_scratch_size;
             t.arena_map      = static_cast<uint8_t *>(stmoe_dev_buffer_host_ptr(rb_buf));
+        } else if (can_use_rb_moe) {
+            if (!stream_moe_backend_device_ensure(t.pool, 0, stage_est)) {
+                LOG_ERROR("stream_moe: device stage alloc failed pool " << t.pool);
+                return GGML_STATUS_FAILED;
+            }
+            t.arena          = rb_moe_buf;
+            t.arena_base_off = rb_moe_off;
+            t.acc_off        = rb_moe_off + base;
+            t.arena_used     = rb_moe_off + base + acc_reserve;
+            t.arena_size     = rb_moe_off + rb_moe_size;
+            t.arena_map      = static_cast<uint8_t *>(stmoe_dev_buffer_host_ptr(rb_moe_buf));
         } else {
             if (!stream_moe_backend_device_ensure(t.pool, moe_arena_bytes, stage_est)) {
                 LOG_ERROR("stream_moe: device arena/stage alloc failed pool " << t.pool);
