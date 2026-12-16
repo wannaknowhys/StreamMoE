@@ -115,10 +115,22 @@ index 89361c9f6..32bfefc0b 100644
      cparams.no_perf           = params.no_perf;
      cparams.op_offload        = !params.no_op_offload;
 diff --git a/common/common.h b/common/common.h
-index 1c2b6926e..372d7bc02 100644
+index 1c2b6926e..35afd6a38 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -480,7 +480,14 @@ struct lr_opt {
+@@ -306,7 +306,11 @@ struct common_params_sampling {
+     std::string               reasoning_budget_message;        // message injected before end tag when budget exhausted
+     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
+ 
++#ifdef STREAM_MOE_ROUTE_B
++    bool backend_sampling = true;
++#else
+     bool backend_sampling = false;
++#endif
+ 
+     // print the parameters into a string
+     std::string print() const;
+@@ -480,7 +484,14 @@ struct lr_opt {
  struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
  
  struct common_params {
@@ -430,7 +442,7 @@ index 426c48741..b4badef49 100644
 +# StreamMoE route-B engine sources live in the parent repo (no-op when building standalone without it).
 +include(${CMAKE_CURRENT_SOURCE_DIR}/../../../src/cmake/stmoe_routeb_sources.cmake OPTIONAL)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 15d644e41..fc8e110fc 100644
+index 15d644e41..a7c10a9a8 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,4 +1,7 @@
@@ -485,7 +497,142 @@ index 15d644e41..fc8e110fc 100644
      // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
      if (!model.no_alloc() && !opt_ctx) {
          for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-@@ -1859,6 +1877,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -753,10 +771,28 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+ }
+ 
+ void llama_context::sched_new(const sched_params & params) {
++#ifdef STREAM_MOE_ROUTE_B
++    if (sched_slot_active != 0 && sched_alt) {
++        std::swap(sched, sched_alt);
++        sched_slot_active = 0;
++    }
++    const bool need_alt = use_dual_sched();
++#endif
+     // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
+     if (sched && params.can_reuse(sched_params_cur)) {
+         LLAMA_LOG_DEBUG("%s: reusing scheduler: max_nodes = %zu (current max_nodes = %zu)\n",
+                 __func__, params.max_nodes, sched_params_cur.max_nodes);
++#ifdef STREAM_MOE_ROUTE_B
++        if (!need_alt) {
++            sched_alt.reset();
++            sched_slot_active = 0;
++        } else if (!sched_alt) {
++            sched_alt.reset(ggml_backend_sched_new(
++                    backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
++            ggml_backend_sched_set_copy_callback(sched_alt.get(), sched_copy_experts, this);
++            ggml_backend_sched_set_realloc_callback(sched_alt.get(), sched_graph_realloc, this);
++        }
++#endif
+         return;
+     }
+ 
+@@ -766,6 +802,18 @@ void llama_context::sched_new(const sched_params & params) {
+     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+ 
++#ifdef STREAM_MOE_ROUTE_B
++    if (need_alt) {
++        sched_alt.reset(ggml_backend_sched_new(
++                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
++        ggml_backend_sched_set_copy_callback(sched_alt.get(), sched_copy_experts, this);
++        ggml_backend_sched_set_realloc_callback(sched_alt.get(), sched_graph_realloc, this);
++    } else {
++        sched_alt.reset();
++    }
++    sched_slot_active = 0;
++#endif
++
+     sched_params_cur = params;
+ }
+ 
+@@ -790,6 +838,9 @@ void llama_context::sched_reserve() {
+     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
+ 
+     gf_res_prev_active = nullptr;
++#ifdef STREAM_MOE_ROUTE_B
++    gf_res_prev_valid = { false, false };
++#endif
+ 
+     gf_res_reserve->set_max_nodes(max_nodes);
+     gf_res_reserve->reset();
+@@ -878,6 +929,19 @@ void llama_context::sched_reserve() {
+         n_input_tensors_tg = this->n_input_tensors;
+     }
+ 
++#ifdef STREAM_MOE_ROUTE_B
++    if (sched_alt && !cparams.training) {
++        std::swap(sched, sched_alt);
++        sched_slot_active = 1;
++        auto * gf_alt = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc());
++        std::swap(sched, sched_alt);
++        sched_slot_active = 0;
++        if (!gf_alt) {
++            throw std::runtime_error("failed to allocate compute tg alt buffers");
++        }
++    }
++#endif
++
+     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
+     {
+         // TODO: the worst case graph is not always reached for `n_seqs > 1`
+@@ -942,6 +1006,11 @@ void llama_context::synchronize() {
+     }
+ 
+     ggml_backend_sched_synchronize(sched.get());
++#ifdef STREAM_MOE_ROUTE_B
++    if (sched_alt) {
++        ggml_backend_sched_synchronize(sched_alt.get());
++    }
++#endif
+ 
+     // FIXME: if multiple single tokens are evaluated without a synchronization,
+     // the stats will be added to the prompt evaluation stats
+@@ -1045,6 +1114,9 @@ bool llama_context::memory_update(bool optimize) {
+             res->reset();
+         }
+         gf_res_prev_active = nullptr;
++#ifdef STREAM_MOE_ROUTE_B
++        gf_res_prev_valid = { false, false };
++#endif
+ 
+         if (!mctx->apply()) {
+             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+@@ -1829,6 +1901,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
++#ifdef STREAM_MOE_ROUTE_B
++    const int sched_slot = (n_outputs > 0) ? 1 : 0;
++    if (sched_alt && sched_slot_active != sched_slot) {
++        std::swap(sched, sched_alt);
++        sched_slot_active = sched_slot;
++    }
++#endif
+     auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+ 
+@@ -1836,12 +1915,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+ 
++#ifdef STREAM_MOE_ROUTE_B
++    const bool can_reuse_slot = sched_alt ? gf_res_prev_valid[sched_slot] : (gf_res_prev_active == res);
++    if (!graph_reuse_disable && can_reuse_slot && res->can_reuse(gparams)) {
++#else
+     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
++#endif
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         n_reused++;
+     } else {
+         gf_res_prev_active = nullptr;
++#ifdef STREAM_MOE_ROUTE_B
++        gf_res_prev_valid[sched_slot] = false;
++#endif
+         res->reset();
+ 
+         ggml_backend_sched_reset(sched.get());
+@@ -1859,6 +1946,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -500,7 +647,31 @@ index 15d644e41..fc8e110fc 100644
          if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              ret = GGML_STATUS_ALLOC_FAILED;
-@@ -2152,7 +2178,15 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -1866,8 +1961,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         }
+ 
+         gf_res_prev_active = res;
++#ifdef STREAM_MOE_ROUTE_B
++        gf_res_prev_valid[sched_slot] = true;
++#endif
+     }
+ 
++#ifdef STREAM_MOE_ROUTE_B
++    if (sched_alt && model.route_b_enabled()) {
++        for (auto & b : backends) {
++            if (std::strcmp(ggml_backend_name(b.get()), "STREAMMOE") == 0) {
++                stream_moe::stream_moe_backend_set_chain_key(b.get(), sched.get());
++                stream_moe::route_b_activate_state(model.route_b_key(), sched.get());
++                break;
++            }
++        }
++    }
++#endif
++
+     // set the input data for the input tensors
+     {
+         //const auto t_start_us = ggml_time_us();
+@@ -2152,7 +2262,15 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
      return false; // all sequences use backend sampling
  }
  
@@ -516,7 +687,7 @@ index 15d644e41..fc8e110fc 100644
      if (!memory) {
          LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
          return encode(batch_inp);
-@@ -2528,6 +2562,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2528,6 +2646,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          // [TAG_EXTRACT_TARGET_EMBEDDINGS]
          bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
  
@@ -527,7 +698,7 @@ index 15d644e41..fc8e110fc 100644
          // extract nextn embeddings before
          // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
          {
-@@ -2564,6 +2602,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2564,6 +2686,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
              copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
              copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
@@ -535,7 +706,17 @@ index 15d644e41..fc8e110fc 100644
          }
  
          n_outputs_prev += n_outputs;
-@@ -3069,6 +3108,9 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3050,6 +3173,9 @@ ggml_cgraph * llama_context::graph_reserve(
+         res->reset();
+     }
+     gf_res_prev_active = nullptr;
++#ifdef STREAM_MOE_ROUTE_B
++    gf_res_prev_valid = { false, false };
++#endif
+ 
+     // store the n_outputs as it is, and restore it afterwards
+     // TODO: not sure if needed, might simplify in the future by removing this
+@@ -3069,6 +3195,9 @@ ggml_cgraph * llama_context::graph_reserve(
      res->reset();
  
      auto * gf = model.build_graph(gparams);
@@ -545,7 +726,18 @@ index 15d644e41..fc8e110fc 100644
  
      // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
      if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
-@@ -3286,12 +3328,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3177,6 +3306,10 @@ ggml_status llama_context::graph_compute(
+ 
+     copy_experts.reset();
+ 
++#ifdef STREAM_MOE_ROUTE_B
++    stream_moe::stream_moe_prefetch_ple_nodes(gf);
++#endif
++
+     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+@@ -3286,12 +3419,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
  }
  
  llm_graph_cb llama_context::graph_get_cb() const {
@@ -564,7 +756,25 @@ index 15d644e41..fc8e110fc 100644
  
          // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
          // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
-@@ -4370,6 +4418,9 @@ void llama_context::opt_epoch_iter(
+@@ -4212,6 +4351,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+             ggml_backend_t             backend = backend_ptr.get();
+             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
+             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
++#ifdef STREAM_MOE_ROUTE_B
++            if (sched_alt) {
++                ret[buft].compute += ggml_backend_sched_get_buffer_size(sched_alt.get(), backend);
++            }
++#endif
+         }
+     }
+     return ret;
+@@ -4367,9 +4511,15 @@ void llama_context::opt_epoch_iter(
+ 
+             // the optimizer graph is allocated outside sched, so the next decode must rebuild
+             gf_res_prev_active = nullptr;
++#ifdef STREAM_MOE_ROUTE_B
++            gf_res_prev_valid = { false, false };
++#endif
              res->reset();
  
              auto * gf = model.build_graph(gparams);
@@ -574,7 +784,7 @@ index 15d644e41..fc8e110fc 100644
  
              struct ggml_context * ctx_compute_opt;
              {
-@@ -4484,6 +4535,9 @@ llama_context_params llama_context_default_params() {
+@@ -4484,6 +4634,9 @@ llama_context_params llama_context_default_params() {
          /*.yarn_orig_ctx               =*/ 0,
          /*.cb_eval                     =*/ nullptr,
          /*.cb_eval_user_data           =*/ nullptr,
@@ -584,7 +794,7 @@ index 15d644e41..fc8e110fc 100644
          /*.type_k                      =*/ GGML_TYPE_F16,
          /*.type_v                      =*/ GGML_TYPE_F16,
          /*.moe_cache_size              =*/ 0,
-@@ -4507,6 +4561,9 @@ llama_context_params llama_context_default_params() {
+@@ -4507,6 +4660,9 @@ llama_context_params llama_context_default_params() {
  llama_context * llama_init_from_model(
                   llama_model * model,
          llama_context_params   params) {
@@ -595,7 +805,7 @@ index 15d644e41..fc8e110fc 100644
          LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
          return nullptr;
 diff --git a/src/llama-context.h b/src/llama-context.h
-index e7ababe51..3592f90e8 100644
+index e7ababe51..e9127f961 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -289,6 +289,7 @@ public:
@@ -606,7 +816,25 @@ index e7ababe51..3592f90e8 100644
  private:
      llm_graph_result * get_gf_res_prev();
  
-@@ -462,6 +463,9 @@ private:
+@@ -409,6 +410,17 @@ private:
+     std::vector<swap_info> output_swaps;
+ 
+     ggml_backend_sched_ptr sched;
++#ifdef STREAM_MOE_ROUTE_B
++    // Optional second scheduler for MTP draft contexts (embeddings_nextn_masked)
++    // so alternating process() (n_outputs==0) and draft() (n_outputs>0) keep both
++    // allocated graphs live without resetting/rebuilding on every switch.
++    ggml_backend_sched_ptr sched_alt;
++    int sched_slot_active = 0;
++    std::array<bool, 2> gf_res_prev_valid = { false, false };
++    bool use_dual_sched() const {
++        return cparams.embeddings_nextn && cparams.embeddings_nextn_masked;
++    }
++#endif
+ 
+     sched_params sched_params_cur;
+ 
+@@ -462,6 +474,9 @@ private:
      llm_graph_result_ptr gf_res_reserve;
  
      llm_graph_result * gf_res_prev_active = nullptr;
@@ -617,24 +845,29 @@ index e7ababe51..3592f90e8 100644
      // host buffer for the model output (logits and embeddings)
      ggml_backend_buffer_ptr buf_output;
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 7acee2363..e7e5894b4 100644
+index 7acee2363..6ce6e9da5 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -213,8 +213,12 @@ llama_kv_cache::llama_kv_cache(
+@@ -213,8 +213,17 @@ llama_kv_cache::llama_kv_cache(
  
          ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
  
++        // Fixed-size SWA caches (bounded by n_swa) stay with C1; long-growing caches follow KV:<dev>.
++        const bool is_fixed_swa = (swa_type != LLAMA_SWA_TYPE_NONE && n_swa > 0 &&
++                kv_size <= GGML_PAD(n_swa * n_stream + 4096, 256));
++        auto * target_dev = is_fixed_swa ? model.dev_layer_physical(il) : model.dev_kv_physical(il);
++
 +        if (!offload && model.route_b_enabled() &&
-+                ggml_backend_dev_type(model.dev_layer_physical(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-+            throw std::runtime_error("RouteB: --no-kv-offload conflicts with GPU C1 placement at layer " + std::to_string(il));
++                ggml_backend_dev_type(target_dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++            throw std::runtime_error("RouteB: --no-kv-offload conflicts with GPU KV placement at layer " + std::to_string(il));
 +        }
          if (offload) {
 -            auto * dev = model.dev_layer(il);
-+            auto * dev = model.dev_layer_physical(il);
++            auto * dev = target_dev;
              buft = ggml_backend_dev_buffer_type(dev);
  
              dev_name = ggml_backend_dev_name(dev);
-@@ -1301,6 +1305,10 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
+@@ -1301,6 +1310,10 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
      return layers[ikv].k;
  }
  
@@ -659,6 +892,35 @@ index bf14ad6f2..5c87b7750 100644
  
      const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
  
+diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
+index 8011859a7..539ec82ac 100644
+--- a/src/models/deepseek41.cpp
++++ b/src/models/deepseek41.cpp
+@@ -1011,7 +1011,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
+         ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
+         rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
+         cb(rows, "engram_rows", il);
++#ifndef STREAM_MOE_ROUTE_B
+         ggml_build_forward_expand(gf, rows);
++#endif
+         engram_rows.push_back(rows);
+     }
+     ggml_tensor * engram_keep = nullptr;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 83c00b2ff..8eeea8f09 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -478,8 +478,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     ggml_tensor * ple_emb = nullptr;
+     if (hparams.ple_n_heads > 0) {
+         ple_emb = build_inp_ple(mctx_hyb);
++#ifndef STREAM_MOE_ROUTE_B
+         // make sure ple_emb and build_inp_embd are in the same graph split
+         ggml_build_forward_expand(gf, ple_emb);
++#endif
+     }
+ 
+     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
 index f033ce8d6..141a4fb58 100644
 --- a/tools/server/server-common.cpp

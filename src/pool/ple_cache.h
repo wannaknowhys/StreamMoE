@@ -13,11 +13,13 @@
 #include "loader/model.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace stream_moe {
@@ -64,6 +66,11 @@ public:
     // Pre-fetch a batch of row IDs into cache (e.g. combined L1+L14 Engram IDs
     // at graph entry so multiple modules coalesce into one Direct I/O wave).
     bool prefetch_rows(const int32_t* ids, size_t n_ids);
+
+    // Wave-aware pre-fetch for multi-node graphs. In direct mode with large
+    // batches (e.g. prefill), dispatches per-node waves on a background Direct I/O
+    // thread so GPU compute overlaps with PLE SSD reads.
+    bool prefetch_rows_waves(const int32_t* ids, const size_t* wave_counts, size_t n_waves);
 
     // Execute GGML_OP_GET_ROWS on a virtual STREAMMOE_PLE weight tensor.
     // Reads indices from dst->src[1] via ggml_backend_tensor_get and writes
@@ -159,6 +166,12 @@ private:
 
     // Zero-cache direct-read path (--ple-cache direct / RAM:0).
     bool             prefetch_rows_direct(const int32_t* ids, size_t n_ids);
+    bool             fetch_direct_slice(const int32_t* ids, size_t n_ids,
+                                        size_t& budget_rows_rem,
+                                        std::vector<uint32_t>& out_ids,
+                                        std::vector<uint8_t>& out_data);
+    void             async_prefetch_loop();
+    void             wait_async_idle();
     enum ggml_status exec_get_rows_direct(ggml_tensor* dst);
 
     // Ensure scratch staging buffer is at least `bytes` (4KB aligned).
@@ -207,9 +220,34 @@ private:
     };
 
     // Bounded transient per-ubatch direct-read batch buffer (zero persistent cache).
-    static constexpr size_t kDirectBatchMaxBytes = 16u * 1024u * 1024u;
+    static constexpr size_t kDirectBatchMaxBytes  = 16u * 1024u * 1024u;
+    static constexpr size_t kAsyncDirectThreshold = 128u;
     std::vector<uint32_t>   direct_batch_ids_;
     std::vector<uint8_t>    direct_batch_data_;
+
+    struct direct_wave_t {
+        std::vector<uint32_t> ids;
+        std::vector<uint8_t>  data;
+    };
+    struct unresolved_row_t {
+        size_t   out_idx = 0;
+        uint32_t rid     = 0;
+    };
+
+    // Background Direct I/O worker for large prefill direct-mode batches.
+    std::mutex                 async_mtx_;
+    std::condition_variable    async_cv_;
+    std::thread                prefetch_thread_;
+    bool                       async_stop_         = false;
+    uint64_t                   async_job_gen_      = 0;
+    uint64_t                   async_job_done_gen_ = 0;
+    size_t                     async_waves_done_   = 0;
+    size_t                     async_total_waves_  = 0;
+    size_t                     async_active_waves_ = 0;
+    std::vector<int32_t>       async_req_ids_;
+    std::vector<size_t>        async_req_wave_counts_;
+    std::vector<direct_wave_t> direct_waves_;
+    std::vector<unresolved_row_t> tmp_unresolved_;
 
     // Reusable hot-path scratch vectors to avoid per-call heap churn.
     std::vector<int32_t>      tmp_ids_;

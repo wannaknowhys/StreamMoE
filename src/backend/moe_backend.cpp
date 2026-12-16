@@ -138,6 +138,8 @@ struct moe_backend_ctx {
     ggml_backend_t cpu = nullptr; // stock CPU backend for mini-graph delegation
     expert_scheduler* sched = nullptr; // bound per-context scheduler for weightless splits
     const void* buft = nullptr;
+    const void* chain_key = nullptr;
+    std::vector<const void*> owned_chain_keys;
 };
 
 // Model pools bind their expert buft to a scheduler; graph_compute resolves
@@ -226,6 +228,9 @@ ggml_backend_t moe_dev_init_backend(ggml_backend_dev_t dev, const char*) {
     backend->iface.free     = [](ggml_backend_t b) {
         route_b_release_chain_state(b);
         auto* c = static_cast<moe_backend_ctx*>(b->context);
+        for (const void* k : c->owned_chain_keys) {
+            if (k && k != b) route_b_release_chain_state(k);
+        }
         if (c->cpu) ggml_backend_free(c->cpu);
         delete c;
         std::free(b);
@@ -261,7 +266,7 @@ ggml_backend_t moe_dev_init_backend(ggml_backend_dev_t dev, const char*) {
                     if (bnd.sched == sched) { bctx->buft = bnd.buft; break; }
                 }
             }
-            if (bctx->buft) route_b_activate_state(bctx->buft, b);
+            if (bctx->buft) route_b_activate_state(bctx->buft, bctx->chain_key ? bctx->chain_key : static_cast<const void*>(b));
         }
         if (!sched) {
             LOG_ERROR("stream_moe: graph_compute without a scheduler (expert backend not wired)");
@@ -499,6 +504,7 @@ void stream_moe_prefetch_ple_nodes(const ggml_cgraph* cgraph) {
     if (!cgraph || g_ple_bindings.empty()) return;
     thread_local std::vector<const ggml_tensor*> matched;
     thread_local std::vector<int32_t> combined;
+    thread_local std::vector<size_t> wave_counts;
     for (const auto& b : g_ple_bindings) {
         if (!b.cache) continue;
         matched.clear();
@@ -510,15 +516,20 @@ void stream_moe_prefetch_ple_nodes(const ggml_cgraph* cgraph) {
                 matched.push_back(nd);
             }
         }
-        if (matched.size() < 2) continue;
+        if (matched.empty()) continue;
+        if (matched.size() < 2 && !b.cache->is_direct_mode()) continue;
         combined.clear();
+        wave_counts.clear();
+        wave_counts.reserve(matched.size());
         for (const ggml_tensor* nd : matched) {
             const size_t n = static_cast<size_t>(ggml_nelements(nd->src[1]));
             const size_t off = combined.size();
             combined.resize(off + n);
             ggml_backend_tensor_get(nd->src[1], combined.data() + off, 0, n * sizeof(int32_t));
+            wave_counts.push_back(n);
         }
-        b.cache->prefetch_rows(combined.data(), combined.size());
+        if (matched.size() < 2 && combined.size() <= 128) continue;
+        b.cache->prefetch_rows_waves(combined.data(), wave_counts.data(), wave_counts.size());
     }
 }
 
@@ -560,6 +571,17 @@ void stream_moe_backend_bind_scheduler(ggml_backend_buffer_type_t buft, expert_s
     g_bindings.push_back({ buft, sched });
 }
 void stream_moe_backend_set_threads(int threads) { g_threads = threads > 0 ? threads : 1; }
+void stream_moe_backend_set_chain_key(ggml_backend_t backend, const void* key) {
+    if (!backend || !backend->context) return;
+    auto* bctx = static_cast<moe_backend_ctx*>(backend->context);
+    bctx->chain_key = key;
+    if (key) {
+        for (const void* k : bctx->owned_chain_keys) {
+            if (k == key) return;
+        }
+        bctx->owned_chain_keys.push_back(key);
+    }
+}
 void stream_moe_backend_bind_graph_context(ggml_backend_t backend, const struct ggml_cgraph* gf) {
     if (!backend || !backend->context || !gf) return;
     auto* bctx = static_cast<moe_backend_ctx*>(backend->context);

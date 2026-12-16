@@ -48,6 +48,7 @@ void * moe_chain_fullalloc_buffer(size_t need_bytes);
 // Activate model-level state (`model_key`) and per-context chain state (`ctx_key`).
 // Passing ctx_key == nullptr selects model_key for both (used during model setup).
 void route_b_activate_state(const void * model_key, const void * ctx_key = nullptr);
+void stream_moe_backend_set_chain_key(ggml_backend_t backend, const void * key);
 const void * route_b_active_key();
 // Release per-context chain state and its arena buffers when a STREAMMOE backend is freed.
 void route_b_release_chain_state(const void * ctx_key);
@@ -214,5 +215,7 @@ struct moe_layer_plan_t {
 };
 // Plan of an assigned layer, or nullptr when the layer was not captured.
 const moe_layer_plan_t * moe_chain_layer_plan(int32_t layer);
+
+void stream_moe_prefetch_ple_nodes(const struct ggml_cgraph* cgraph);
 
 } // namespace stream_moe

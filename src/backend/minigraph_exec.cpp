@@ -6193,7 +6193,7 @@ enum ggml_status moe_exec_mul_mat_id(
     const ggml_tensor* const* nodes = cgraph->nodes;
     const int n_nodes = cgraph->n_nodes;
     if (n_nodes == 0) return GGML_STATUS_SUCCESS;
-    stream_moe_prefetch_ple_nodes(cgraph);
+    // PLE prefetch is dispatched once on the full graph in llama_context::graph_compute().
 #ifdef STREAM_MOE_TEMP
     {
         int64_t nt = 0;

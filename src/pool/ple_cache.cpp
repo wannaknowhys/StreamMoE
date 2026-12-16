@@ -57,6 +57,14 @@ bool parse_ple_cache_spec(const char* spec, size_t& out_bytes, bool& out_enabled
 }
 
 ple_cache::~ple_cache() {
+    if (prefetch_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> alk(async_mtx_);
+            async_stop_ = true;
+        }
+        async_cv_.notify_all();
+        prefetch_thread_.join();
+    }
     if (staging_) {
         async_dio_engine::free_aligned(staging_);
         staging_ = nullptr;
@@ -611,12 +619,19 @@ bool ple_cache::fetch_missing_rows(const std::vector<uint32_t>& missing) {
     return true;
 }
 
-bool ple_cache::prefetch_rows_direct(const int32_t* ids, size_t n_ids) {
-    if (!ids || n_ids == 0) return true;
-    std::lock_guard<std::mutex> lk(mutex_);
+void ple_cache::wait_async_idle() {
+    std::unique_lock<std::mutex> alk(async_mtx_);
+    async_cv_.wait(alk, [this]() { return async_job_done_gen_ == async_job_gen_; });
+}
+
+bool ple_cache::fetch_direct_slice(const int32_t* ids, size_t n_ids,
+                                   size_t& budget_rows_rem,
+                                   std::vector<uint32_t>& out_ids,
+                                   std::vector<uint8_t>& out_data) {
+    out_ids.clear();
+    if (!ids || n_ids == 0 || row_bytes_ == 0) return true;
     const auto t0 = std::chrono::steady_clock::now();
 
-    direct_batch_ids_.clear();
     tmp_missing_.clear();
     tmp_missing_.reserve(n_ids);
     for (size_t i = 0; i < n_ids; ++i) {
@@ -631,7 +646,7 @@ bool ple_cache::prefetch_rows_direct(const int32_t* ids, size_t n_ids) {
 
     // Bound transient ubatch buffer so huge prefill batches on large-row models
     // (e.g. DeepSeek-V4.1 Engram 264 B/row) never spike host RAM.
-    if (row_bytes_ == 0 || tmp_missing_.size() > kDirectBatchMaxBytes / row_bytes_) {
+    if (tmp_missing_.size() > budget_rows_rem) {
         return true;
     }
 
@@ -679,7 +694,7 @@ bool ple_cache::prefetch_rows_direct(const int32_t* ids, size_t n_ids) {
         i = j;
     }
 
-    direct_batch_data_.resize(tmp_missing_.size() * row_bytes_);
+    out_data.resize(tmp_missing_.size() * row_bytes_);
 
     constexpr size_t kWaveMax = 64;
     auto& reqs = tmp_reqs_;
@@ -746,19 +761,107 @@ bool ple_cache::prefetch_rows_direct(const int32_t* ids, size_t n_ids) {
             for (size_t k = 0; k < sp.item_count; ++k) {
                 const fetch_item_t& it = items[sp.first_item + k];
                 const uint8_t* raw = base + static_cast<size_t>(it.file_off - sp.aligned_off);
-                std::memcpy(direct_batch_data_.data() + it.out_idx * row_bytes_, raw, row_bytes_);
+                std::memcpy(out_data.data() + it.out_idx * row_bytes_, raw, row_bytes_);
             }
         }
         s_idx += wave_n;
     }
 
-    direct_batch_ids_.assign(tmp_missing_.begin(), tmp_missing_.end());
+    out_ids.assign(tmp_missing_.begin(), tmp_missing_.end());
+    budget_rows_rem -= out_ids.size();
+
     const auto t1 = std::chrono::steady_clock::now();
     const uint64_t ns = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
     dio_reads_.fetch_add(total_reads, std::memory_order_relaxed);
     dio_bytes_.fetch_add(total_bytes, std::memory_order_relaxed);
     dio_ns_.fetch_add(ns, std::memory_order_relaxed);
+    return true;
+}
+
+void ple_cache::async_prefetch_loop() {
+    uint64_t last_gen = 0;
+    for (;;) {
+        uint64_t cur_gen = 0;
+        size_t n_waves = 0;
+        {
+            std::unique_lock<std::mutex> alk(async_mtx_);
+            async_cv_.wait(alk, [this, last_gen]() {
+                return async_stop_ || async_job_gen_ != last_gen;
+            });
+            if (async_stop_) return;
+            cur_gen = async_job_gen_;
+            n_waves = async_total_waves_;
+        }
+
+        size_t budget_rows_rem = (row_bytes_ > 0) ? (kDirectBatchMaxBytes / row_bytes_) : 0;
+        size_t off = 0;
+        for (size_t w = 0; w < n_waves; ++w) {
+            const size_t cnt = async_req_wave_counts_[w];
+            fetch_direct_slice(async_req_ids_.data() + off, cnt, budget_rows_rem,
+                               direct_waves_[w].ids, direct_waves_[w].data);
+            off += cnt;
+            {
+                std::lock_guard<std::mutex> alk(async_mtx_);
+                async_waves_done_ = w + 1;
+            }
+            async_cv_.notify_all();
+        }
+
+        {
+            std::lock_guard<std::mutex> alk(async_mtx_);
+            async_job_done_gen_ = cur_gen;
+        }
+        async_cv_.notify_all();
+        last_gen = cur_gen;
+    }
+}
+
+bool ple_cache::prefetch_rows_direct(const int32_t* ids, size_t n_ids) {
+    if (!ids || n_ids == 0) return true;
+    std::lock_guard<std::mutex> lk(mutex_);
+    wait_async_idle();
+    async_active_waves_ = 0;
+    size_t budget_rows_rem = (row_bytes_ > 0) ? (kDirectBatchMaxBytes / row_bytes_) : 0;
+    return fetch_direct_slice(ids, n_ids, budget_rows_rem, direct_batch_ids_, direct_batch_data_);
+}
+
+bool ple_cache::prefetch_rows_waves(const int32_t* ids, const size_t* wave_counts, size_t n_waves) {
+    if (!ids || !wave_counts || n_waves == 0) return true;
+    size_t total = 0;
+    for (size_t w = 0; w < n_waves; ++w) total += wave_counts[w];
+    if (total == 0) return true;
+
+    if (!direct_mode_) {
+        return prefetch_rows(ids, total);
+    }
+    if (total <= kAsyncDirectThreshold) {
+        return prefetch_rows_direct(ids, total);
+    }
+
+    std::lock_guard<std::mutex> lk(mutex_);
+    wait_async_idle();
+
+    if (!prefetch_thread_.joinable()) {
+        async_stop_ = false;
+        prefetch_thread_ = std::thread(&ple_cache::async_prefetch_loop, this);
+    }
+
+    async_req_ids_.assign(ids, ids + total);
+    async_req_wave_counts_.assign(wave_counts, wave_counts + n_waves);
+    if (direct_waves_.size() < n_waves) {
+        direct_waves_.resize(n_waves);
+    }
+    direct_batch_ids_.clear();
+
+    {
+        std::lock_guard<std::mutex> alk(async_mtx_);
+        async_waves_done_   = 0;
+        async_total_waves_  = n_waves;
+        async_active_waves_ = n_waves;
+        ++async_job_gen_;
+    }
+    async_cv_.notify_all();
     return true;
 }
 
@@ -932,10 +1035,10 @@ enum ggml_status ple_cache::exec_get_rows_direct(ggml_tensor* dst) {
         }
     };
 
-    auto& items = tmp_fetch_items_;
-    items.clear();
-    items.reserve(n_ids);
-    const bool has_batch = !direct_batch_ids_.empty();
+    auto& unresolved = tmp_unresolved_;
+    unresolved.clear();
+    unresolved.reserve(n_ids);
+    const bool has_sync_batch = (async_active_waves_ == 0 && !direct_batch_ids_.empty());
     for (size_t i = 0; i < n_ids; ++i) {
         const int32_t raw_id = tmp_ids_[i];
         if (raw_id < 0 || static_cast<uint64_t>(raw_id) >= cfg_.n_rows) {
@@ -943,7 +1046,7 @@ enum ggml_status ple_cache::exec_get_rows_direct(ggml_tensor* dst) {
             return GGML_STATUS_FAILED;
         }
         const uint32_t rid = static_cast<uint32_t>(raw_id);
-        if (has_batch) {
+        if (has_sync_batch) {
             auto it = std::lower_bound(direct_batch_ids_.begin(), direct_batch_ids_.end(), rid);
             if (it != direct_batch_ids_.end() && *it == rid) {
                 const size_t bidx = static_cast<size_t>(it - direct_batch_ids_.begin());
@@ -951,18 +1054,64 @@ enum ggml_status ple_cache::exec_get_rows_direct(ggml_tensor* dst) {
                 continue;
             }
         }
-        row_loc_t loc;
-        if (!locate_row(rid, loc)) {
-            LOG_ERROR("ple_cache: row_id " << raw_id << " out of tensor segment bounds");
-            return GGML_STATUS_FAILED;
+        unresolved.push_back({ i, rid });
+    }
+
+    if (async_active_waves_ > 0 && !unresolved.empty()) {
+        size_t searched_waves = 0;
+        for (;;) {
+            size_t avail_waves = 0;
+            bool all_done = false;
+            {
+                std::lock_guard<std::mutex> alk(async_mtx_);
+                avail_waves = async_waves_done_;
+                all_done = (async_job_done_gen_ == async_job_gen_);
+            }
+            for (size_t w = searched_waves; w < avail_waves && !unresolved.empty(); ++w) {
+                const auto& wids  = direct_waves_[w].ids;
+                const auto& wdata = direct_waves_[w].data;
+                if (wids.empty()) continue;
+                size_t keep = 0;
+                for (size_t u = 0; u < unresolved.size(); ++u) {
+                    const auto& ur = unresolved[u];
+                    auto it = std::lower_bound(wids.begin(), wids.end(), ur.rid);
+                    if (it != wids.end() && *it == ur.rid) {
+                        const size_t bidx = static_cast<size_t>(it - wids.begin());
+                        emit_row(ur.out_idx, wdata.data() + bidx * row_bytes_);
+                    } else {
+                        unresolved[keep++] = ur;
+                    }
+                }
+                unresolved.resize(keep);
+            }
+            searched_waves = avail_waves;
+            if (unresolved.empty() || all_done) break;
+
+            std::unique_lock<std::mutex> alk(async_mtx_);
+            async_cv_.wait(alk, [this, searched_waves]() {
+                return async_waves_done_ > searched_waves || async_job_done_gen_ == async_job_gen_;
+            });
         }
-        items.push_back({ rid, loc.shard_idx, loc.file_off, i });
     }
 
     uint64_t total_reads = 0;
     uint64_t total_bytes = 0;
 
-    if (!items.empty()) {
+    // Only access shared DIO/staging scratch if fallback synchronous reads are needed;
+    // wait_async_idle() guarantees the background worker is completely idle.
+    if (!unresolved.empty()) {
+        wait_async_idle();
+        auto& items = tmp_fetch_items_;
+        items.clear();
+        items.reserve(unresolved.size());
+        for (const auto& ur : unresolved) {
+            row_loc_t loc;
+            if (!locate_row(ur.rid, loc)) {
+                LOG_ERROR("ple_cache: row_id " << ur.rid << " out of tensor segment bounds");
+                return GGML_STATUS_FAILED;
+            }
+            items.push_back({ ur.rid, loc.shard_idx, loc.file_off, ur.out_idx });
+        }
         std::sort(items.begin(), items.end(), [](const fetch_item_t& a, const fetch_item_t& b) {
             if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
             if (a.file_off  != b.file_off)  return a.file_off  < b.file_off;
