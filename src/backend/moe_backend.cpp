@@ -483,20 +483,35 @@ enum ggml_status stream_moe_exec_ple_get_rows(ggml_tensor* op) {
     return GGML_STATUS_FAILED;
 }
 
+static bool is_materialized_ple_indices(const ggml_tensor* t) {
+    for (int depth = 0; depth < 8 && t; ++depth) {
+        if (t->op == GGML_OP_NONE) return t->buffer != nullptr || t->data != nullptr;
+        if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE) {
+            t = t->view_src ? t->view_src : t->src[0];
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
 void stream_moe_prefetch_ple_nodes(const ggml_cgraph* cgraph) {
     if (!cgraph || g_ple_bindings.empty()) return;
+    thread_local std::vector<const ggml_tensor*> matched;
+    thread_local std::vector<int32_t> combined;
     for (const auto& b : g_ple_bindings) {
         if (!b.cache) continue;
-        std::vector<const ggml_tensor*> matched;
+        matched.clear();
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const ggml_tensor* nd = cgraph->nodes[i];
             if (nd && nd->op == GGML_OP_GET_ROWS && nd->src[0] && nd->src[1] &&
-                nd->src[0]->buffer && nd->src[0]->buffer->buft == b.buft) {
+                nd->src[0]->buffer && nd->src[0]->buffer->buft == b.buft &&
+                is_materialized_ple_indices(nd->src[1])) {
                 matched.push_back(nd);
             }
         }
         if (matched.size() < 2) continue;
-        std::vector<int32_t> combined;
+        combined.clear();
         for (const ggml_tensor* nd : matched) {
             const size_t n = static_cast<size_t>(ggml_nelements(nd->src[1]));
             const size_t off = combined.size();

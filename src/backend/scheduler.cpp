@@ -1571,17 +1571,49 @@ void expert_scheduler::begin_htod(async_load_t* t) {
     htod_pending_.push_back(std::move(p));
 }
 
-bool expert_scheduler::drain_htod() {
-    // Poll every pending HtoD: a load settles (READY + active accounting +
+bool expert_scheduler::drain_htod(bool throttled) {
+    // Poll pending HtoD transfers: a load settles (READY + active accounting +
     // ring free) once all its copies report complete. Non-blocking: a load
     // whose copies are still in flight stays parked for the next tick.
+    if (htod_pending_.empty()) {
+        last_htod_poll_tsc_ = 0;
+        return false;
+    }
+    constexpr uint64_t kHtodPollIntervalNs = 30'000ULL; // 30 us throttle avoids cudaEventQuery storms
+    const uint64_t now = tsc_now();
+    if (throttled && last_htod_poll_tsc_ != 0 &&
+        tsc_delta_ns(now - last_htod_poll_tsc_) < kHtodPollIntervalNs) {
+        return false;
+    }
+
     bool settled_any = false;
+    uint32_t busy_pool_mask = 0;
     for (auto it = htod_pending_.begin(); it != htod_pending_.end();) {
-        bool all_done = true;
-        for (pool_dma_token_t tok : it->tokens) {
-            if (it->poll && !it->poll(tok)) { all_done = false; break; }
+        const uint32_t pbit = (it->load && it->load->pool > 0 && it->load->pool < 32u)
+                                  ? (1u << it->load->pool)
+                                  : 0u;
+        // All async copies for a device pool share a FIFO stream: if an earlier
+        // load on the same pool is not ready, later loads on that pool cannot be ready.
+        if (pbit && (busy_pool_mask & pbit)) {
+            ++it;
+            continue;
         }
-        if (!all_done) { ++it; continue; }
+        bool all_done = true;
+        if (it->poll && !it->tokens.empty()) {
+            // Check the last enqueued slice first (FIFO stream order).
+            if (!it->poll(it->tokens.back())) {
+                all_done = false;
+            } else {
+                for (size_t k = 0; k + 1 < it->tokens.size(); ++k) {
+                    if (!it->poll(it->tokens[k])) { all_done = false; break; }
+                }
+            }
+        }
+        if (!all_done) {
+            busy_pool_mask |= pbit;
+            ++it;
+            continue;
+        }
         // Reap (destroy) the tokens, then settle the load.
         bool ok = true;
         for (pool_dma_token_t tok : it->tokens) {
@@ -1596,6 +1628,7 @@ bool expert_scheduler::drain_htod() {
         settle_loaded(t);
         settled_any = true;
     }
+    last_htod_poll_tsc_ = (settled_any || htod_pending_.empty()) ? 0 : now;
     return settled_any;
 }
 
@@ -3243,8 +3276,9 @@ void global_expert_scheduler::worker_loop() {
                 }
             }
         }
+        const bool htod_throttled = !any;
         for (auto* s : snap) {
-            if (s->is_running() && s->drain_htod()) any = true;
+            if (s->is_running() && s->drain_htod(htod_throttled)) any = true;
         }
         for (auto* s : snap) {
             if (s->is_running() && s->accept_requests()) any = true;

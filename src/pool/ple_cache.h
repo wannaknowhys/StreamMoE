@@ -71,6 +71,7 @@ public:
     enum ggml_status exec_get_rows(ggml_tensor* dst);
 
     ple_cache_stats_t stats() const;
+    bool   is_direct_mode() const { return direct_mode_; }
     size_t max_slots() const { return max_slots_; }
     size_t row_bytes() const { return row_bytes_; }
 
@@ -157,6 +158,7 @@ private:
     bool fetch_missing_rows(const std::vector<uint32_t>& missing);
 
     // Zero-cache direct-read path (--ple-cache direct / RAM:0).
+    bool             prefetch_rows_direct(const int32_t* ids, size_t n_ids);
     enum ggml_status exec_get_rows_direct(ggml_tensor* dst);
 
     // Ensure scratch staging buffer is at least `bytes` (4KB aligned).
@@ -190,10 +192,35 @@ private:
     uint8_t*                          staging_       = nullptr;
     size_t                            staging_bytes_ = 0;
 
+    struct fetch_item_t {
+        uint32_t row_id    = 0;
+        uint32_t shard_idx = 0;
+        uint64_t file_off  = 0;
+        size_t   out_idx   = 0;
+    };
+    struct dio_span_t {
+        uint32_t shard_idx   = 0;
+        uint64_t aligned_off = 0;
+        uint64_t aligned_len = 0;
+        size_t   first_item  = 0;
+        size_t   item_count  = 0;
+    };
+
+    // Bounded transient per-ubatch direct-read batch buffer (zero persistent cache).
+    static constexpr size_t kDirectBatchMaxBytes = 16u * 1024u * 1024u;
+    std::vector<uint32_t>   direct_batch_ids_;
+    std::vector<uint8_t>    direct_batch_data_;
+
     // Reusable hot-path scratch vectors to avoid per-call heap churn.
-    std::vector<int32_t>  tmp_ids_;
-    std::vector<uint32_t> tmp_missing_;
-    std::vector<float>    tmp_out_f32_;
+    std::vector<int32_t>      tmp_ids_;
+    std::vector<uint32_t>     tmp_missing_;
+    std::vector<float>        tmp_out_f32_;
+    std::vector<uint8_t>      tmp_raw_out_;
+    std::vector<fetch_item_t> tmp_fetch_items_;
+    std::vector<dio_span_t>   tmp_spans_;
+    std::vector<aio_req_t>    tmp_reqs_;
+    std::vector<aio_req_t*>   tmp_done_;
+    std::vector<size_t>       tmp_span_buf_off_;
 
     // Telemetry counters.
     std::atomic<uint64_t> total_lookups_{0};

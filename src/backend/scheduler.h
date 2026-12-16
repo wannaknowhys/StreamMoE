@@ -259,7 +259,7 @@ public:
     // Poll the HtoD-pending list (Phase 2, global scheduler thread): settle
     // every load whose staging -> device copies all completed. Returns true
     // when anything settled.
-    bool drain_htod();
+    bool drain_htod(bool throttled = false);
 
     // ---- async DMA callbacks (multi-backend, Phase 2) ----------------------
     // A device (vram) expert source is copied by the move worker through a
@@ -632,6 +632,7 @@ private:
         std::vector<pool_dma_token_t> tokens;   // one per enqueued copy
     };
     std::deque<htod_pending_t> htod_pending_;
+    uint64_t                   last_htod_poll_tsc_ = 0;
 
     // Eviction scoring state (scheduler thread owns):
     //   recency = max(0, cur_token - last_used_token)   (dir_ holds last_used)

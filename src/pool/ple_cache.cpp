@@ -475,12 +475,8 @@ bool ple_cache::fetch_missing_rows(const std::vector<uint32_t>& missing) {
 
     const auto t0 = std::chrono::steady_clock::now();
 
-    struct miss_item_t {
-        uint32_t row_id;
-        uint32_t shard_idx;
-        uint64_t file_off;
-    };
-    std::vector<miss_item_t> items;
+    auto& items = tmp_fetch_items_;
+    items.clear();
     items.reserve(missing.size());
     for (uint32_t rid : missing) {
         row_loc_t loc;
@@ -488,10 +484,10 @@ bool ple_cache::fetch_missing_rows(const std::vector<uint32_t>& missing) {
             LOG_ERROR("ple_cache: row_id " << rid << " out of tensor segment bounds");
             return false;
         }
-        items.push_back({ rid, loc.shard_idx, loc.file_off });
+        items.push_back({ rid, loc.shard_idx, loc.file_off, 0u });
     }
 
-    std::sort(items.begin(), items.end(), [](const miss_item_t& a, const miss_item_t& b) {
+    std::sort(items.begin(), items.end(), [](const fetch_item_t& a, const fetch_item_t& b) {
         if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
         return a.file_off < b.file_off;
     });
@@ -501,14 +497,8 @@ bool ple_cache::fetch_missing_rows(const std::vector<uint32_t>& missing) {
     constexpr uint64_t kMaxGap  = 4096ull;
     constexpr uint64_t kMaxSpan = 256ull * 1024ull;
 
-    struct span_t {
-        uint32_t shard_idx;
-        uint64_t aligned_off;
-        uint64_t aligned_len;
-        size_t   first_item;
-        size_t   item_count;
-    };
-    std::vector<span_t> spans;
+    auto& spans = tmp_spans_;
+    spans.clear();
     spans.reserve(items.size());
 
     size_t i = 0;
@@ -533,9 +523,10 @@ bool ple_cache::fetch_missing_rows(const std::vector<uint32_t>& missing) {
 
     // Submit spans in QD=64 waves.
     constexpr size_t kWaveMax = 64;
-    std::vector<aio_req_t>  reqs;
-    std::vector<aio_req_t*> done(kWaveMax, nullptr);
-    std::vector<size_t>     span_buf_off;
+    auto& reqs = tmp_reqs_;
+    auto& done = tmp_done_;
+    auto& span_buf_off = tmp_span_buf_off_;
+    if (done.size() < kWaveMax) done.assign(kWaveMax, nullptr);
 
     size_t s_idx = 0;
     uint64_t total_reads = 0;
@@ -556,7 +547,7 @@ bool ple_cache::fetch_missing_rows(const std::vector<uint32_t>& missing) {
 
         reqs.assign(wave_n, aio_req_t{});
         for (size_t w = 0; w < wave_n; ++w) {
-            const span_t& sp = spans[s_idx + w];
+            const dio_span_t& sp = spans[s_idx + w];
             reqs[w].file        = shards_[sp.shard_idx];
             reqs[w].file_offset = sp.aligned_off;
             reqs[w].aligned_buf = staging_ + span_buf_off[w];
@@ -592,10 +583,10 @@ bool ple_cache::fetch_missing_rows(const std::vector<uint32_t>& missing) {
 
         // Scatter fetched rows from aligned staging into cache slots.
         for (size_t w = 0; w < wave_n; ++w) {
-            const span_t& sp = spans[s_idx + w];
+            const dio_span_t& sp = spans[s_idx + w];
             const uint8_t* base = staging_ + span_buf_off[w];
             for (size_t k = 0; k < sp.item_count; ++k) {
-                const miss_item_t& it = items[sp.first_item + k];
+                const fetch_item_t& it = items[sp.first_item + k];
                 const size_t rel = static_cast<size_t>(it.file_off - sp.aligned_off);
                 const uint32_t slot = alloc_or_evict_slot();
                 std::memcpy(slot_data(slot), base + rel, row_bytes_);
@@ -620,8 +611,160 @@ bool ple_cache::fetch_missing_rows(const std::vector<uint32_t>& missing) {
     return true;
 }
 
+bool ple_cache::prefetch_rows_direct(const int32_t* ids, size_t n_ids) {
+    if (!ids || n_ids == 0) return true;
+    std::lock_guard<std::mutex> lk(mutex_);
+    const auto t0 = std::chrono::steady_clock::now();
+
+    direct_batch_ids_.clear();
+    tmp_missing_.clear();
+    tmp_missing_.reserve(n_ids);
+    for (size_t i = 0; i < n_ids; ++i) {
+        const int32_t raw_id = ids[i];
+        if (raw_id < 0 || static_cast<uint64_t>(raw_id) >= cfg_.n_rows) continue;
+        tmp_missing_.push_back(static_cast<uint32_t>(raw_id));
+    }
+    if (tmp_missing_.empty()) return true;
+
+    std::sort(tmp_missing_.begin(), tmp_missing_.end());
+    tmp_missing_.erase(std::unique(tmp_missing_.begin(), tmp_missing_.end()), tmp_missing_.end());
+
+    // Bound transient ubatch buffer so huge prefill batches on large-row models
+    // (e.g. DeepSeek-V4.1 Engram 264 B/row) never spike host RAM.
+    if (row_bytes_ == 0 || tmp_missing_.size() > kDirectBatchMaxBytes / row_bytes_) {
+        return true;
+    }
+
+    auto& items = tmp_fetch_items_;
+    items.clear();
+    items.reserve(tmp_missing_.size());
+    for (size_t idx = 0; idx < tmp_missing_.size(); ++idx) {
+        const uint32_t rid = tmp_missing_[idx];
+        row_loc_t loc;
+        if (!locate_row(rid, loc)) continue;
+        items.push_back({ rid, loc.shard_idx, loc.file_off, idx });
+    }
+    if (items.empty()) return true;
+
+    std::sort(items.begin(), items.end(), [](const fetch_item_t& a, const fetch_item_t& b) {
+        if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
+        return a.file_off < b.file_off;
+    });
+
+    constexpr uint64_t kAlign   = 4096ull;
+    constexpr uint64_t kMaxGap  = 4096ull;
+    constexpr uint64_t kMaxSpan = 256ull * 1024ull;
+
+    auto& spans = tmp_spans_;
+    spans.clear();
+    spans.reserve(items.size());
+
+    size_t i = 0;
+    while (i < items.size()) {
+        const uint32_t sh = items[i].shard_idx;
+        const uint64_t start_aligned = items[i].file_off & ~(kAlign - 1ull);
+        uint64_t end_aligned = (items[i].file_off + row_bytes_ + kAlign - 1ull) & ~(kAlign - 1ull);
+        size_t j = i + 1;
+        while (j < items.size() && items[j].shard_idx == sh) {
+            const uint64_t next_start = items[j].file_off & ~(kAlign - 1ull);
+            const uint64_t next_end = (items[j].file_off + row_bytes_ + kAlign - 1ull) & ~(kAlign - 1ull);
+            if (next_start <= end_aligned + kMaxGap && (next_end - start_aligned) <= kMaxSpan) {
+                if (next_end > end_aligned) end_aligned = next_end;
+                ++j;
+            } else {
+                break;
+            }
+        }
+        spans.push_back({ sh, start_aligned, end_aligned - start_aligned, i, j - i });
+        i = j;
+    }
+
+    direct_batch_data_.resize(tmp_missing_.size() * row_bytes_);
+
+    constexpr size_t kWaveMax = 64;
+    auto& reqs = tmp_reqs_;
+    auto& done = tmp_done_;
+    auto& span_buf_off = tmp_span_buf_off_;
+    if (done.size() < kWaveMax) done.assign(kWaveMax, nullptr);
+
+    size_t s_idx = 0;
+    uint64_t total_reads = 0;
+    uint64_t total_bytes = 0;
+
+    while (s_idx < spans.size()) {
+        const size_t wave_n = std::min(kWaveMax, spans.size() - s_idx);
+        size_t wave_bytes = 0;
+        span_buf_off.resize(wave_n);
+        for (size_t w = 0; w < wave_n; ++w) {
+            span_buf_off[w] = wave_bytes;
+            wave_bytes += static_cast<size_t>(spans[s_idx + w].aligned_len);
+        }
+        if (!ensure_staging(wave_bytes)) {
+            LOG_ERROR("ple_cache: staging buffer resize failed for " << wave_bytes << " bytes");
+            return false;
+        }
+
+        reqs.assign(wave_n, aio_req_t{});
+        for (size_t w = 0; w < wave_n; ++w) {
+            const dio_span_t& sp = spans[s_idx + w];
+            reqs[w].file        = shards_[sp.shard_idx];
+            reqs[w].file_offset = sp.aligned_off;
+            reqs[w].aligned_buf = staging_ + span_buf_off[w];
+            reqs[w].aligned_len = static_cast<uint32_t>(sp.aligned_len);
+            reqs[w].user_data   = reinterpret_cast<void*>(w);
+        }
+
+        const int32_t submitted = dio_->submit_batch(reqs.data(), static_cast<uint32_t>(wave_n));
+        if (submitted != static_cast<int32_t>(wave_n)) {
+            LOG_ERROR("ple_cache: DIO submit_batch returned " << submitted << " expected " << wave_n);
+            return false;
+        }
+
+        size_t completed = 0;
+        while (completed < wave_n) {
+            const uint32_t rem = static_cast<uint32_t>(wave_n - completed);
+            const uint32_t got = dio_->wait_events(done.data(), rem, 1u, 0xFFFFFFFFu);
+            if (got == 0) {
+                LOG_ERROR("ple_cache: DIO wait_events returned 0");
+                return false;
+            }
+            for (uint32_t e = 0; e < got; ++e) {
+                if (!done[e] || done[e]->error_code != 0) {
+                    LOG_ERROR("ple_cache: DIO read error code=" << (done[e] ? done[e]->error_code : -1));
+                    return false;
+                }
+            }
+            completed += static_cast<size_t>(got);
+        }
+
+        total_reads += wave_n;
+        total_bytes += wave_bytes;
+
+        for (size_t w = 0; w < wave_n; ++w) {
+            const dio_span_t& sp = spans[s_idx + w];
+            const uint8_t* base = staging_ + span_buf_off[w];
+            for (size_t k = 0; k < sp.item_count; ++k) {
+                const fetch_item_t& it = items[sp.first_item + k];
+                const uint8_t* raw = base + static_cast<size_t>(it.file_off - sp.aligned_off);
+                std::memcpy(direct_batch_data_.data() + it.out_idx * row_bytes_, raw, row_bytes_);
+            }
+        }
+        s_idx += wave_n;
+    }
+
+    direct_batch_ids_.assign(tmp_missing_.begin(), tmp_missing_.end());
+    const auto t1 = std::chrono::steady_clock::now();
+    const uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+    dio_reads_.fetch_add(total_reads, std::memory_order_relaxed);
+    dio_bytes_.fetch_add(total_bytes, std::memory_order_relaxed);
+    dio_ns_.fetch_add(ns, std::memory_order_relaxed);
+    return true;
+}
+
 bool ple_cache::prefetch_rows(const int32_t* ids, size_t n_ids) {
-    if (!ids || n_ids == 0 || direct_mode_) return true;
+    if (!ids || n_ids == 0) return true;
+    if (direct_mode_) return prefetch_rows_direct(ids, n_ids);
     std::lock_guard<std::mutex> lk(mutex_);
     ++cur_epoch_;
 
@@ -758,67 +901,6 @@ enum ggml_status ple_cache::exec_get_rows_direct(ggml_tensor* dst) {
     tmp_ids_.resize(n_ids);
     ggml_backend_tensor_get(src1, tmp_ids_.data(), 0, n_ids * sizeof(int32_t));
 
-    struct direct_item_t {
-        uint32_t shard_idx;
-        uint64_t file_off;
-        size_t   out_idx;
-    };
-    std::vector<direct_item_t> items;
-    items.reserve(n_ids);
-    for (size_t i = 0; i < n_ids; ++i) {
-        const int32_t raw_id = tmp_ids_[i];
-        if (raw_id < 0 || static_cast<uint64_t>(raw_id) >= cfg_.n_rows) {
-            LOG_ERROR("ple_cache: out-of-range row_id=" << raw_id << " (n_rows=" << cfg_.n_rows << ")");
-            return GGML_STATUS_FAILED;
-        }
-        row_loc_t loc;
-        if (!locate_row(static_cast<uint32_t>(raw_id), loc)) {
-            LOG_ERROR("ple_cache: row_id " << raw_id << " out of tensor segment bounds");
-            return GGML_STATUS_FAILED;
-        }
-        items.push_back({ loc.shard_idx, loc.file_off, i });
-    }
-
-    std::sort(items.begin(), items.end(), [](const direct_item_t& a, const direct_item_t& b) {
-        if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
-        if (a.file_off  != b.file_off)  return a.file_off  < b.file_off;
-        return a.out_idx < b.out_idx;
-    });
-
-    constexpr uint64_t kAlign   = 4096ull;
-    constexpr uint64_t kMaxGap  = 4096ull;
-    constexpr uint64_t kMaxSpan = 256ull * 1024ull;
-
-    struct span_t {
-        uint32_t shard_idx;
-        uint64_t aligned_off;
-        uint64_t aligned_len;
-        size_t   first_item;
-        size_t   item_count;
-    };
-    std::vector<span_t> spans;
-    spans.reserve(items.size());
-
-    size_t i = 0;
-    while (i < items.size()) {
-        const uint32_t sh = items[i].shard_idx;
-        const uint64_t start_aligned = items[i].file_off & ~(kAlign - 1ull);
-        uint64_t end_aligned = (items[i].file_off + row_bytes_ + kAlign - 1ull) & ~(kAlign - 1ull);
-        size_t j = i + 1;
-        while (j < items.size() && items[j].shard_idx == sh) {
-            const uint64_t next_start = items[j].file_off & ~(kAlign - 1ull);
-            const uint64_t next_end = (items[j].file_off + row_bytes_ + kAlign - 1ull) & ~(kAlign - 1ull);
-            if (next_start <= end_aligned + kMaxGap && (next_end - start_aligned) <= kMaxSpan) {
-                if (next_end > end_aligned) end_aligned = next_end;
-                ++j;
-            } else {
-                break;
-            }
-        }
-        spans.push_back({ sh, start_aligned, end_aligned - start_aligned, i, j - i });
-        i = j;
-    }
-
     const bool out_f32 = (dst->type == GGML_TYPE_F32);
     const bool out_raw = (!out_f32 && dst->type == src0->type);
     if (!out_f32 && !out_raw) {
@@ -831,106 +913,175 @@ enum ggml_status ple_cache::exec_get_rows_direct(ggml_tensor* dst) {
         return GGML_STATUS_FAILED;
     }
 
-    std::vector<uint8_t> raw_out;
     if (out_f32) {
         tmp_out_f32_.resize(n_ids * static_cast<size_t>(ne0));
     } else {
-        raw_out.resize(n_ids * row_bytes_);
+        tmp_raw_out_.resize(n_ids * row_bytes_);
     }
 
-    constexpr size_t kWaveMax = 64;
-    std::vector<aio_req_t>  reqs;
-    std::vector<aio_req_t*> done(kWaveMax, nullptr);
-    std::vector<size_t>     span_buf_off;
+    auto emit_row = [&](size_t out_idx, const uint8_t* raw) {
+        if (out_f32) {
+            float* out_row = tmp_out_f32_.data() + out_idx * static_cast<size_t>(ne0);
+            if (src0->type == GGML_TYPE_F32) {
+                std::memcpy(out_row, raw, static_cast<size_t>(ne0) * sizeof(float));
+            } else {
+                traits->to_float(raw, out_row, ne0);
+            }
+        } else {
+            std::memcpy(tmp_raw_out_.data() + out_idx * row_bytes_, raw, row_bytes_);
+        }
+    };
 
-    size_t s_idx = 0;
+    auto& items = tmp_fetch_items_;
+    items.clear();
+    items.reserve(n_ids);
+    const bool has_batch = !direct_batch_ids_.empty();
+    for (size_t i = 0; i < n_ids; ++i) {
+        const int32_t raw_id = tmp_ids_[i];
+        if (raw_id < 0 || static_cast<uint64_t>(raw_id) >= cfg_.n_rows) {
+            LOG_ERROR("ple_cache: out-of-range row_id=" << raw_id << " (n_rows=" << cfg_.n_rows << ")");
+            return GGML_STATUS_FAILED;
+        }
+        const uint32_t rid = static_cast<uint32_t>(raw_id);
+        if (has_batch) {
+            auto it = std::lower_bound(direct_batch_ids_.begin(), direct_batch_ids_.end(), rid);
+            if (it != direct_batch_ids_.end() && *it == rid) {
+                const size_t bidx = static_cast<size_t>(it - direct_batch_ids_.begin());
+                emit_row(i, direct_batch_data_.data() + bidx * row_bytes_);
+                continue;
+            }
+        }
+        row_loc_t loc;
+        if (!locate_row(rid, loc)) {
+            LOG_ERROR("ple_cache: row_id " << raw_id << " out of tensor segment bounds");
+            return GGML_STATUS_FAILED;
+        }
+        items.push_back({ rid, loc.shard_idx, loc.file_off, i });
+    }
+
     uint64_t total_reads = 0;
     uint64_t total_bytes = 0;
 
-    while (s_idx < spans.size()) {
-        const size_t wave_n = std::min(kWaveMax, spans.size() - s_idx);
-        size_t wave_bytes = 0;
-        span_buf_off.resize(wave_n);
-        for (size_t w = 0; w < wave_n; ++w) {
-            span_buf_off[w] = wave_bytes;
-            wave_bytes += static_cast<size_t>(spans[s_idx + w].aligned_len);
-        }
-        if (!ensure_staging(wave_bytes)) {
-            LOG_ERROR("ple_cache: staging buffer resize failed for " << wave_bytes << " bytes");
-            return GGML_STATUS_FAILED;
+    if (!items.empty()) {
+        std::sort(items.begin(), items.end(), [](const fetch_item_t& a, const fetch_item_t& b) {
+            if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
+            if (a.file_off  != b.file_off)  return a.file_off  < b.file_off;
+            return a.out_idx < b.out_idx;
+        });
+
+        constexpr uint64_t kAlign   = 4096ull;
+        constexpr uint64_t kMaxGap  = 4096ull;
+        constexpr uint64_t kMaxSpan = 256ull * 1024ull;
+
+        auto& spans = tmp_spans_;
+        spans.clear();
+        spans.reserve(items.size());
+
+        size_t i = 0;
+        while (i < items.size()) {
+            const uint32_t sh = items[i].shard_idx;
+            const uint64_t start_aligned = items[i].file_off & ~(kAlign - 1ull);
+            uint64_t end_aligned = (items[i].file_off + row_bytes_ + kAlign - 1ull) & ~(kAlign - 1ull);
+            size_t j = i + 1;
+            while (j < items.size() && items[j].shard_idx == sh) {
+                const uint64_t next_start = items[j].file_off & ~(kAlign - 1ull);
+                const uint64_t next_end = (items[j].file_off + row_bytes_ + kAlign - 1ull) & ~(kAlign - 1ull);
+                if (next_start <= end_aligned + kMaxGap && (next_end - start_aligned) <= kMaxSpan) {
+                    if (next_end > end_aligned) end_aligned = next_end;
+                    ++j;
+                } else {
+                    break;
+                }
+            }
+            spans.push_back({ sh, start_aligned, end_aligned - start_aligned, i, j - i });
+            i = j;
         }
 
-        reqs.assign(wave_n, aio_req_t{});
-        for (size_t w = 0; w < wave_n; ++w) {
-            const span_t& sp = spans[s_idx + w];
-            reqs[w].file        = shards_[sp.shard_idx];
-            reqs[w].file_offset = sp.aligned_off;
-            reqs[w].aligned_buf = staging_ + span_buf_off[w];
-            reqs[w].aligned_len = static_cast<uint32_t>(sp.aligned_len);
-            reqs[w].user_data   = reinterpret_cast<void*>(w);
-        }
+        constexpr size_t kWaveMax = 64;
+        auto& reqs = tmp_reqs_;
+        auto& done = tmp_done_;
+        auto& span_buf_off = tmp_span_buf_off_;
+        if (done.size() < kWaveMax) done.assign(kWaveMax, nullptr);
 
-        const int32_t submitted = dio_->submit_batch(reqs.data(), static_cast<uint32_t>(wave_n));
-        if (submitted != static_cast<int32_t>(wave_n)) {
-            LOG_ERROR("ple_cache: DIO submit_batch returned " << submitted << " expected " << wave_n);
-            return GGML_STATUS_FAILED;
-        }
-
-        size_t completed = 0;
-        while (completed < wave_n) {
-            const uint32_t rem = static_cast<uint32_t>(wave_n - completed);
-            const uint32_t got = dio_->wait_events(done.data(), rem, 1u, 0xFFFFFFFFu);
-            if (got == 0) {
-                LOG_ERROR("ple_cache: DIO wait_events returned 0");
+        size_t s_idx = 0;
+        while (s_idx < spans.size()) {
+            const size_t wave_n = std::min(kWaveMax, spans.size() - s_idx);
+            size_t wave_bytes = 0;
+            span_buf_off.resize(wave_n);
+            for (size_t w = 0; w < wave_n; ++w) {
+                span_buf_off[w] = wave_bytes;
+                wave_bytes += static_cast<size_t>(spans[s_idx + w].aligned_len);
+            }
+            if (!ensure_staging(wave_bytes)) {
+                LOG_ERROR("ple_cache: staging buffer resize failed for " << wave_bytes << " bytes");
                 return GGML_STATUS_FAILED;
             }
-            for (uint32_t e = 0; e < got; ++e) {
-                if (!done[e] || done[e]->error_code != 0) {
-                    LOG_ERROR("ple_cache: DIO read error code=" << (done[e] ? done[e]->error_code : -1));
+
+            reqs.assign(wave_n, aio_req_t{});
+            for (size_t w = 0; w < wave_n; ++w) {
+                const dio_span_t& sp = spans[s_idx + w];
+                reqs[w].file        = shards_[sp.shard_idx];
+                reqs[w].file_offset = sp.aligned_off;
+                reqs[w].aligned_buf = staging_ + span_buf_off[w];
+                reqs[w].aligned_len = static_cast<uint32_t>(sp.aligned_len);
+                reqs[w].user_data   = reinterpret_cast<void*>(w);
+            }
+
+            const int32_t submitted = dio_->submit_batch(reqs.data(), static_cast<uint32_t>(wave_n));
+            if (submitted != static_cast<int32_t>(wave_n)) {
+                LOG_ERROR("ple_cache: DIO submit_batch returned " << submitted << " expected " << wave_n);
+                return GGML_STATUS_FAILED;
+            }
+
+            size_t completed = 0;
+            while (completed < wave_n) {
+                const uint32_t rem = static_cast<uint32_t>(wave_n - completed);
+                const uint32_t got = dio_->wait_events(done.data(), rem, 1u, 0xFFFFFFFFu);
+                if (got == 0) {
+                    LOG_ERROR("ple_cache: DIO wait_events returned 0");
                     return GGML_STATUS_FAILED;
                 }
-            }
-            completed += static_cast<size_t>(got);
-        }
-
-        total_reads += wave_n;
-        total_bytes += wave_bytes;
-
-        for (size_t w = 0; w < wave_n; ++w) {
-            const span_t& sp = spans[s_idx + w];
-            const uint8_t* base = staging_ + span_buf_off[w];
-            for (size_t k = 0; k < sp.item_count; ++k) {
-                const direct_item_t& it = items[sp.first_item + k];
-                const uint8_t* raw = base + static_cast<size_t>(it.file_off - sp.aligned_off);
-                if (out_f32) {
-                    float* out_row = tmp_out_f32_.data() + it.out_idx * static_cast<size_t>(ne0);
-                    if (src0->type == GGML_TYPE_F32) {
-                        std::memcpy(out_row, raw, static_cast<size_t>(ne0) * sizeof(float));
-                    } else {
-                        traits->to_float(raw, out_row, ne0);
+                for (uint32_t e = 0; e < got; ++e) {
+                    if (!done[e] || done[e]->error_code != 0) {
+                        LOG_ERROR("ple_cache: DIO read error code=" << (done[e] ? done[e]->error_code : -1));
+                        return GGML_STATUS_FAILED;
                     }
-                } else {
-                    std::memcpy(raw_out.data() + it.out_idx * row_bytes_, raw, row_bytes_);
+                }
+                completed += static_cast<size_t>(got);
+            }
+
+            total_reads += wave_n;
+            total_bytes += wave_bytes;
+
+            for (size_t w = 0; w < wave_n; ++w) {
+                const dio_span_t& sp = spans[s_idx + w];
+                const uint8_t* base = staging_ + span_buf_off[w];
+                for (size_t k = 0; k < sp.item_count; ++k) {
+                    const fetch_item_t& it = items[sp.first_item + k];
+                    const uint8_t* raw = base + static_cast<size_t>(it.file_off - sp.aligned_off);
+                    emit_row(it.out_idx, raw);
                 }
             }
+            s_idx += wave_n;
         }
-        s_idx += wave_n;
     }
 
     if (out_f32) {
         ggml_backend_tensor_set(dst, tmp_out_f32_.data(), 0, tmp_out_f32_.size() * sizeof(float));
     } else {
-        ggml_backend_tensor_set(dst, raw_out.data(), 0, raw_out.size());
+        ggml_backend_tensor_set(dst, tmp_raw_out_.data(), 0, tmp_raw_out_.size());
     }
 
-    const auto t1 = std::chrono::steady_clock::now();
-    const uint64_t ns = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
     total_lookups_.fetch_add(n_ids, std::memory_order_relaxed);
     cache_misses_.fetch_add(n_ids, std::memory_order_relaxed);
-    dio_reads_.fetch_add(total_reads, std::memory_order_relaxed);
-    dio_bytes_.fetch_add(total_bytes, std::memory_order_relaxed);
-    dio_ns_.fetch_add(ns, std::memory_order_relaxed);
+    if (total_reads > 0) {
+        const auto t1 = std::chrono::steady_clock::now();
+        const uint64_t ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        dio_reads_.fetch_add(total_reads, std::memory_order_relaxed);
+        dio_bytes_.fetch_add(total_bytes, std::memory_order_relaxed);
+        dio_ns_.fetch_add(ns, std::memory_order_relaxed);
+    }
     return GGML_STATUS_SUCCESS;
 }
 
