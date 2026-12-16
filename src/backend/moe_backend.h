@@ -120,6 +120,10 @@ void stream_moe_backend_replicate_leaf(const ggml_tensor* t);
 void* stream_moe_backend_resident_leaf(uint32_t pool, const ggml_tensor* t,
                                        ggml_backend_buffer_t* out_buf);
 
+// Resolve the expert_scheduler bound to a Route-B model key (expert buft), or the sole bound scheduler.
+class expert_scheduler;
+expert_scheduler* stream_moe_backend_scheduler_for_key(const void* model_key);
+
 // Cumulative execution counters for server-side per-request delta profiling.
 void stream_moe_exec_perf_snapshot(uint64_t* layers, uint64_t* rounds,
                                    uint64_t* dev_rounds, uint64_t* cpu_rounds);

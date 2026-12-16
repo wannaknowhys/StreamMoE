@@ -110,6 +110,8 @@ void route_b_dump_node_bin(int layer, const char * name, const char * op,
                            int type, int64_t ne0, int64_t ne1, const void * data, size_t nb);
 // Debug: start a new ubatch (bumps the bin-dump subdirectory index).
 void route_b_begin_ubatch();
+// Ensure active chain device buffers (resident or prefill-borrowed) are valid and bound before graph_compute.
+void route_b_prepare_compute();
 
 // Return the active chain's device buffer and its within-layer scratch window
 // [off_scratch, off_scratch + scratch_size) on device `dev_name`.

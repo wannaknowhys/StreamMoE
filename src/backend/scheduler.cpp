@@ -196,6 +196,7 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
         sp.group = static_cast<uint32_t>(i);
         sp.slot_begin = num_slots_;
         sp.n_slots = ns;
+        sp.active_slots = ns;
         sp.expert_size = g.expert_size;   // = sum of column strides
         fill_cols(sp, static_cast<uint32_t>(i), ns);
         subpools_.push_back(std::move(sp));
@@ -223,6 +224,7 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
         sp.group = reg.group;
         sp.slot_begin = num_slots_;
         sp.n_slots = reg.n_slots - sc;
+        sp.active_slots = sp.n_slots;
         sp.n_scratch = sc;
         sp.expert_size = es;
         sp.base = reg.base;
@@ -863,8 +865,8 @@ int32_t expert_scheduler::alloc_free_slot_only(uint32_t layer, uint32_t expert, 
     const uint32_t gidx = group_of(layer);
     if (gidx == static_cast<uint32_t>(-1)) return -1;
     for (const auto& s : subpools_) {
-        if (s.pool != pool || s.group != gidx || s.n_slots == 0) continue;
-        const uint32_t lo = s.slot_begin, hi = s.slot_begin + s.n_slots;
+        if (s.pool != pool || s.group != gidx || s.active_slots == 0) continue;
+        const uint32_t lo = s.slot_begin, hi = s.slot_begin + s.active_slots;
         for (uint32_t i = lo; i < hi; ++i) {
             if (slot_word_state(slots_[i].load()) == SLOT_EMPTY) {
                 dir_->transition(layer, expert, pool, EXPERT_LOADING, static_cast<uint32_t>(i));
@@ -879,7 +881,7 @@ int32_t expert_scheduler::alloc_free_slot_only(uint32_t layer, uint32_t expert, 
 bool expert_scheduler::pool_has_free_slot(uint32_t gidx, uint32_t pool) const {
     for (const auto& sp : subpools_) {
         if (sp.group == gidx && sp.pool == pool) {
-            for (uint32_t s = sp.slot_begin; s < sp.slot_begin + sp.n_slots; ++s) {
+            for (uint32_t s = sp.slot_begin; s < sp.slot_begin + sp.active_slots; ++s) {
                 if (slot_word_state(slots_[s].load()) == SLOT_EMPTY) return true;
             }
         }
@@ -890,7 +892,7 @@ bool expert_scheduler::pool_has_free_slot(uint32_t gidx, uint32_t pool) const {
 uint32_t expert_scheduler::pool_slot_count(uint32_t gidx, uint32_t pool) const {
     uint32_t total = 0;
     for (const auto& sp : subpools_) {
-        if (sp.group == gidx && sp.pool == pool) total += sp.n_slots;
+        if (sp.group == gidx && sp.pool == pool) total += sp.active_slots;
     }
     return total;
 }
@@ -944,6 +946,9 @@ bool expert_scheduler::should_use_decode_scratch_dma(uint32_t pool, uint32_t lay
                                                      uint32_t k_miss, double avg_tok_per_miss) const {
     if (k_miss == 0 || pool == 0) return false;
     const uint32_t gidx = group_of(layer);
+    for (const auto& sp : subpools_) {
+        if (sp.pool == pool && sp.group == gidx && sp.borrowed_slots > 0) return false;
+    }
     const double exp_mb = (gidx != static_cast<uint32_t>(-1)) ? group_expert_mb(gidx) : 12.0;
     const std::string dev = pool_device_name(pool);
     return hw_profile_store::instance().should_use_decode_scratch_dma(dev, exp_mb, k_miss, avg_tok_per_miss);
@@ -956,20 +961,20 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
     if (gidx == static_cast<uint32_t>(-1)) return -1;
     std::vector<const subpool_t*> pool_sps;
     for (const auto& s : subpools_) {
-        if (s.pool == pool && s.group == gidx && s.n_slots > 0) pool_sps.push_back(&s);
+        if (s.pool == pool && s.group == gidx && s.active_slots > 0) pool_sps.push_back(&s);
     }
     if (pool_sps.empty()) return -1;
 
     auto in_pool_sps = [&](uint32_t slot) -> bool {
         for (const auto* s : pool_sps) {
-            if (slot >= s->slot_begin && slot < s->slot_begin + s->n_slots) return true;
+            if (slot >= s->slot_begin && slot < s->slot_begin + s->active_slots) return true;
         }
         return false;
     };
 
     // 1. free slot (across all chunks of this group's sub-pool)
     for (const auto* s : pool_sps) {
-        const uint32_t lo = s->slot_begin, hi = s->slot_begin + s->n_slots;
+        const uint32_t lo = s->slot_begin, hi = s->slot_begin + s->active_slots;
         for (uint32_t i = lo; i < hi; ++i) {
             if (slot_word_state(slots_[i].load()) == SLOT_EMPTY) {
                 // Ordering invariant (§3.4): publish LOADING (intent + slot) BEFORE
@@ -1178,8 +1183,8 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
         if (allow_demote && active_present_ && group_of(active_layer_) == gidx && active_n_left_ > 0) {
             uint32_t slack = 0;
             for (const auto& s : subpools_) {
-                if (s.group != gidx || s.n_slots == 0) continue;
-                for (uint32_t idx = s.slot_begin; idx < s.slot_begin + s.n_slots; ++idx) {
+                if (s.group != gidx || s.active_slots == 0) continue;
+                for (uint32_t idx = s.slot_begin; idx < s.slot_begin + s.active_slots; ++idx) {
                     if (static_cast<int32_t>(idx) == victim) continue;
                     const uint64_t w = slots_[idx].load();
                     const uint32_t st = slot_word_state(w);
@@ -2366,8 +2371,8 @@ void expert_scheduler::maybe_clean_copy_vram(uint32_t cur_layer) {
     uint32_t free_vram = 0;
     for (const auto& sp : subpools_) {
         if (sp.group != gidx || sp.pool != vram_pool) continue;
-        vram_slots += sp.n_slots;
-        for (uint32_t s = sp.slot_begin; s < sp.slot_begin + sp.n_slots; ++s) {
+        vram_slots += sp.active_slots;
+        for (uint32_t s = sp.slot_begin; s < sp.slot_begin + sp.active_slots; ++s) {
             if (slot_word_state(slots_[s].load()) == SLOT_EMPTY) ++free_vram;
         }
     }
@@ -3244,6 +3249,314 @@ void expert_scheduler::debug_dump_exit_slots() const {
     std::fflush(stdout);
 }
 
+
+// ---- Multi-subpool prefill arena tail-slot borrowing -----------------------
+static size_t align_up_4k(size_t n) {
+    return (n + 4095u) & ~size_t(4095u);
+}
+
+bool expert_scheduler::borrow_device_regions(const char* dev_name,
+                                             const size_t region_sizes[kBorrowRegionCount],
+                                             uint32_t max_pct,
+                                             borrowed_region_grant_t out_grants[kBorrowRegionCount],
+                                             borrow_summary_t* out_summary) {
+    for (size_t i = 0; i < kBorrowRegionCount; ++i) out_grants[i] = borrowed_region_grant_t{};
+    if (!dev_name || !*dev_name || max_pct == 0) return false;
+
+    if (!running_.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard<std::mutex> lk(borrow_mtx_);
+            borrow_op_          = BORROW_OP_BORROW;
+            borrow_phase_       = BORROW_PHASE_IDLE;
+            borrow_dev_name_    = dev_name;
+            borrow_req_max_pct_ = max_pct;
+            for (size_t i = 0; i < kBorrowRegionCount; ++i) borrow_req_sizes_[i] = region_sizes[i];
+            borrow_cmd_done_    = false;
+            borrow_res_ok_      = false;
+            borrow_pending_.store(true, std::memory_order_release);
+        }
+        while (!borrow_cmd_done_) {
+            process_borrow_cmd();
+            if (!borrow_cmd_done_) std::this_thread::yield();
+        }
+        std::lock_guard<std::mutex> lk(borrow_mtx_);
+        if (borrow_res_ok_) {
+            for (size_t i = 0; i < kBorrowRegionCount; ++i) out_grants[i] = borrow_res_grants_[i];
+            if (out_summary) *out_summary = borrow_res_summary_;
+        }
+        return borrow_res_ok_;
+    }
+
+    std::unique_lock<std::mutex> lk(borrow_mtx_);
+    borrow_op_          = BORROW_OP_BORROW;
+    borrow_phase_       = BORROW_PHASE_IDLE;
+    borrow_dev_name_    = dev_name;
+    borrow_req_max_pct_ = max_pct;
+    for (size_t i = 0; i < kBorrowRegionCount; ++i) borrow_req_sizes_[i] = region_sizes[i];
+    borrow_cmd_done_    = false;
+    borrow_res_ok_      = false;
+    borrow_pending_.store(true, std::memory_order_release);
+    lk.unlock();
+
+    global_expert_scheduler::instance().notify_work();
+
+    lk.lock();
+    borrow_cv_.wait(lk, [&]() { return borrow_cmd_done_ || !running_.load(std::memory_order_acquire); });
+    if (!borrow_cmd_done_) {
+        borrow_pending_.store(false, std::memory_order_release);
+        borrow_op_ = BORROW_OP_NONE;
+        borrow_phase_ = BORROW_PHASE_IDLE;
+        return false;
+    }
+    if (borrow_res_ok_) {
+        for (size_t i = 0; i < kBorrowRegionCount; ++i) out_grants[i] = borrow_res_grants_[i];
+        if (out_summary) *out_summary = borrow_res_summary_;
+    }
+    return borrow_res_ok_;
+}
+
+void expert_scheduler::release_device_regions(const char* dev_name) {
+    if (!dev_name || !*dev_name) return;
+
+    if (!running_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(borrow_mtx_);
+        borrow_op_       = BORROW_OP_RELEASE;
+        borrow_phase_    = BORROW_PHASE_IDLE;
+        borrow_dev_name_ = dev_name;
+        borrow_cmd_done_ = false;
+        borrow_pending_.store(true, std::memory_order_release);
+        process_borrow_cmd();
+        return;
+    }
+
+    std::unique_lock<std::mutex> lk(borrow_mtx_);
+    borrow_op_       = BORROW_OP_RELEASE;
+    borrow_phase_    = BORROW_PHASE_IDLE;
+    borrow_dev_name_ = dev_name;
+    borrow_cmd_done_ = false;
+    borrow_pending_.store(true, std::memory_order_release);
+    lk.unlock();
+
+    global_expert_scheduler::instance().notify_work();
+
+    lk.lock();
+    borrow_cv_.wait(lk, [&]() { return borrow_cmd_done_ || !running_.load(std::memory_order_acquire); });
+}
+
+bool expert_scheduler::process_borrow_cmd() {
+    if (!borrow_pending_.load(std::memory_order_acquire)) return false;
+
+    auto finish_cmd = [&](bool ok) {
+        std::lock_guard<std::mutex> lk(borrow_mtx_);
+        borrow_res_ok_ = ok;
+        borrow_cmd_done_ = true;
+        borrow_op_ = BORROW_OP_NONE;
+        borrow_phase_ = BORROW_PHASE_IDLE;
+        borrow_pending_.store(false, std::memory_order_release);
+        borrow_cv_.notify_all();
+    };
+
+    if (borrow_op_ == BORROW_OP_RELEASE) {
+        uint32_t target_pool = UINT32_MAX;
+        for (uint32_t p = 1; p < n_pools_; ++p) {
+            if (pool_device_name(p) == borrow_dev_name_) { target_pool = p; break; }
+        }
+        for (auto& sp : subpools_) {
+            if (sp.pool == target_pool && sp.borrowed_slots > 0) {
+                sp.active_slots = sp.n_slots;
+                sp.borrowed_slots = 0;
+            }
+        }
+        finish_cmd(true);
+        return true;
+    }
+
+    if (borrow_op_ != BORROW_OP_BORROW) {
+        finish_cmd(false);
+        return true;
+    }
+
+    // Phase 1: plan multi-subpool tail allocation and clamp active_slots.
+    if (borrow_phase_ == BORROW_PHASE_IDLE) {
+        uint32_t target_pool = UINT32_MAX;
+        for (uint32_t p = 1; p < n_pools_; ++p) {
+            if (pool_device_name(p) == borrow_dev_name_) { target_pool = p; break; }
+        }
+        if (target_pool == UINT32_MAX) {
+            finish_cmd(false);
+            return true;
+        }
+        borrow_target_pool_ = target_pool;
+
+        // Release any previous borrow on this pool first (re-plan cleanly).
+        for (auto& sp : subpools_) {
+            if (sp.pool == target_pool && sp.borrowed_slots > 0) {
+                sp.active_slots = sp.n_slots;
+                sp.borrowed_slots = 0;
+            }
+        }
+
+        struct cand_sp_t {
+            size_t   sp_idx = 0;
+            size_t   total_bytes = 0;
+            size_t   col_stride = 0;
+            uint32_t n_slots = 0;
+            uint32_t n_scratch = 0;
+            uint32_t max_evict = 0;
+            size_t   max_bytes = 0;
+            size_t   used_bytes = 0;
+            uint32_t evict_slots = 0;
+        };
+
+        std::vector<cand_sp_t> cands;
+        uint32_t total_pool_slots = 0;
+        const uint32_t per_layer = topo_ ? topo_->n_expert : 0u;
+        for (size_t i = 0; i < subpools_.size(); ++i) {
+            const auto& sp = subpools_[i];
+            if (sp.pool != target_pool || sp.n_slots == 0) continue;
+            total_pool_slots += sp.n_slots;
+            if (!sp.dev_buf || !sp.base || sp.cols.empty()) continue;
+            const size_t stride = sp.last_col_stride();
+            if (stride == 0) continue;
+            // Keep at least 1 full layer or 20% of slots in every subpool so no group starves.
+            const uint32_t min_keep = std::min<uint32_t>(
+                sp.n_slots, std::max<uint32_t>(per_layer, sp.n_slots / 5u));
+            const uint32_t max_evict = (sp.n_slots > min_keep) ? (sp.n_slots - min_keep) : 0u;
+            const size_t max_bytes = static_cast<size_t>(max_evict + sp.n_scratch) * stride;
+            if (max_bytes == 0) continue;
+            cand_sp_t c;
+            c.sp_idx      = i;
+            c.total_bytes = sp.total_bytes();
+            c.col_stride  = stride;
+            c.n_slots     = sp.n_slots;
+            c.n_scratch   = sp.n_scratch;
+            c.max_evict   = max_evict;
+            c.max_bytes   = max_bytes;
+            cands.push_back(c);
+        }
+
+        if (cands.empty() || total_pool_slots == 0) {
+            finish_cmd(false);
+            return true;
+        }
+
+        const uint32_t max_total_evict = static_cast<uint32_t>(
+            (static_cast<uint64_t>(total_pool_slots) * borrow_req_max_pct_) / 100ull);
+
+        // Sort non-empty regions largest-first and balance across subpools with largest remaining headroom.
+        std::vector<size_t> order;
+        for (size_t r = 0; r < kBorrowRegionCount; ++r) {
+            borrow_res_grants_[r] = borrowed_region_grant_t{};
+            if (borrow_req_sizes_[r] > 0) order.push_back(r);
+        }
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return borrow_req_sizes_[a] > borrow_req_sizes_[b];
+        });
+
+        uint32_t total_evict = 0;
+        size_t total_granted_bytes = 0;
+        for (size_t r : order) {
+            const size_t sz = align_up_4k(borrow_req_sizes_[r]);
+            int best_ci = -1;
+            size_t best_rem = 0;
+            uint32_t best_new_evict = 0;
+            for (int ci = 0; ci < static_cast<int>(cands.size()); ++ci) {
+                const auto& c = cands[ci];
+                const size_t new_used = c.used_bytes + sz;
+                if (new_used > c.max_bytes) continue;
+                const uint32_t tail_slots = static_cast<uint32_t>((new_used + c.col_stride - 1) / c.col_stride);
+                const uint32_t new_evict = (tail_slots > c.n_scratch) ? (tail_slots - c.n_scratch) : 0u;
+                if (new_evict > c.max_evict) continue;
+                const uint32_t delta_evict = new_evict - c.evict_slots;
+                if (total_evict + delta_evict > max_total_evict) continue;
+                const size_t rem = c.max_bytes - new_used;
+                if (best_ci < 0 || rem > best_rem) {
+                    best_ci = ci;
+                    best_rem = rem;
+                    best_new_evict = new_evict;
+                }
+            }
+            if (best_ci < 0) {
+                finish_cmd(false);
+                return true;
+            }
+            auto& c = cands[best_ci];
+            c.used_bytes += sz;
+            total_evict += (best_new_evict - c.evict_slots);
+            c.evict_slots = best_new_evict;
+            const size_t base_off = c.total_bytes - c.used_bytes;
+            const auto& sp = subpools_[c.sp_idx];
+            borrow_res_grants_[r].dev_buf       = sp.dev_buf;
+            borrow_res_grants_[r].base_ptr      = sp.base + base_off;
+            borrow_res_grants_[r].base_off      = base_off;
+            borrow_res_grants_[r].size          = sz;
+            borrow_res_grants_[r].subpool_index = static_cast<uint32_t>(c.sp_idx);
+            total_granted_bytes += sz;
+        }
+
+        // Commit active_slots clamp so no new alloc/prefetch/warmup enters borrowed tail.
+        uint32_t sp_used = 0;
+        for (const auto& c : cands) {
+            if (c.used_bytes > 0) {
+                ++sp_used;
+                auto& sp = subpools_[c.sp_idx];
+                sp.borrowed_slots = c.evict_slots;
+                sp.active_slots   = sp.n_slots - c.evict_slots;
+            }
+        }
+        borrow_res_summary_.total_bytes      = total_granted_bytes;
+        borrow_res_summary_.borrowed_slots   = total_evict;
+        borrow_res_summary_.total_pool_slots = total_pool_slots;
+        borrow_res_summary_.subpools_used    = sp_used;
+        borrow_phase_ = BORROW_PHASE_DRAINING;
+    }
+
+    // Phase 2: drain any in-flight IO/DMA/pins in the borrowed tails and zero-cost evict READY residents.
+    bool all_quiescent = true;
+    for (const auto& sp : subpools_) {
+        if (sp.pool != borrow_target_pool_ || sp.borrowed_slots == 0) continue;
+        const uint32_t b_lo = sp.slot_begin + sp.active_slots;
+        const uint32_t b_hi = sp.slot_begin + sp.n_slots;
+
+        if (topo_ && sp.group < topo_->groups.size()) {
+            const auto& g_layers = topo_->groups[sp.group].layers;
+            const uint32_t n_exp = topo_->n_expert;
+            for (uint32_t L : g_layers) {
+                for (uint32_t e = 0; e < n_exp; ++e) {
+                    const uint32_t s = dir_->find(L, e, sp.pool);
+                    if (s == SLOT_UNASSIGNED || s < b_lo || s >= b_hi) continue;
+                    const uint64_t w = slots_[s].load();
+                    if (slot_word_state(w) == SLOT_READY && slot_word_refcount(w) == 0) {
+                        if (slots_[s].begin_evict()) {
+                            dir_->clear(L, e, sp.pool);
+                            slots_[s].release_to_empty();
+                        } else {
+                            all_quiescent = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (uint32_t s = b_lo; s < b_hi; ++s) {
+            const uint64_t w = slots_[s].load();
+            const uint32_t st = slot_word_state(w);
+            const uint32_t rc = slot_word_refcount(w);
+            if (st == SLOT_EMPTY && rc == 0) continue;
+            if (st == SLOT_FAILED && rc == 0) {
+                slots_[s].release_to_empty();
+                continue;
+            }
+            all_quiescent = false;
+        }
+    }
+
+    if (all_quiescent) {
+        finish_cmd(true);
+    }
+    return true;
+}
+
 void global_expert_scheduler::worker_loop() {
     uint64_t last_activity_tsc = tsc_now();
     for (;;) {
@@ -3287,6 +3600,9 @@ void global_expert_scheduler::worker_loop() {
             if (s->is_running()) s->drain_moves();
         }
         for (auto* s : snap) {
+            if (s->is_running() && s->process_borrow_cmd()) any = true;
+        }
+        for (auto* s : snap) {
             if (s->is_running() && s->drain_telemetry()) any = true;
         }
         // 2d. Continuously refill SSD prefetch pipeline during long compute layers (e.g. prefill)
@@ -3301,7 +3617,7 @@ void global_expert_scheduler::worker_loop() {
             if (!s->is_running()) continue;
             s->update_alpha();
             if (s->has_inflight_dio())   any_inflight_dio = true;
-            if (s->has_active_work())    any_active_work = true;
+            if (s->has_active_work() || s->has_pending_borrow()) any_active_work = true;
             if (s->has_warmup_pending()) any_warmup_pending = true;
         }
         if (any) {

@@ -256,6 +256,34 @@ public:
     // after the move worker reports completions. dst slot -> READY + dir READY;
     // src slot released for reuse. Single-threaded (global scheduler thread).
     void drain_moves();
+
+    // Multi-subpool prefill arena tail-slot borrowing (control-plane synchronized).
+    // Route-B calls borrow_device_regions() for large prefill ubatches (n_tok > resident_ub)
+    // and release_device_regions() when returning to decode or shrinking.
+    static constexpr size_t kBorrowRegionCount = 5; // carry1, carryN, sync, scratch, xfer
+    struct borrowed_region_grant_t {
+        void*    dev_buf       = nullptr; // ggml_backend_buffer_t of the owning subpool
+        uint8_t* base_ptr      = nullptr; // exact device address (sp.base + base_off)
+        size_t   base_off      = 0;       // byte offset inside dev_buf
+        size_t   size          = 0;       // granted byte size (4096-aligned)
+        uint32_t subpool_index = UINT32_MAX;
+    };
+    struct borrow_summary_t {
+        size_t   total_bytes      = 0;
+        uint32_t borrowed_slots   = 0;
+        uint32_t total_pool_slots = 0;
+        uint32_t subpools_used    = 0;
+    };
+    bool borrow_device_regions(const char* dev_name,
+                               const size_t region_sizes[kBorrowRegionCount],
+                               uint32_t max_pct,
+                               borrowed_region_grant_t out_grants[kBorrowRegionCount],
+                               borrow_summary_t* out_summary = nullptr);
+    void release_device_regions(const char* dev_name);
+    bool process_borrow_cmd();
+    bool has_pending_borrow() const {
+        return borrow_pending_.load(std::memory_order_acquire);
+    }
     // Poll the HtoD-pending list (Phase 2, global scheduler thread): settle
     // every load whose staging -> device copies all completed. Returns true
     // when anything settled.
@@ -323,9 +351,11 @@ public:
     struct subpool_t {
         uint32_t pool       = 0;   // 0 = CPU RAM, 1 = first device, ...
         uint32_t group      = 0;
-        uint32_t slot_begin = 0;
-        uint32_t n_slots    = 0;
-        uint32_t n_scratch  = 0;   // transient decode tail slots [n_slots, n_slots + n_scratch), compute-thread owned
+        uint32_t slot_begin     = 0;
+        uint32_t n_slots        = 0;   // immutable physical cache slot count (for column geometry)
+        uint32_t active_slots   = 0;   // current allocatable cache slots (<= n_slots; reduced during prefill tail borrow)
+        uint32_t borrowed_slots = 0;   // n_slots - active_slots currently lent to route_b_chain prefill arena
+        uint32_t n_scratch      = 0;   // transient decode tail slots [n_slots, n_slots + n_scratch), compute-thread owned
         size_t   expert_size = 0;  // total bytes per expert = sum of column strides
         uint8_t* base       = nullptr;   // region base (RAM pool, vram host map,
                                           // or a device address when !host_mapped)
@@ -347,6 +377,14 @@ public:
         }
         uint8_t* col_slice(const column_t& c, uint32_t slot) const {
             return base + c.off + static_cast<size_t>(slot - slot_begin) * c.stride;
+        }
+        size_t total_bytes() const {
+            if (cols.empty()) return 0;
+            const auto& last = cols.back();
+            return last.off + static_cast<size_t>(n_slots + n_scratch) * last.stride;
+        }
+        size_t last_col_stride() const {
+            return cols.empty() ? 0 : cols.back().stride;
         }
     };
     // Group index owning `layer`, or (uint32_t)-1.
@@ -763,6 +801,23 @@ private:
     std::atomic<double>     ssd_lat_ema_ns_{0.0};
     std::atomic<double>     dma_lat_ema_ns_{0.0};
     mutable std::mutex      pool_names_mtx_;
+
+    // Synchronous control-plane handoff for prefill tail-slot borrow/release.
+    enum borrow_cmd_op_t : uint8_t { BORROW_OP_NONE = 0, BORROW_OP_BORROW = 1, BORROW_OP_RELEASE = 2 };
+    enum borrow_phase_t  : uint8_t { BORROW_PHASE_IDLE = 0, BORROW_PHASE_DRAINING = 1 };
+    mutable std::mutex      borrow_mtx_;
+    std::condition_variable borrow_cv_;
+    std::atomic<bool>       borrow_pending_{false};
+    borrow_cmd_op_t         borrow_op_ = BORROW_OP_NONE;
+    borrow_phase_t          borrow_phase_ = BORROW_PHASE_IDLE;
+    std::string             borrow_dev_name_;
+    size_t                  borrow_req_sizes_[kBorrowRegionCount]{};
+    uint32_t                borrow_req_max_pct_ = 50;
+    borrowed_region_grant_t borrow_res_grants_[kBorrowRegionCount]{};
+    borrow_summary_t        borrow_res_summary_{};
+    bool                    borrow_res_ok_ = false;
+    bool                    borrow_cmd_done_ = true;
+    uint32_t                borrow_target_pool_ = UINT32_MAX;
     std::unordered_map<uint32_t, std::string> pool_dev_names_;
     std::atomic<uint64_t>   hw_probe_counter_{0};
     std::atomic<double>     ssd_bw_gbps_{0.0};

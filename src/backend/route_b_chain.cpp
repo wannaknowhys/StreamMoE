@@ -4,6 +4,7 @@
 
 #include "backend/alloc.h"
 #include "backend/moe_backend.h"
+#include "backend/scheduler.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 
@@ -41,12 +42,85 @@ struct shared_dev_buf_t {
 };
 static std::unordered_map<std::string, shared_dev_buf_t> g_shared_dev_bufs;
 
+enum region_kind_t : size_t {
+    REG_CARRY1  = 0,
+    REG_CARRYN  = 1,
+    REG_SYNC    = 2,
+    REG_SCRATCH = 3,
+    REG_XFER    = 4,
+    REG_COUNT   = 5,
+};
+
+struct region_slice_t {
+    ggml_backend_buffer_t buf      = nullptr;
+    char *                base     = nullptr;
+    size_t                base_off = 0;
+    size_t                size     = 0;
+};
+
+struct active_borrow_t {
+    bool               active = false;
+    expert_scheduler * sched  = nullptr;
+    uint64_t           gen    = 0;
+    size_t             total_bytes = 0;
+    expert_scheduler::borrowed_region_grant_t grants[REG_COUNT]{};
+    size_t             logged_hwm_bytes = 0;
+    bool               logged_fallback  = false;
+};
+static std::unordered_map<std::string, active_borrow_t> g_active_borrows;
+
+static bool prefill_borrow_enabled() {
+    const char * v = std::getenv("STREAM_MOE_PREFILL_BORROW");
+    if (!v || !*v) return true;
+    return std::atoi(v) != 0;
+}
+static int64_t prefill_borrow_resident_ub() {
+    const char * v = std::getenv("STREAM_MOE_ARENA_RESIDENT_UB");
+    if (!v || !*v) return 8;
+    const int64_t n = std::atoll(v);
+    return n > 0 ? n : 8;
+}
+static uint32_t prefill_borrow_max_pct() {
+    const char * v = std::getenv("STREAM_MOE_PREFILL_BORROW_PCT");
+    if (!v || !*v) return 50;
+    const int n = std::atoi(v);
+    if (n <= 0) return 0;
+    return static_cast<uint32_t>(n > 90 ? 90 : n);
+}
+static int64_t prefill_borrow_max_ub() {
+    const char * v = std::getenv("STREAM_MOE_PREFILL_BORROW_MAX_UB");
+    if (!v || !*v) return 0; // 0 = follow -ub
+    const int64_t n = std::atoll(v);
+    return n > 0 ? n : 0;
+}
+
+static void release_device_borrow(const std::string & D) {
+    auto it = g_active_borrows.find(D);
+    if (it == g_active_borrows.end() || !it->second.active) return;
+    active_borrow_t & ab = it->second;
+    if (ggml_backend_t be = route_b_device_backend(D.c_str())) {
+        ggml_backend_synchronize(be);
+    }
+    if (ab.sched) {
+        ab.sched->release_device_regions(D.c_str());
+    }
+    ab.active      = false;
+    ab.sched       = nullptr;
+    ab.total_bytes = 0;
+    for (size_t r = 0; r < REG_COUNT; ++r) ab.grants[r] = expert_scheduler::borrowed_region_grant_t{};
+    ++ab.gen;
+}
+
 struct region_plan_t {
     std::string dev;
     ggml_backend_buffer_t buf = nullptr;
     size_t cap = 0;
     uint64_t buf_gen = 0;
     bool owns_buf = true;
+    bool uses_borrow = false;
+    uint64_t borrow_gen = 0;
+    int64_t plan_n_tok = 0;
+    region_slice_t regions[REG_COUNT];
     size_t off_carryN = 0, off_sync = 0, off_scratch = 0, off_xfer = 0;
     size_t carry1_size = 0, carryN_size = 0, sync_size = 0, scratch_size = 0, xfer_size = 0;
     size_t need = 0;
@@ -255,11 +329,21 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         }
     }
 
-    // Token count of this build (ids ne[1]) - for the arena-size debug log.
+    // Token count of this build (ids ne[1], fallback to inp_tokens/inp_pos ne[0] for dense/draft graphs).
     int64_t n_tok = -1;
     for (int i = 0; i < gf->n_nodes; ++i) {
         const ggml_tensor * nd = gf->nodes[i];
         if (nd->op == GGML_OP_MUL_MAT_ID && nd->src[2]) { n_tok = nd->src[2]->ne[1]; break; }
+    }
+    if (n_tok <= 0) {
+        for (int i = 0; i < gf->n_leafs; ++i) {
+            const ggml_tensor * lf = gf->leafs[i];
+            if (!lf || !lf->name) continue;
+            if (std::strcmp(lf->name, "inp_tokens") == 0 || std::strcmp(lf->name, "inp_pos") == 0) {
+                n_tok = lf->ne[0];
+                break;
+            }
+        }
     }
 
     std::unordered_map<const ggml_tensor*, int> nlayer;
@@ -982,39 +1066,143 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             }
         }
 
-        // --- grow-only device buffer (host buft when D == "")
-        plan.off_carryN = plan.carry1_size;
-        plan.off_sync   = plan.carry1_size + plan.carryN_size;
+        // --- device buffer: resident small arena (n_tok <= resident_ub) or multi-subpool prefill tail borrow
+        plan.off_carryN  = plan.carry1_size;
+        plan.off_sync    = plan.carry1_size + plan.carryN_size;
         plan.off_scratch = plan.off_sync + plan.sync_size;
-        plan.off_xfer   = plan.off_scratch + plan.scratch_size;
-        plan.need = plan.off_xfer + plan.xfer_size + 4096;
+        plan.off_xfer    = plan.off_scratch + plan.scratch_size;
+        plan.need        = plan.off_xfer + plan.xfer_size + 4096;
+        plan.plan_n_tok  = n_tok;
+        plan.uses_borrow = false;
+        plan.borrow_gen  = 0;
+        for (size_t r = 0; r < REG_COUNT; ++r) plan.regions[r] = region_slice_t{};
+
         if (!D.empty()) {
-            // Share one grow-only device scratch buffer across all contexts
-            // (e.g. Main + Draft MTP) on the same physical device.
             plan.owns_buf = false;
-            auto & sb = g_shared_dev_bufs[D];
-            if (plan.need > sb.cap) {
-                if (sb.buf) ggml_backend_buffer_free(sb.buf);
-                sb.buf = plan_buft ? ggml_backend_buft_alloc_buffer(plan_buft, plan.need) : nullptr;
-                sb.cap = sb.buf ? plan.need : 0;
-                ++sb.gen;
+            const size_t reg_sizes[REG_COUNT] = {
+                plan.carry1_size, plan.carryN_size, plan.sync_size, plan.scratch_size, plan.xfer_size
+            };
+            const int64_t res_ub = prefill_borrow_resident_ub();
+            const int64_t max_ub = prefill_borrow_max_ub();
+            const uint32_t max_pct = prefill_borrow_max_pct();
+            expert_scheduler * bsched = stream_moe_backend_scheduler_for_key(g_active_model_key);
+            const bool want_borrow = prefill_borrow_enabled() && bsched != nullptr &&
+                                     max_pct > 0 && n_tok > res_ub &&
+                                     (max_ub == 0 || n_tok <= max_ub);
+
+            bool borrowed_ok = false;
+            if (want_borrow) {
+                auto & ab = g_active_borrows[D];
+                size_t req_sum = 0;
+                for (size_t r = 0; r < REG_COUNT; ++r) req_sum += reg_sizes[r];
+                // Fast-path reuse across consecutive same-sized prefill ubatches (avoid redundant sync/evict).
+                bool can_reuse = ab.active && ab.sched == bsched && req_sum > 0 &&
+                                 req_sum * 4 >= ab.total_bytes * 3;
+                if (can_reuse) {
+                    for (size_t r = 0; r < REG_COUNT; ++r) {
+                        if (reg_sizes[r] > ab.grants[r].size) { can_reuse = false; break; }
+                    }
+                }
+                if (can_reuse) {
+                    borrowed_ok = true;
+                } else {
+                    if (ab.active) {
+                        if (ggml_backend_t be = route_b_device_backend(D.c_str())) {
+                            ggml_backend_synchronize(be);
+                        }
+                    }
+                    expert_scheduler::borrowed_region_grant_t grants[REG_COUNT]{};
+                    expert_scheduler::borrow_summary_t summary{};
+                    if (bsched->borrow_device_regions(D.c_str(), reg_sizes, max_pct, grants, &summary)) {
+                        ab.active      = true;
+                        ab.sched       = bsched;
+                        ab.total_bytes = summary.total_bytes;
+                        for (size_t r = 0; r < REG_COUNT; ++r) ab.grants[r] = grants[r];
+                        ++ab.gen;
+                        borrowed_ok = true;
+                        if (summary.total_bytes > ab.logged_hwm_bytes) {
+                            ab.logged_hwm_bytes = summary.total_bytes;
+                            const double mib = 1024.0 * 1024.0;
+                            const double pct = summary.total_pool_slots
+                                ? (100.0 * summary.borrowed_slots / summary.total_pool_slots) : 0.0;
+                            fprintf(stderr,
+                                    "[stream_moe] prefill borrow on %s (n_tok=%lld): %.1f MiB across %u subpool(s) "
+                                    "(%u/%u slots, %.1f%%)\n",
+                                    D.c_str(), (long long) n_tok, summary.total_bytes / mib,
+                                    summary.subpools_used, summary.borrowed_slots,
+                                    summary.total_pool_slots, pct);
+                        }
+                    } else {
+                        release_device_borrow(D);
+                        if (!ab.logged_fallback) {
+                            ab.logged_fallback = true;
+                            const double mib = 1024.0 * 1024.0;
+                            fprintf(stderr,
+                                    "[stream_moe] prefill borrow declined on %s (n_tok=%lld, need=%.1f MiB, cap=%u%%); "
+                                    "falling back to shared arena\n",
+                                    D.c_str(), (long long) n_tok, plan.need / mib, max_pct);
+                        }
+                    }
+                }
+                if (borrowed_ok) {
+                    auto & ab = g_active_borrows[D];
+                    plan.uses_borrow = true;
+                    plan.borrow_gen  = ab.gen;
+                    plan.buf         = nullptr;
+                    plan.cap         = ab.total_bytes;
+                    plan.buf_gen     = ab.gen;
+                    for (size_t r = 0; r < REG_COUNT; ++r) {
+                        if (ab.grants[r].dev_buf && ab.grants[r].size > 0) {
+                            plan.regions[r].buf      = static_cast<ggml_backend_buffer_t>(ab.grants[r].dev_buf);
+                            plan.regions[r].base     = reinterpret_cast<char *>(ab.grants[r].base_ptr);
+                            plan.regions[r].base_off = ab.grants[r].base_off;
+                            plan.regions[r].size     = ab.grants[r].size;
+                            if (!plan.buf) plan.buf = plan.regions[r].buf;
+                        }
+                    }
+                }
+            } else {
+                // Returning to small/decode ubatch (n_tok <= resident_ub): immediately return all borrowed expert slots.
+                release_device_borrow(D);
             }
-            plan.buf     = sb.buf;
-            plan.cap     = sb.cap;
-            plan.buf_gen = sb.gen;
-            if (!plan.buf && plan.need > 0) {
-                const char * dname = D.c_str();
-                const char * bname = plan_buft ? ggml_backend_buft_name(plan_buft) : "null";
-                const double mib = 1024.0 * 1024.0;
-                fprintf(stderr,
-                        "[stream_moe] ERROR: shared arena allocation failed on %s (buft=%s, n_tok=%lld): "
-                        "need=%.1f MiB (carry1=%.1f, carryN=%.1f, sync=%.1f, scratch=%.1f, xfer=%.1f MiB)\n",
-                        dname, bname, (long long) n_tok,
-                        plan.need / mib, plan.carry1_size / mib, plan.carryN_size / mib,
-                        plan.sync_size / mib, plan.scratch_size / mib, plan.xfer_size / mib);
-                GGML_ABORT("RouteB: arena allocation failed on %s (need=%.1f MiB); "
-                           "reduce -ub, -c, or expert pool size to fit device memory",
-                           dname, plan.need / mib);
+
+            if (!borrowed_ok) {
+                // Share one grow-only device scratch buffer across all contexts
+                // (e.g. Main + Draft MTP) on the same physical device.
+                auto & sb = g_shared_dev_bufs[D];
+                if (plan.need > sb.cap) {
+                    if (sb.buf) ggml_backend_buffer_free(sb.buf);
+                    sb.buf = plan_buft ? ggml_backend_buft_alloc_buffer(plan_buft, plan.need) : nullptr;
+                    sb.cap = sb.buf ? plan.need : 0;
+                    ++sb.gen;
+                }
+                plan.buf     = sb.buf;
+                plan.cap     = sb.cap;
+                plan.buf_gen = sb.gen;
+                if (!plan.buf && plan.need > 0) {
+                    const char * dname = D.c_str();
+                    const char * bname = plan_buft ? ggml_backend_buft_name(plan_buft) : "null";
+                    const double mib = 1024.0 * 1024.0;
+                    fprintf(stderr,
+                            "[stream_moe] ERROR: shared arena allocation failed on %s (buft=%s, n_tok=%lld): "
+                            "need=%.1f MiB (carry1=%.1f, carryN=%.1f, sync=%.1f, scratch=%.1f, xfer=%.1f MiB)\n",
+                            dname, bname, (long long) n_tok,
+                            plan.need / mib, plan.carry1_size / mib, plan.carryN_size / mib,
+                            plan.sync_size / mib, plan.scratch_size / mib, plan.xfer_size / mib);
+                    GGML_ABORT("RouteB: arena allocation failed on %s (need=%.1f MiB); "
+                               "reduce -ub, -c, or expert pool size to fit device memory",
+                               dname, plan.need / mib);
+                }
+                if (plan.buf) {
+                    char * sbase = static_cast<char *>(ggml_backend_buffer_get_base(plan.buf));
+                    const size_t offs[REG_COUNT] = { 0, plan.off_carryN, plan.off_sync, plan.off_scratch, plan.off_xfer };
+                    for (size_t r = 0; r < REG_COUNT; ++r) {
+                        plan.regions[r].buf      = plan.buf;
+                        plan.regions[r].base     = sbase + offs[r];
+                        plan.regions[r].base_off = offs[r];
+                        plan.regions[r].size     = reg_sizes[r];
+                    }
+                }
             }
         } else if (plan.need > plan.cap) {
             plan.owns_buf = true;
@@ -1038,26 +1226,53 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         }
     }
 
-    // Assign every captured node to its device's buffer/region.
+    // Ensure host plan regions[] are populated too.
+    for (auto & pkv : plans) {
+        if (!pkv.first.empty()) continue;
+        region_plan_t & plan = pkv.second;
+        if (!plan.buf) continue;
+        char * hbase = static_cast<char *>(ggml_backend_buffer_get_base(plan.buf));
+        const size_t offs[REG_COUNT]  = { 0, plan.off_carryN, plan.off_sync, plan.off_scratch, plan.off_xfer };
+        const size_t sizes[REG_COUNT] = { plan.carry1_size, plan.carryN_size, plan.sync_size, plan.scratch_size, plan.xfer_size };
+        for (size_t r = 0; r < REG_COUNT; ++r) {
+            plan.regions[r].buf      = plan.buf;
+            plan.regions[r].base     = hbase + offs[r];
+            plan.regions[r].base_off = offs[r];
+            plan.regions[r].size     = sizes[r];
+        }
+    }
+
+    // Assign every captured node to its device's buffer/region (supports multi-subpool partitioned regions).
     for (auto & kv : g_layer_nodes) {
         for (auto * nd : kv.second) {
             if (nd->view_src) continue;   // view/in-place: data follows view_src
             auto pit = plans.find(dev_of[nd]);
             if (pit == plans.end() || !pit->second.buf) continue;
             region_plan_t & plan = pit->second;
-            char * base = static_cast<char*>(ggml_backend_buffer_get_base(plan.buf));
-            const size_t off_carryN  = plan.carry1_size;
-            const size_t off_sync    = plan.carry1_size + plan.carryN_size;
-            const size_t off_scratch = plan.off_sync + plan.sync_size;
-            nd->buffer = plan.buf;
             auto c1i = plan.carry1_off.find(nd);
-            if (c1i != plan.carry1_off.end()) { nd->data = base + c1i->second; continue; }
+            if (c1i != plan.carry1_off.end() && plan.regions[REG_CARRY1].buf) {
+                nd->buffer = plan.regions[REG_CARRY1].buf;
+                nd->data   = plan.regions[REG_CARRY1].base + c1i->second;
+                continue;
+            }
             auto cNi = plan.carryN_off.find(nd);
-            if (cNi != plan.carryN_off.end()) { nd->data = base + off_carryN + cNi->second; continue; }
+            if (cNi != plan.carryN_off.end() && plan.regions[REG_CARRYN].buf) {
+                nd->buffer = plan.regions[REG_CARRYN].buf;
+                nd->data   = plan.regions[REG_CARRYN].base + cNi->second;
+                continue;
+            }
             auto si = plan.sync_off.find(nd);
-            if (si != plan.sync_off.end()) { nd->data = base + off_sync + si->second; continue; }
+            if (si != plan.sync_off.end() && plan.regions[REG_SYNC].buf) {
+                nd->buffer = plan.regions[REG_SYNC].buf;
+                nd->data   = plan.regions[REG_SYNC].base + si->second;
+                continue;
+            }
             auto mit = plan.scratch_off.find(nd);
-            if (mit != plan.scratch_off.end()) { nd->data = base + off_scratch + mit->second; continue; }
+            if (mit != plan.scratch_off.end() && plan.regions[REG_SCRATCH].buf) {
+                nd->buffer = plan.regions[REG_SCRATCH].buf;
+                nd->data   = plan.regions[REG_SCRATCH].base + mit->second;
+                continue;
+            }
         }
     }
     // Transfer copies are shells (not captured nodes): bind them to the
@@ -1065,12 +1280,11 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     // into them.
     for (const route_b_relay_t & r : g_relays) {
         auto pit = plans.find(dev_of[r.dst]);
-        if (pit == plans.end() || !pit->second.buf) continue;
+        if (pit == plans.end() || !pit->second.regions[REG_XFER].buf) continue;
         region_plan_t & plan = pit->second;
-        char * rbase = static_cast<char*>(ggml_backend_buffer_get_base(plan.buf));
-        r.dst->buffer = plan.buf;
+        r.dst->buffer = plan.regions[REG_XFER].buf;
         auto xi = plan.xfer_off.find(r.dst);
-        if (xi != plan.xfer_off.end()) r.dst->data = rbase + plan.off_xfer + xi->second;
+        if (xi != plan.xfer_off.end()) r.dst->data = plan.regions[REG_XFER].base + xi->second;
     }
     for (ggml_tensor * v : g_relay_views) {
         if (!v || !v->view_src) continue;
@@ -1350,6 +1564,12 @@ void route_b_release_chain_state(const void * ctx_key) {
         }
         g_chain_states.erase(it);
         if (g_chain_states.empty()) {
+            std::vector<std::string> bdevs;
+            for (const auto & bkv : g_active_borrows) {
+                if (bkv.second.active) bdevs.push_back(bkv.first);
+            }
+            for (const auto & bd : bdevs) release_device_borrow(bd);
+            g_active_borrows.clear();
             for (auto & skv : g_shared_dev_bufs) {
                 if (skv.second.buf) {
                     ggml_backend_buffer_free(skv.second.buf);
@@ -1481,6 +1701,43 @@ static void route_b_ensure_plan_bindings() {
         const std::string & D = kv.first;
         region_plan_t & plan = kv.second;
         if (D.empty() || plan.owns_buf) continue;
+        if (plan.uses_borrow) {
+            auto & ab = g_active_borrows[D];
+            if (ab.active && plan.borrow_gen == ab.gen) continue;
+            // Cached borrowed plan replayed after a decode released the borrow: re-acquire now.
+            expert_scheduler * bsched = stream_moe_backend_scheduler_for_key(g_active_model_key);
+            const size_t reg_sizes[REG_COUNT] = {
+                plan.carry1_size, plan.carryN_size, plan.sync_size, plan.scratch_size, plan.xfer_size
+            };
+            expert_scheduler::borrowed_region_grant_t grants[REG_COUNT]{};
+            expert_scheduler::borrow_summary_t summary{};
+            if (bsched && bsched->borrow_device_regions(D.c_str(), reg_sizes, prefill_borrow_max_pct(), grants, &summary)) {
+                ab.active      = true;
+                ab.sched       = bsched;
+                ab.total_bytes = summary.total_bytes;
+                for (size_t r = 0; r < REG_COUNT; ++r) ab.grants[r] = grants[r];
+                ++ab.gen;
+                plan.borrow_gen = ab.gen;
+                plan.buf_gen    = ab.gen;
+                plan.cap        = ab.total_bytes;
+                plan.buf        = nullptr;
+                for (size_t r = 0; r < REG_COUNT; ++r) {
+                    if (ab.grants[r].dev_buf && ab.grants[r].size > 0) {
+                        plan.regions[r].buf      = static_cast<ggml_backend_buffer_t>(ab.grants[r].dev_buf);
+                        plan.regions[r].base     = reinterpret_cast<char *>(ab.grants[r].base_ptr);
+                        plan.regions[r].base_off = ab.grants[r].base_off;
+                        plan.regions[r].size     = ab.grants[r].size;
+                        if (!plan.buf) plan.buf = plan.regions[r].buf;
+                    } else {
+                        plan.regions[r] = region_slice_t{};
+                    }
+                }
+                any_rebound = true;
+            }
+            continue;
+        }
+        // Resident plan executing: release any active prefill borrow on this device.
+        release_device_borrow(D);
         auto sit = g_shared_dev_bufs.find(D);
         if (sit == g_shared_dev_bufs.end() || !sit->second.buf) continue;
         const shared_dev_buf_t & sb = sit->second;
@@ -1488,11 +1745,20 @@ static void route_b_ensure_plan_bindings() {
         plan.buf     = sb.buf;
         plan.cap     = sb.cap;
         plan.buf_gen = sb.gen;
+        char * sbase = static_cast<char *>(ggml_backend_buffer_get_base(plan.buf));
+        const size_t offs[REG_COUNT]  = { 0, plan.off_carryN, plan.off_sync, plan.off_scratch, plan.off_xfer };
+        const size_t sizes[REG_COUNT] = { plan.carry1_size, plan.carryN_size, plan.sync_size, plan.scratch_size, plan.xfer_size };
+        for (size_t r = 0; r < REG_COUNT; ++r) {
+            plan.regions[r].buf      = plan.buf;
+            plan.regions[r].base     = sbase + offs[r];
+            plan.regions[r].base_off = offs[r];
+            plan.regions[r].size     = sizes[r];
+        }
         any_rebound  = true;
     }
     if (!any_rebound) return;
 
-    // Rebind captured nodes, views, and relay shells to the grown shared buffer.
+    // Rebind captured nodes, views, and relay shells to their current region slices.
     for (auto & kv : g_layer_nodes) {
         for (ggml_tensor * nd : kv.second) {
             if (!nd) continue;
@@ -1508,28 +1774,41 @@ static void route_b_ensure_plan_bindings() {
             auto pit = g_plans.find(dit->second);
             if (pit == g_plans.end() || !pit->second.buf) continue;
             region_plan_t & plan = pit->second;
-            char * base = static_cast<char *>(ggml_backend_buffer_get_base(plan.buf));
-            nd->buffer = plan.buf;
             auto c1i = plan.carry1_off.find(nd);
-            if (c1i != plan.carry1_off.end()) { nd->data = base + c1i->second; continue; }
+            if (c1i != plan.carry1_off.end() && plan.regions[REG_CARRY1].buf) {
+                nd->buffer = plan.regions[REG_CARRY1].buf;
+                nd->data   = plan.regions[REG_CARRY1].base + c1i->second;
+                continue;
+            }
             auto cNi = plan.carryN_off.find(nd);
-            if (cNi != plan.carryN_off.end()) { nd->data = base + plan.off_carryN + cNi->second; continue; }
+            if (cNi != plan.carryN_off.end() && plan.regions[REG_CARRYN].buf) {
+                nd->buffer = plan.regions[REG_CARRYN].buf;
+                nd->data   = plan.regions[REG_CARRYN].base + cNi->second;
+                continue;
+            }
             auto si = plan.sync_off.find(nd);
-            if (si != plan.sync_off.end()) { nd->data = base + plan.off_sync + si->second; continue; }
+            if (si != plan.sync_off.end() && plan.regions[REG_SYNC].buf) {
+                nd->buffer = plan.regions[REG_SYNC].buf;
+                nd->data   = plan.regions[REG_SYNC].base + si->second;
+                continue;
+            }
             auto mit = plan.scratch_off.find(nd);
-            if (mit != plan.scratch_off.end()) { nd->data = base + plan.off_scratch + mit->second; continue; }
+            if (mit != plan.scratch_off.end() && plan.regions[REG_SCRATCH].buf) {
+                nd->buffer = plan.regions[REG_SCRATCH].buf;
+                nd->data   = plan.regions[REG_SCRATCH].base + mit->second;
+                continue;
+            }
         }
     }
     for (const route_b_relay_t & r : g_relays) {
         auto dit = g_node_dev.find(r.dst);
         if (dit == g_node_dev.end() || dit->second.empty()) continue;
         auto pit = g_plans.find(dit->second);
-        if (pit == g_plans.end() || !pit->second.buf) continue;
+        if (pit == g_plans.end() || !pit->second.regions[REG_XFER].buf) continue;
         region_plan_t & plan = pit->second;
-        char * rbase = static_cast<char *>(ggml_backend_buffer_get_base(plan.buf));
-        r.dst->buffer = plan.buf;
+        r.dst->buffer = plan.regions[REG_XFER].buf;
         auto xi = plan.xfer_off.find(r.dst);
-        if (xi != plan.xfer_off.end()) r.dst->data = rbase + plan.off_xfer + xi->second;
+        if (xi != plan.xfer_off.end()) r.dst->data = plan.regions[REG_XFER].base + xi->second;
     }
     for (ggml_tensor * v : g_relay_views) {
         if (!v || !v->view_src) continue;
@@ -1546,12 +1825,16 @@ bool route_b_device_scratch_window(const char * dev_name,
                                    size_t * out_scratch_size) {
     if (!dev_name || !*dev_name) return false;
     auto pit = g_plans.find(dev_name);
-    if (pit == g_plans.end() || !pit->second.buf) return false;
+    if (pit == g_plans.end() || !pit->second.regions[REG_SCRATCH].buf) return false;
     const region_plan_t & plan = pit->second;
-    if (out_buf)          *out_buf          = plan.buf;
-    if (out_off_scratch)  *out_off_scratch  = plan.off_scratch;
+    if (out_buf)          *out_buf          = plan.regions[REG_SCRATCH].buf;
+    if (out_off_scratch)  *out_off_scratch  = plan.regions[REG_SCRATCH].base_off;
     if (out_scratch_size) *out_scratch_size = plan.scratch_size;
     return true;
+}
+
+void route_b_prepare_compute() {
+    route_b_ensure_plan_bindings();
 }
 
 void route_b_begin_ubatch() {

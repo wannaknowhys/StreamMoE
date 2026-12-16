@@ -267,6 +267,7 @@ ggml_backend_t moe_dev_init_backend(ggml_backend_dev_t dev, const char*) {
                 }
             }
             if (bctx->buft) route_b_activate_state(bctx->buft, bctx->chain_key ? bctx->chain_key : static_cast<const void*>(b));
+            route_b_prepare_compute();
         }
         if (!sched) {
             LOG_ERROR("stream_moe: graph_compute without a scheduler (expert backend not wired)");
@@ -577,6 +578,16 @@ ggml_backend_buffer_type_t stream_moe_register_backend_helper_compute_buft() {
     if (!reg) return nullptr;
     ggml_backend_dev_t dev = reg->iface.get_device(reg, 0);
     return dev ? static_cast<moe_dev_ctx*>(dev->context)->host_buft : nullptr;
+}
+
+expert_scheduler* stream_moe_backend_scheduler_for_key(const void* model_key) {
+    if (model_key) {
+        for (const auto& bnd : g_bindings) {
+            if (bnd.buft == model_key) return bnd.sched;
+        }
+    }
+    if (g_bindings.size() == 1) return g_bindings[0].sched;
+    return nullptr;
 }
 
 void stream_moe_backend_bind_scheduler(ggml_backend_buffer_type_t buft, expert_scheduler* sched) {
