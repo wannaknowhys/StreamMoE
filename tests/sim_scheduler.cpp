@@ -170,7 +170,7 @@ static bool sim_dma_poll(expert_scheduler::pool_dma_token_t) { return true; }
 struct sim_stats_t {
     uint64_t pf_reqs = 0, pf_vram = 0, pf_ram = 0, pf_ssd = 0;
     uint64_t dc_reqs = 0, dc_vram = 0, dc_ram = 0, dc_ssd = 0;
-    uint64_t r2v = 0, v2r = 0, nine_z = 0, drops = 0, ev_stalls = 0, pin_stalls = 0;
+    uint64_t r2v = 0, v2r = 0, ccpy = 0, nine_z = 0, drops = 0, ev_stalls = 0, pin_stalls = 0;
     double elapsed_s = 0.0;
 };
 
@@ -262,6 +262,7 @@ static sim_stats_t run_one(const smid_trace_t& tr,
     st.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     st.r2v = sched.moves_r2v();
     st.v2r = sched.moves_v2r();
+    st.ccpy = sched.vram_clean_copies();
     st.nine_z = sched.nine_zero_cost_evicts();
     st.drops = sched.vram_direct_drops();
     st.ev_stalls = sched.alloc_evict_stalls();
@@ -275,7 +276,19 @@ static sim_stats_t run_one(const smid_trace_t& tr,
 } // namespace
 
 int main(int argc, char** argv) {
-    const char* trace_path = (argc > 1) ? argv[1] : "temp/qwen4_dsh_ids12130540.bin";
+    const char* trace_path = "temp/qwen4_dsh_ids12130540.bin";
+    bool quick_mode = false;
+    int pool_filter = -1; // -1=all, 0=big, 1=mid, 2=tight
+    for (int ai = 1; ai < argc; ++ai) {
+        if (std::strcmp(argv[ai], "--quick") == 0) quick_mode = true;
+        else if (std::strcmp(argv[ai], "--pool") == 0 && ai + 1 < argc) {
+            ++ai;
+            if (std::strcmp(argv[ai], "big") == 0) pool_filter = 0;
+            else if (std::strcmp(argv[ai], "mid") == 0) pool_filter = 1;
+            else if (std::strcmp(argv[ai], "tight") == 0) pool_filter = 2;
+        }
+        else trace_path = argv[ai];
+    }
     smid_trace_t tr;
     if (!load_smid(trace_path, tr)) {
         std::fprintf(stderr, "Failed to load %s\n", trace_path);
@@ -303,6 +316,9 @@ int main(int argc, char** argv) {
         c.promo_max_if         = 4u;
         c.promo_min_lfu        = 0.0;
         c.bbr_promo_cc         = false;
+        c.adaptive_pressure    = false;
+        c.vram_clean_cushion   = 0u;
+        c.dynamic_move_inflight = false;
         return c;
     };
 
@@ -328,28 +344,41 @@ int main(int argc, char** argv) {
     // 9. Direct drop path (drop_lfu=0.5) + current eviction + margin=1.5
     { auto c = legacy_base(); c.vram_drop_lfu_thresh = 0.5; c.promo_admit_margin = 1.5; c.promo_max_if = 2; cases.push_back({"direct_drop_0.5_m1.5", c}); }
     // 10. Direct drop (0.5) + freq_prot_0.15 + dmod + margin=1.5 (new production default)
-    { sched_policy_cfg_t c; c.bbr_promo_cc = false; cases.push_back({"drop0.5_prot0.15_m1.5", c}); }
+    { sched_policy_cfg_t c; c.bbr_promo_cc = false; c.adaptive_pressure = false; c.vram_clean_cushion = 0u; cases.push_back({"drop0.5_prot0.15_m1.5", c}); }
     // 11. Zero reactive promo (max_if=0)
     { auto c = legacy_base(); c.promo_max_if = 0; cases.push_back({"no_reactive_promo", c}); }
     // 12. Conservative promo (margin=2.5, max_if=1, min_lfu=2.0) + both_rep1e-9
     { auto c = legacy_base(); c.vram_replica_mult = 1e-9; c.vram_use_dmod = true; c.promo_admit_margin = 2.5; c.promo_max_if = 1; c.promo_min_lfu = 2.0; cases.push_back({"cons_m2.5_if1_lfu2", c}); }
+    // 13. Adaptive capacity-pressure gating without clean-copy cushion
+    { sched_policy_cfg_t c; c.bbr_promo_cc = false; c.adaptive_pressure = true; c.vram_clean_cushion = 0u; cases.push_back({"adaptive_nocush", c}); }
+    // 14. New production default: adaptive pressure + clean-copy cushion (12) + dynamic inflight
+    { sched_policy_cfg_t c; c.bbr_promo_cc = false; cases.push_back({"adaptive_cushion12", c}); }
 
-    const uint32_t pools[2] = { 12288u, 3072u }; // 24G RAM (sufficient) vs 6G RAM (tight)
-    const char* pnames[2] = { "BIG_24G", "TIGHT_6G" };
+    const uint32_t pools[3] = { 12288u, 5120u, 3072u }; // 24G (wide), 10G (mid), 6G (tight)
+    const char* pnames[3] = { "BIG_24G", "MID_10G", "TIGHT_6G" };
 
-    for (int pi = 0; pi < 2; ++pi) {
+    for (int pi = 0; pi < 3; ++pi) {
+        if (pool_filter >= 0 && pi != pool_filter) continue;
         std::printf("\n=== POOL: CUDA0:8192 (4104 slots) + %s (%u RAM slots) ===\n", pnames[pi], pools[pi]);
-        std::printf("%-24s | PF_VRAM%% PF_RAM%% PF_SSD%% | DC_VRAM%% DC_RAM%% DC_SSD%% |   R2V    V2R  9COST  DROP STALL |   s\n", "Policy");
+        std::printf("%-24s | PF_VRAM%% PF_RAM%% PF_SSD%% | DC_VRAM%% DC_RAM%% DC_SSD%% |   R2V    V2R   CCPY  9COST  DROP STALL |   s\n", "Policy");
         for (const auto& cs : cases) {
+            if (quick_mode && std::strcmp(cs.name, "baseline") != 0 &&
+                std::strcmp(cs.name, "freq_prot_0.15_m1.5_if2") != 0 &&
+                std::strcmp(cs.name, "drop0.5_prot0.15_m1.5") != 0 &&
+                std::strcmp(cs.name, "adaptive_nocush") != 0 &&
+                std::strcmp(cs.name, "adaptive_cushion12") != 0) {
+                continue;
+            }
             const auto st = run_one(tr, topo, pools[pi], cs.cfg);
             const double pf_tot = st.pf_reqs ? static_cast<double>(st.pf_reqs) : 1.0;
             const double dc_tot = st.dc_reqs ? static_cast<double>(st.dc_reqs) : 1.0;
-            std::printf("%-24s | %6.2f%% %6.2f%% %6.2f%% | %6.2f%% %6.2f%% %6.2f%% | %6llu %6llu %5llu %5llu %5llu | %.2f\n",
+            std::printf("%-24s | %6.2f%% %6.2f%% %6.2f%% | %6.2f%% %6.2f%% %6.2f%% | %6llu %6llu %6llu %5llu %5llu %5llu | %.2f\n",
                 cs.name,
                 100.0 * st.pf_vram / pf_tot, 100.0 * st.pf_ram / pf_tot, 100.0 * st.pf_ssd / pf_tot,
                 100.0 * st.dc_vram / dc_tot, 100.0 * st.dc_ram / dc_tot, 100.0 * st.dc_ssd / dc_tot,
                 static_cast<unsigned long long>(st.r2v),
                 static_cast<unsigned long long>(st.v2r),
+                static_cast<unsigned long long>(st.ccpy),
                 static_cast<unsigned long long>(st.nine_z),
                 static_cast<unsigned long long>(st.drops),
                 static_cast<unsigned long long>(st.ev_stalls),

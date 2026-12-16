@@ -69,20 +69,26 @@ struct expert_handle_t {
 // only memcpys. On completion the worker pushes the task to the done queue; the
 // scheduler thread performs the control-plane tail (drain_moves).
 struct sched_policy_cfg_t {
-    // VRAM eviction scoring (default: drop0.5_prot0.15_m1.5 + BBR move-RTT CC)
+    // VRAM eviction scoring (default: adaptive pressure + clean-copy cushion + BBR move-RTT CC)
     double   vram_replica_mult    = 0.15;       // frequency-reversible penalty when lower replica exists
     bool     vram_use_dmod        = true;       // divide VRAM score by pow(d_mod, vram_dmod_pow)
     double   vram_dmod_pow        = 0.50;
     // RAM eviction scoring when VRAM replica exists
-    double   ram_replica_mult     = 0.15;       // frequency-reversible penalty when higher replica exists
-    bool     ram_replica_inv_lfu  = false;      // false: ram_val * ram_replica_mult
-    // VRAM direct drop (skip D2H demote when victim LFU <= threshold and no lower replica)
-    double   vram_drop_lfu_thresh = 0.5;        // <0 disabled
+    double   ram_replica_mult     = 0.15;       // base penalty (scales down toward 0.04 under capacity pressure)
+    bool     ram_replica_inv_lfu  = false;      // false: ram_val * eff_ram_replica_mult
+    // VRAM direct drop (skip D2H demote when victim LFU <= eff_thresh and no lower replica)
+    double   vram_drop_lfu_thresh = 0.5;        // <0 disabled; scaled by capacity pressure when adaptive_pressure=true
     // Reactive promotion (maybe_promote_reactive)
     double   promo_admit_margin   = 1.5;
     uint32_t promo_max_if         = 2u;
     double   promo_min_lfu        = 0.0;
     bool     bbr_promo_cc         = true;       // BBR-style online move-lag congestion control
+    // Adaptive capacity-pressure gating (static headroom + post-fill capacity miss EMA)
+    bool     adaptive_pressure    = true;
+    // Target zero-cost evictable VRAM slots (free + unpinned lower-backed replicas) per group
+    uint32_t vram_clean_cushion   = 12u;        // 0 disables proactive clean-copy D2H
+    // Scale move_worker inflight pipeline depth from hw_profile PCIe bandwidth & expert size
+    bool     dynamic_move_inflight = true;
 };
 
 class expert_scheduler;
@@ -430,7 +436,9 @@ public:
     uint64_t moves_r2v()              const { return n_moves_r2v_.load(std::memory_order_relaxed); }
     uint64_t moves_v2r()              const { return n_moves_v2r_.load(std::memory_order_relaxed); }
     uint64_t vram_direct_drops()      const { return n_vram_direct_drops_.load(std::memory_order_relaxed); }
+    uint64_t vram_clean_copies()      const { return n_vram_clean_copies_.load(std::memory_order_relaxed); }
     uint64_t alloc_evict_stalls()     const { return n_alloc_evict_stalls_.load(std::memory_order_relaxed); }
+    uint32_t move_pipeline_cap()      const { return compute_move_pipeline_cap(); }
     void     set_policy_cfg(const sched_policy_cfg_t& cfg) {
         policy_cfg_ = cfg;
         bbr_promo_max_if_ = cfg.promo_max_if;
@@ -497,6 +505,14 @@ private:
     // Reactive hit-driven RAM->VRAM promotion using long-horizon Decayed-LFU.
     void maybe_promote_reactive(uint32_t layer, uint32_t n_t,
                                 const uint16_t* experts, uint16_t n_active);
+    // Asymmetric cushion-based proactive clean-copy D2H (keep_src=true):
+    // backs up cold VRAM sole copies to free RAM slots before eviction needs them.
+    void maybe_clean_copy_vram(uint32_t cur_layer);
+    // Unified capacity pressure in [0, 1] combining static pool headroom and
+    // post-fill capacity miss rate EMA.
+    double group_capacity_pressure(uint32_t gidx) const;
+    // Bandwidth/profile-scaled move_worker async inflight pipeline depth (4..16).
+    uint32_t compute_move_pipeline_cap() const;
     // Proactive cross-layer prefetch (RAM->VRAM promotion + SSD->LLC async DIO)
     // driven by dynamic layer lag T_layer(B) and BBR-style SSD lag-knee control.
     void maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
@@ -686,6 +702,13 @@ private:
     uint32_t                prefetch_win_hits_ = 0;
     uint32_t                prefetch_win_wasted_ = 0;
     std::atomic<uint32_t>   moves_in_flight_{0};
+    std::atomic<uint32_t>   d2h_moves_in_flight_{0};
+    std::atomic<uint64_t>   n_vram_clean_copies_{0};
+    uint64_t                alpha_last_lookups_ = 0;
+    uint64_t                cap_last_lookups_   = 0;
+    uint64_t                cap_last_misses_    = 0;
+    double                  cap_miss_ema_       = 0.0;
+    bool                    cap_miss_seeded_    = false;
     std::vector<uint8_t>    prefetched_slot_;   // scheduler-thread owned: 1 if slot arrived via prefetch
 
     // Preallocated lock-free telemetry ring + scheduler-thread scratch state

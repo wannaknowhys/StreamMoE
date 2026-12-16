@@ -478,7 +478,10 @@ bool expert_scheduler::submit_move(uint32_t layer, uint32_t expert,
                      (size_t) ssp->cols.size() * (ssp->cols.empty() ? 0 : ssp->cols[0].stride));
 #endif
     if (src_pool == 0 && dst_pool != 0) n_moves_r2v_.fetch_add(1, std::memory_order_relaxed);
-    else if (src_pool != 0 && dst_pool == 0) n_moves_v2r_.fetch_add(1, std::memory_order_relaxed);
+    else if (src_pool != 0 && dst_pool == 0) {
+        n_moves_v2r_.fetch_add(1, std::memory_order_relaxed);
+        d2h_moves_in_flight_.fetch_add(1, std::memory_order_relaxed);
+    }
     moves_in_flight_.fetch_add(1, std::memory_order_relaxed);
     t.high_priority = high_priority;
     {
@@ -507,9 +510,8 @@ void expert_scheduler::move_worker_main() {
 
     // Up to 4 experts concurrently in flight (~48 MB <= 64 MB pinned bounce ring),
     // overlapping expert N+1 host memcpy into bounce ring with expert N PCIe DMA.
-    static constexpr size_t MAX_ASYNC_INFLIGHT = 4;
     std::vector<inflight_move_t> inflight;
-    inflight.reserve(MAX_ASYNC_INFLIGHT);
+    inflight.reserve(16);
 
     auto finish_task = [&](move_task_t&& t, bool failed) {
         if (failed) {
@@ -565,6 +567,13 @@ void expert_scheduler::move_worker_main() {
     for (;;) {
         poll_inflight();
 
+        const size_t max_async_inflight = static_cast<size_t>(compute_move_pipeline_cap());
+        const size_t d2h_inflight_cap = std::max<size_t>(1u, max_async_inflight / 3u);
+        size_t inflight_d2h = 0;
+        for (const auto& im : inflight) {
+            if (im.task.src_pool != 0 && im.task.dst_pool == 0) ++inflight_d2h;
+        }
+
         move_task_t t;
         bool has_task = false;
         bool should_stop = false;
@@ -576,15 +585,22 @@ void expert_scheduler::move_worker_main() {
                            !move_submit_hi_.empty() || !move_submit_.empty();
                 });
             }
-            if (inflight.size() < MAX_ASYNC_INFLIGHT) {
+            if (inflight.size() < max_async_inflight) {
                 if (!move_submit_hi_.empty()) {
                     t = std::move(move_submit_hi_.front());
                     move_submit_hi_.pop_front();
                     has_task = true;
                 } else if (!move_submit_.empty()) {
-                    t = std::move(move_submit_.front());
-                    move_submit_.pop_front();
-                    has_task = true;
+                    // Enforce D2H quota on low-priority queue so background clean-copy
+                    // D2H never head-of-line blocks H2D promotions.
+                    for (auto it = move_submit_.begin(); it != move_submit_.end(); ++it) {
+                        const bool is_d2h = (it->src_pool != 0 && it->dst_pool == 0);
+                        if (is_d2h && inflight_d2h >= d2h_inflight_cap) continue;
+                        t = std::move(*it);
+                        move_submit_.erase(it);
+                        has_task = true;
+                        break;
+                    }
                 }
             }
             if (!has_task && move_stop_.load(std::memory_order_relaxed) &&
@@ -710,6 +726,9 @@ void expert_scheduler::drain_moves() {
             move_done_.pop_front();
         }
         moves_in_flight_.fetch_sub(1, std::memory_order_relaxed);
+        if (t.src_pool != 0 && t.dst_pool == 0) {
+            d2h_moves_in_flight_.fetch_sub(1, std::memory_order_relaxed);
+        }
         if (t.failed) {
             // A column could not be copied (no DMA path / DMA error): the dst
             // slot holds stale or missing content, so it must NOT become
@@ -738,7 +757,7 @@ void expert_scheduler::drain_moves() {
                     hw_profile_store::instance().record_dma_h2d(pool_device_name(t.dst_pool), m_ns, exp_mb);
                 }
             }
-            if (policy_cfg_.bbr_promo_cc && t.req_tsc > 0 && t.done_tsc > t.req_tsc) {
+            if (policy_cfg_.bbr_promo_cc && t.dst_pool != 0 && t.req_tsc > 0 && t.done_tsc > t.req_tsc) {
                 const double rtt_ns = static_cast<double>(tsc_delta_ns(t.done_tsc - t.req_tsc));
                 move_rtt_ema_ns_ = (move_rtt_ema_ns_ == 0.0) ? rtt_ns : (move_rtt_ema_ns_ * 0.85 + rtt_ns * 0.15);
                 if (move_rtt_base_ns_ == 0.0 || rtt_ns < move_rtt_base_ns_) {
@@ -802,6 +821,10 @@ void expert_scheduler::stop() {
             move_task_t t = std::move(move_done_.front());
             move_done_.pop_front();
             lk.unlock();
+            moves_in_flight_.fetch_sub(1, std::memory_order_relaxed);
+            if (t.src_pool != 0 && t.dst_pool == 0) {
+                d2h_moves_in_flight_.fetch_sub(1, std::memory_order_relaxed);
+            }
             if (!t.failed) {
                 slots_[t.dst_slot].mark_ready();
                 dir_->transition(t.layer, t.expert, t.dst_pool, EXPERT_READY, t.dst_slot);
@@ -1019,6 +1042,10 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
     };
 
     const bool is_non_llc = (lower_tier_hint != UINT32_MAX);
+    const double cap_pressure = policy_cfg_.adaptive_pressure ? group_capacity_pressure(gidx) : 0.0;
+    const double eff_ram_rep_mult = policy_cfg_.adaptive_pressure
+        ? (policy_cfg_.ram_replica_mult + (0.04 - policy_cfg_.ram_replica_mult) * cap_pressure)
+        : policy_cfg_.ram_replica_mult;
     stats_.snapshot_lfu_scores(lfu_snap_);
     double victim_val = std::numeric_limits<double>::infinity();
     const int max_pass = (min_cand_val >= 0.0) ? 1 : 2;
@@ -1056,13 +1083,13 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
                     const size_t idx = static_cast<size_t>(L_u) * topo_->n_expert + e;
                     const double lfu = (idx < lfu_snap_.size()) ? lfu_snap_[idx] : 0.0;
                     if (policy_cfg_.ram_replica_inv_lfu) {
-                        val = policy_cfg_.ram_replica_mult / (1.0 + lfu);
+                        val = eff_ram_rep_mult / (1.0 + lfu);
                     } else {
                         const double p_stat = stats_.get_combined_prob(L_u, e);
                         double p_hit = (p_stat > 0.0)
                             ? ((b_eff == 1u) ? p_stat : (1.0 - std::pow(1.0 - std::min(p_stat, 0.999), static_cast<double>(b_eff))))
                             : ((b_eff >= 16u) ? 0.5 : (1.0 / (1.0 + static_cast<double>((cur > last) ? (cur - last) : 0))));
-                        val = std::max(1e-9, (p_hit * sole_cost * policy_cfg_.ram_replica_mult) / dist_denom);
+                        val = std::max(1e-9, (p_hit * sole_cost * eff_ram_rep_mult) / dist_denom);
                     }
                 } else {
                     const double p_stat = stats_.get_combined_prob(L_u, e);
@@ -1135,11 +1162,15 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
             return victim;
         }
         bool allow_demote = true;
-        if (policy_cfg_.vram_drop_lfu_thresh >= 0.0 &&
+        double eff_drop_thresh = policy_cfg_.vram_drop_lfu_thresh;
+        if (policy_cfg_.adaptive_pressure && eff_drop_thresh >= 0.0) {
+            eff_drop_thresh = (cap_pressure >= 0.20) ? (eff_drop_thresh * cap_pressure) : -1.0;
+        }
+        if (eff_drop_thresh >= 0.0 &&
             (stats_.total_historical_tokens() > 0 || n_telemetry_events_.load(std::memory_order_relaxed) > 0)) {
             const size_t vidx = static_cast<size_t>(v_layer) * topo_->n_expert + v_expert;
             const double v_lfu = (vidx < lfu_snap_.size()) ? lfu_snap_[vidx] : 0.0;
-            if (v_lfu <= policy_cfg_.vram_drop_lfu_thresh) {
+            if (v_lfu <= eff_drop_thresh) {
                 allow_demote = false;
                 n_vram_direct_drops_.fetch_add(1, std::memory_order_relaxed);
             }
@@ -1806,12 +1837,11 @@ bool expert_scheduler::accept_requests() {
 
 void expert_scheduler::update_alpha() {
     // alpha = clamp(1 - hit_rate_ema, 0.1, 0.9) from overall hit rate EMA.
-    static thread_local uint64_t last_lookups = 0, last_hits = 0;
     const uint64_t lookups = n_lookups_.load(std::memory_order_relaxed);
     const uint64_t hits = n_hits_.load(std::memory_order_relaxed);
-    if (lookups != last_lookups && lookups > 0) {
-        last_lookups = lookups;
-        last_hits = hits;
+    const uint64_t misses = n_misses_.load(std::memory_order_relaxed);
+    if (lookups != alpha_last_lookups_ && lookups > 0) {
+        alpha_last_lookups_ = lookups;
         const double hr = static_cast<double>(hits) / static_cast<double>(lookups);
         hit_rate_ema_ = hit_rate_ema_ * 0.9 + hr * 0.1;
         double a = 1.0 - hit_rate_ema_;
@@ -1819,6 +1849,79 @@ void expert_scheduler::update_alpha() {
         if (a > 0.9) a = 0.9;
         alpha_.store(a, std::memory_order_relaxed);
     }
+    // Update post-fill capacity miss rate EMA once RAM subpools have no empty slots
+    // (excludes cold-start compulsory misses during initial model fill).
+    if (lookups >= cap_last_lookups_ + 64u) {
+        const uint64_t d_lookups = lookups - cap_last_lookups_;
+        const uint64_t d_misses  = (misses >= cap_last_misses_) ? (misses - cap_last_misses_) : 0u;
+        cap_last_lookups_ = lookups;
+        cap_last_misses_  = misses;
+        bool any_tight_ram_free = false;
+        bool has_tight_group = false;
+        if (topo_) {
+            for (uint32_t g = 0; g < topo_->groups.size(); ++g) {
+                const uint32_t g_exp = static_cast<uint32_t>(topo_->groups[g].layers.size()) * topo_->n_expert;
+                uint32_t g_slots = 0;
+                for (const auto& sp : subpools_) {
+                    if (sp.group == g) g_slots += sp.n_slots;
+                }
+                if (g_slots >= g_exp) continue; // wide group (e.g. single-layer group fits in VRAM)
+                has_tight_group = true;
+                if (pool_has_free_slot(g, 0u)) { any_tight_ram_free = true; break; }
+            }
+        }
+        if (has_tight_group && !any_tight_ram_free && d_lookups > 0) {
+            const double mr = static_cast<double>(d_misses) / static_cast<double>(d_lookups);
+            cap_miss_ema_ = cap_miss_seeded_ ? (cap_miss_ema_ * 0.85 + mr * 0.15) : mr;
+            cap_miss_seeded_ = true;
+        }
+    }
+}
+
+uint32_t expert_scheduler::compute_move_pipeline_cap() const {
+    if (!policy_cfg_.dynamic_move_inflight) return 4u;
+    double avg_exp_mb = 0.0;
+    uint32_t n_grp = 0;
+    if (topo_) {
+        for (uint32_t g = 0; g < topo_->groups.size(); ++g) {
+            const double mb = group_expert_mb(g);
+            if (mb > 0.0) { avg_exp_mb += mb; ++n_grp; }
+        }
+    }
+    avg_exp_mb = (n_grp > 0) ? (avg_exp_mb / static_cast<double>(n_grp)) : 2.0;
+    double ns_per_mb = 120'000.0; // default ~8.3 GB/s PCIe 3.0
+    for (const auto& sp : subpools_) {
+        if (sp.pool != 0) {
+            const double d = hw_profile_store::instance().predict_dma_ns(pool_device_name(sp.pool), 1.0);
+            if (d > 1'000.0) { ns_per_mb = d; break; }
+        }
+    }
+    const double bw_mb_per_ms = 1'000'000.0 / std::max(5'000.0, ns_per_mb);
+    const double target_mb = bw_mb_per_ms * 0.6; // ~0.6 ms BDP pipeline depth
+    const double eff_exp_mb = std::max(0.25, avg_exp_mb);
+    const uint32_t by_bdp = static_cast<uint32_t>(std::floor(target_mb / eff_exp_mb));
+    const uint32_t by_ring = static_cast<uint32_t>(std::floor(48.0 / eff_exp_mb));
+    const uint32_t hard_max = std::max<uint32_t>(4u, std::min<uint32_t>(16u, by_ring));
+    return std::max<uint32_t>(4u, std::min<uint32_t>(hard_max, by_bdp));
+}
+
+double expert_scheduler::group_capacity_pressure(uint32_t gidx) const {
+    if (!topo_ || gidx >= topo_->groups.size()) return 0.0;
+    const uint32_t total_experts = static_cast<uint32_t>(topo_->groups[gidx].layers.size()) * topo_->n_expert;
+    if (total_experts == 0) return 0.0;
+    uint32_t total_slots = 0;
+    for (const auto& sp : subpools_) {
+        if (sp.group == gidx) total_slots += sp.n_slots;
+    }
+    // Static zero-pressure short-circuit: full group physically fits in VRAM+RAM.
+    if (total_slots >= total_experts) return 0.0;
+    if (cap_miss_seeded_) {
+        return std::min(1.0, std::max(0.0, cap_miss_ema_ / 0.15));
+    }
+    // Before RAM fills up, no capacity eviction pressure yet.
+    if (pool_has_free_slot(gidx, 0u)) return 0.0;
+    const double shortfall = 1.0 - (static_cast<double>(total_slots) / static_cast<double>(total_experts));
+    return std::min(1.0, std::max(0.0, shortfall * 0.5));
 }
 
 void expert_scheduler::publish_layer_ids(uint32_t layer, uint32_t batch_seq, uint32_t n_t,
@@ -2130,8 +2233,13 @@ void expert_scheduler::maybe_promote_reactive(uint32_t layer, uint32_t n_t,
 
     const uint32_t dst_pool = group_tiers_[gidx][0];
     const uint32_t MAX_REACTIVE_IF = policy_cfg_.bbr_promo_cc ? bbr_promo_max_if_ : policy_cfg_.promo_max_if;
-    const uint32_t cur_if = moves_in_flight_.load(std::memory_order_relaxed);
-    if (MAX_REACTIVE_IF == 0u || cur_if >= MAX_REACTIVE_IF) return;
+    const uint32_t total_if = moves_in_flight_.load(std::memory_order_relaxed);
+    const uint32_t d2h_if = d2h_moves_in_flight_.load(std::memory_order_relaxed);
+    const uint32_t cur_if = (total_if > d2h_if) ? (total_if - d2h_if) : 0u;
+    if (MAX_REACTIVE_IF == 0u || cur_if >= MAX_REACTIVE_IF) {
+        maybe_clean_copy_vram(layer);
+        return;
+    }
 
     const uint32_t B = std::max<uint32_t>(1u, n_t);
     const double exp_mb = group_expert_mb(gidx);
@@ -2190,13 +2298,134 @@ void expert_scheduler::maybe_promote_reactive(uint32_t layer, uint32_t n_t,
         ? ((layer + 1u) % topo_->n_layer)
         : UINT32_MAX;
     for (uint32_t i = 0; i < n_cand; ++i) {
-        if (moves_in_flight_.load(std::memory_order_relaxed) >= MAX_REACTIVE_IF) break;
+        const uint32_t tot_now = moves_in_flight_.load(std::memory_order_relaxed);
+        const uint32_t d2h_now = d2h_moves_in_flight_.load(std::memory_order_relaxed);
+        const uint32_t h2d_now = (tot_now > d2h_now) ? (tot_now - d2h_now) : 0u;
+        if (h2d_now >= MAX_REACTIVE_IF) break;
         const double min_val = dev_faster ? top_s[i] : 0.0;
         const double margin = policy_cfg_.bbr_promo_cc ? bbr_promo_admit_margin_ : policy_cfg_.promo_admit_margin;
         if (!promote_expert_nine(layer, top_e[i], dst_pool, protect_L, min_val, margin)) {
             continue;
         }
         ++path_a_moves_this_layer_;
+    }
+    maybe_clean_copy_vram(layer);
+}
+
+void expert_scheduler::maybe_clean_copy_vram(uint32_t cur_layer) {
+    if (policy_cfg_.vram_clean_cushion == 0u || active_present_ || !topo_) return;
+    const uint32_t gidx = group_of(cur_layer);
+    if (gidx >= group_tiers_.size() || group_tiers_[gidx].size() < 2) return;
+    const uint32_t vram_pool = group_tiers_[gidx][0];
+    const uint32_t lower_pool = next_tier_pool(gidx, vram_pool);
+    if (lower_pool == UINT32_MAX) return;
+
+    // Only proactively back up VRAM sole copies when RAM has headroom / low capacity pressure.
+    if (policy_cfg_.adaptive_pressure && group_capacity_pressure(gidx) >= 0.20) return;
+    if (!pool_has_free_slot(gidx, lower_pool)) return;
+
+    const uint32_t max_if = compute_move_pipeline_cap();
+    const uint32_t d2h_cap = std::max<uint32_t>(1u, max_if / 3u);
+    const uint32_t cur_d2h = d2h_moves_in_flight_.load(std::memory_order_relaxed);
+    if (cur_d2h >= d2h_cap) return;
+
+    uint32_t vram_slots = 0;
+    uint32_t free_vram = 0;
+    for (const auto& sp : subpools_) {
+        if (sp.group != gidx || sp.pool != vram_pool) continue;
+        vram_slots += sp.n_slots;
+        for (uint32_t s = sp.slot_begin; s < sp.slot_begin + sp.n_slots; ++s) {
+            if (slot_word_state(slots_[s].load()) == SLOT_EMPTY) ++free_vram;
+        }
+    }
+    if (vram_slots == 0) return;
+    const uint32_t target_cushion = std::min<uint32_t>(
+        16u, std::min<uint32_t>(policy_cfg_.vram_clean_cushion, std::max<uint32_t>(1u, vram_slots / 4u)));
+    if (free_vram >= target_cushion) return;
+
+    const std::vector<uint32_t>& g_layers = topo_->groups[gidx].layers;
+    const uint32_t n_g_layers = static_cast<uint32_t>(g_layers.size());
+    uint32_t pos = 0;
+    for (; pos < n_g_layers; ++pos) if (g_layers[pos] == cur_layer) break;
+    if (pos == n_g_layers) return;
+    const uint32_t next_layer = (cur_layer + 1u) % topo_->n_layer;
+    const uint64_t cur_tok = token_.load(std::memory_order_relaxed);
+    stats_.snapshot_lfu_scores(lfu_snap_);
+
+    // Track the target_cushion coldest unpinned VRAM experts (by base eviction score)
+    // so hot R2V replicas never mask cold VRAM sole copies that alloc_or_evict will pick next.
+    struct cand_t { uint32_t layer; uint32_t expert; uint32_t slot; double score; bool has_lower; };
+    cand_t coldest[16];
+    uint32_t n_cold = 0;
+    const uint32_t max_emit = std::min<uint32_t>(4u, d2h_cap - cur_d2h);
+
+    for (uint32_t u_pos = 0; u_pos < n_g_layers; ++u_pos) {
+        const uint32_t L_u = g_layers[u_pos];
+        if (L_u == cur_layer || L_u == next_layer) continue;
+        uint32_t d_mod = (u_pos + n_g_layers - pos) % n_g_layers;
+        if (d_mod == 0) d_mod = n_g_layers;
+        const double d_den = policy_cfg_.vram_use_dmod
+            ? std::max(1.0, std::pow(static_cast<double>(d_mod), policy_cfg_.vram_dmod_pow))
+            : 1.0;
+        for (uint32_t e = 0; e < topo_->n_expert; ++e) {
+            const uint32_t s = dir_->find(L_u, e, vram_pool);
+            if (s == SLOT_UNASSIGNED) continue;
+            const uint64_t w = slots_[s].load();
+            if (slot_word_state(w) != SLOT_READY || slot_word_refcount(w) != 0) continue;
+            bool has_lower = false;
+            for (uint32_t lp = lower_pool; lp != UINT32_MAX; lp = next_tier_pool(gidx, lp)) {
+                const expert_state lst = dir_->state(L_u, e, lp);
+                if (lst == EXPERT_READY || lst == EXPERT_LOADING || lst == EXPERT_MOVING_IN) {
+                    has_lower = true;
+                    break;
+                }
+            }
+            const size_t idx = static_cast<size_t>(L_u) * topo_->n_expert + e;
+            const double lfu = (idx < lfu_snap_.size()) ? lfu_snap_[idx] : 0.0;
+            const uint64_t last = dir_->last_used(L_u, e);
+            const uint64_t recency = (cur_tok > last) ? (cur_tok - last) : 0;
+            const double sc = (lfu + 1e-6 / (1.0 + static_cast<double>(recency))) / d_den;
+            if (n_cold < target_cushion) {
+                uint32_t k = n_cold++;
+                while (k > 0 && sc < coldest[k - 1].score) {
+                    coldest[k] = coldest[k - 1];
+                    --k;
+                }
+                coldest[k] = { L_u, e, s, sc, has_lower };
+            } else if (sc < coldest[target_cushion - 1].score) {
+                uint32_t k = target_cushion - 1;
+                while (k > 0 && sc < coldest[k - 1].score) {
+                    coldest[k] = coldest[k - 1];
+                    --k;
+                }
+                coldest[k] = { L_u, e, s, sc, has_lower };
+            }
+        }
+    }
+
+    uint32_t cold_clean = 0;
+    for (uint32_t i = 0; i < n_cold; ++i) {
+        if (coldest[i].has_lower) ++cold_clean;
+    }
+    const uint32_t cushion_now = free_vram + cold_clean;
+    if (cushion_now >= target_cushion) return;
+    uint32_t emitted = 0;
+    const uint32_t need = std::min<uint32_t>(max_emit, target_cushion - cushion_now);
+    for (uint32_t i = 0; i < n_cold && emitted < need; ++i) {
+        if (coldest[i].has_lower) continue;
+        const int32_t dst = alloc_free_slot_only(coldest[i].layer, coldest[i].expert, lower_pool);
+        if (dst < 0) break; // RAM has no free slots left; stop without evicting any sole RAM expert
+        if (submit_move(coldest[i].layer, coldest[i].expert, vram_pool, coldest[i].slot,
+                        lower_pool, static_cast<uint32_t>(dst),
+                        /*keep_src=*/true, /*high_priority=*/false)) {
+            dir_->transition(coldest[i].layer, coldest[i].expert, lower_pool,
+                             EXPERT_MOVING_IN, static_cast<uint32_t>(dst));
+            n_vram_clean_copies_.fetch_add(1, std::memory_order_relaxed);
+            ++emitted;
+        } else {
+            dir_->transition(coldest[i].layer, coldest[i].expert, lower_pool, EXPERT_ABSENT, SLOT_UNASSIGNED);
+            slots_[dst].release_to_empty();
+        }
     }
 }
 
