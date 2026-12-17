@@ -2969,8 +2969,9 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
         if (has_free && eff_ratio < 1.35) {
             eff_min_prob = std::min(eff_min_prob, 0.15);
         }
-        if (B >= 16 && d <= D_ssd) {
-            // Large-batch prefill streams nearly the entire next layer(s) within queue-lag horizon
+        if (B >= 16 && (d == 1 || has_free)) {
+            // Large-batch prefill streams nearly the entire next layer, and looks further
+            // ahead across D_ssd when the destination pool still has free slots.
             eff_min_prob = 0.05;
         }
 
