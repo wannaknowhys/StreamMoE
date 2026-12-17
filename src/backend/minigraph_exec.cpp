@@ -1198,6 +1198,143 @@ static bool router_dump_enabled() {
     return s_env && s_env[0] != '\0';
 }
 
+// Optional flexible-expert routing (static k, per-layer k, dynamic k up to 16;
+// sum=1 vs Eq. 4 norm calibration). Controlled solely via STREAM_MOE_FLEX_ROUTE.
+// Zero overhead when unset.
+struct flex_route_cfg_t {
+    enum mode_t { MODE_NONE = 0, MODE_STATIC, MODE_LAYER, MODE_DYN_REL, MODE_DYN_TOPP };
+    enum norm_t { NORM_EQ4 = 0, NORM_SUM1 };
+    bool     enabled  = false;
+    mode_t   mode     = MODE_NONE;
+    norm_t   norm     = NORM_EQ4;
+    int32_t  k_train  = 8;
+    int32_t  k_static = 8;
+    int32_t  k_min    = 4;
+    int32_t  k_max    = 16;
+    float    thresh   = 0.55f;
+    int32_t  layer_k[128];
+    std::string raw_spec;
+
+};
+static std::atomic<uint64_t> g_flex_stat_tok_layers{0};
+static std::atomic<uint64_t> g_flex_stat_experts_sum{0};
+
+static const flex_route_cfg_t & get_flex_route_cfg() {
+    static const flex_route_cfg_t cfg = []() {
+        flex_route_cfg_t c;
+        for (int i = 0; i < 128; ++i) c.layer_k[i] = 8;
+        const char * env = std::getenv("STREAM_MOE_FLEX_ROUTE");
+        if (!env || !env[0]) return c;
+        c.raw_spec = env;
+        // Parse semicolon-separated key=val tokens
+        std::string spec(env);
+        size_t pos = 0;
+        while (pos < spec.size()) {
+            size_t semi = spec.find(';', pos);
+            std::string tok = (semi == std::string::npos) ? spec.substr(pos) : spec.substr(pos, semi - pos);
+            pos = (semi == std::string::npos) ? spec.size() : semi + 1;
+            size_t eq = tok.find('=');
+            if (eq == std::string::npos) continue;
+            std::string key = tok.substr(0, eq);
+            std::string val = tok.substr(eq + 1);
+            if (key == "norm") {
+                if (val == "sum1") c.norm = flex_route_cfg_t::NORM_SUM1;
+                else if (val == "eq4") c.norm = flex_route_cfg_t::NORM_EQ4;
+            } else if (key == "ktrain") {
+                c.k_train = std::max(1, std::atoi(val.c_str()));
+            } else if (key == "mode") {
+                if (val.rfind("static:", 0) == 0) {
+                    c.mode = flex_route_cfg_t::MODE_STATIC;
+                    c.k_static = std::max(1, std::atoi(val.c_str() + 7));
+                    c.enabled = true;
+                } else if (val.rfind("layer:", 0) == 0) {
+                    c.mode = flex_route_cfg_t::MODE_LAYER;
+                    std::string rest = val.substr(6);
+                    size_t rp = 0;
+                    while (rp < rest.size()) {
+                        size_t cm = rest.find(',', rp);
+                        std::string seg = (cm == std::string::npos) ? rest.substr(rp) : rest.substr(rp, cm - rp);
+                        rp = (cm == std::string::npos) ? rest.size() : cm + 1;
+                        size_t sep = seg.find('=');
+                        if (sep == std::string::npos) continue;
+                        std::string rng = seg.substr(0, sep);
+                        int32_t kv = std::max(1, std::atoi(seg.c_str() + sep + 1));
+                        size_t dash = rng.find('-');
+                        int32_t l0 = 0, l1 = 0;
+                        if (dash == std::string::npos) {
+                            l0 = l1 = std::atoi(rng.c_str());
+                        } else {
+                            l0 = std::atoi(rng.substr(0, dash).c_str());
+                            l1 = std::atoi(rng.substr(dash + 1).c_str());
+                        }
+                        for (int32_t l = std::max(0, l0); l <= std::min(127, l1); ++l) {
+                            c.layer_k[l] = kv;
+                        }
+                    }
+                    c.enabled = true;
+                } else if (val.rfind("dyn_rel:", 0) == 0 || val.rfind("dyn_topp:", 0) == 0) {
+                    const bool is_rel = (val.rfind("dyn_rel:", 0) == 0);
+                    c.mode = is_rel ? flex_route_cfg_t::MODE_DYN_REL : flex_route_cfg_t::MODE_DYN_TOPP;
+                    std::string rest = val.substr(is_rel ? 8 : 9);
+                    size_t c1 = rest.find(':');
+                    size_t c2 = (c1 == std::string::npos) ? std::string::npos : rest.find(':', c1 + 1);
+                    if (c1 != std::string::npos && c2 != std::string::npos) {
+                        c.thresh = std::strtof(rest.substr(0, c1).c_str(), nullptr);
+                        c.k_min  = std::max(1, std::atoi(rest.substr(c1 + 1, c2 - c1 - 1).c_str()));
+                        c.k_max  = std::max(c.k_min, std::atoi(rest.substr(c2 + 1).c_str()));
+                        c.enabled = true;
+                    }
+                }
+            }
+        }
+        if (c.enabled) {
+            LOG_INFO("stream_moe: flex_route enabled (" << c.raw_spec
+                     << ") norm=" << (c.norm == flex_route_cfg_t::NORM_EQ4 ? "eq4" : "sum1")
+                     << " k_train=" << c.k_train);
+            std::atexit([]() {
+                const auto & fc = get_flex_route_cfg();
+                const uint64_t tl = g_flex_stat_tok_layers.load(std::memory_order_relaxed);
+                const uint64_t es = g_flex_stat_experts_sum.load(std::memory_order_relaxed);
+                if (tl > 0) {
+                    const char * sp = std::getenv("STREAM_MOE_FLEX_ROUTE");
+                    fprintf(stderr, "[flex_route] spec=%s avg_k=%.3f tok_layers=%llu\n",
+                            sp ? sp : "", (double) es / (double) tl,
+                            (unsigned long long) tl);
+                    fflush(stderr);
+                }
+            });
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+static bool flex_route_enabled() {
+    return get_flex_route_cfg().enabled;
+}
+
+struct flex_probs_cache_t {
+    int32_t layer = -1;
+    int64_t n_exp = 0;
+    int64_t n_tok = 0;
+    std::vector<float> data;
+};
+static thread_local flex_probs_cache_t tl_flex_probs;
+
+static void capture_flex_probs_tensor(int32_t layer, const ggml_tensor * probs) {
+    if (!probs || !probs->data || probs->type != GGML_TYPE_F32) return;
+    const int64_t n_exp = probs->ne[0];
+    const int64_t n_tok = probs->ne[1];
+    if (n_exp <= 0 || n_tok <= 0) return;
+    if (probs->nb[0] != sizeof(float) || probs->nb[1] != (size_t) n_exp * sizeof(float)) return;
+    const size_t total = (size_t) n_exp * (size_t) n_tok;
+    tl_flex_probs.layer = layer;
+    tl_flex_probs.n_exp = n_exp;
+    tl_flex_probs.n_tok = n_tok;
+    tl_flex_probs.data.resize(total);
+    tensor_read_host(probs, tl_flex_probs.data.data(), 0, total * sizeof(float));
+}
+
 struct smrt_file_header_t {
     char     magic[4];
     uint32_t version;
@@ -1395,7 +1532,7 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
                 return sub.empty() ? GGML_STATUS_SUCCESS : run_dense_subgraph(ctx, be, sub, layer, stage);
             }
         }
-        if (router_dump_enabled()) {
+        if (router_dump_enabled() || flex_route_enabled()) {
             auto is_moe_probs_softmax = [](const ggml_tensor * t) {
                 return t && t->op == GGML_OP_SOFT_MAX && std::strncmp(t->name, "ffn_moe_probs-", 14) == 0;
             };
@@ -1415,7 +1552,8 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
                         enum ggml_status st = run_dense_subgraph(ctx, be, sub, layer, stage);
                         if (st != GGML_STATUS_SUCCESS) return st;
                         const int32_t pl = std::atoi(nd->name + 14);
-                        dump_router_probs_tensor(pl, nd);
+                        if (router_dump_enabled()) dump_router_probs_tensor(pl, nd);
+                        if (flex_route_enabled())  capture_flex_probs_tensor(pl, nd);
                         sub.clear();
                     }
                 }
@@ -3295,7 +3433,7 @@ static tier2_fusion_check_t check_tier2_fusion(
 #ifdef STREAM_MOE_TEMP
         if (std::getenv("STREAM_MOE_TMP_NO_HEAD_FUSE")) ok = false;
 #endif
-        res.can_fuse_head = ok && !router_dump_enabled();
+        res.can_fuse_head = ok && !router_dump_enabled() && !flex_route_enabled();
     }
     return res;
 }
@@ -4588,6 +4726,11 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             for (uint32_t k = 0; k < n_k; ++k) {
                 const size_t q = static_cast<size_t>(tok) * n_k + k;
                 const int32_t e = ids_compact[q];
+                if (e == -1 && flex_route_enabled()) {
+                    p3a_ids_exp[q]  = 0;
+                    p3a_ids_slot[q] = -1;
+                    continue;
+                }
                 if (e < 0 || e >= static_cast<int32_t>(n_expert)) {
                     LOG_ERROR("stream_moe: p3a invalid expert id L" << layer);
                     return GGML_STATUS_FAILED;
@@ -6377,6 +6520,101 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
     for (uint32_t t = 0; t < n_t; ++t) {
         for (uint32_t k = 0; k < n_k; ++k) {
             ids_compact[static_cast<size_t>(t) * n_k + k] = moe_id_at(ids_bytes, ids, static_cast<int>(t), static_cast<int>(k));
+        }
+    }
+    if (flex_route_enabled() && tl_flex_probs.layer == layer &&
+        tl_flex_probs.n_tok == static_cast<int64_t>(n_t) &&
+        tl_flex_probs.n_exp == static_cast<int64_t>(topo.n_expert)) {
+        const auto & fc = get_flex_route_cfg();
+        // Locate routing weights external leaf [1, n_k, n_t] F32
+        ggml_tensor * w_leaf = nullptr;
+        for (const auto & el : ex->external_leaves) {
+            ggml_tensor * et = el.tensor;
+            const bool shape_2d = (et && et->ne[0] == static_cast<int64_t>(n_k) &&
+                                   et->ne[1] == static_cast<int64_t>(n_t) && et->ne[2] == 1);
+            const bool shape_3d = (et && et->ne[0] == 1 && et->ne[1] == static_cast<int64_t>(n_k) &&
+                                   et->ne[2] == static_cast<int64_t>(n_t));
+            if (et && et->data && et->type == GGML_TYPE_F32 && (shape_2d || shape_3d) &&
+                std::strncmp(et->name, "ffn_moe_weights", 15) == 0) {
+                w_leaf = et;
+                break;
+            }
+        }
+        if (w_leaf) {
+            static thread_local std::vector<float> tl_new_w;
+            tl_new_w.assign(static_cast<size_t>(n_t) * n_k, 0.0f);
+            const int32_t k_train = std::min<int32_t>(fc.k_train, static_cast<int32_t>(n_k));
+            const bool is_mtp = (layer >= 40);
+            uint64_t exp_sum_batch = 0;
+            for (uint32_t t = 0; t < n_t; ++t) {
+                const float * row = tl_flex_probs.data.data() + static_cast<size_t>(t) * tl_flex_probs.n_exp;
+                float p_sel[32];
+                const uint32_t nk_cap = std::min<uint32_t>(n_k, 32u);
+                for (uint32_t j = 0; j < nk_cap; ++j) {
+                    const int32_t eid = ids_compact[static_cast<size_t>(t) * n_k + j];
+                    p_sel[j] = (eid >= 0 && eid < static_cast<int32_t>(tl_flex_probs.n_exp)) ? row[eid] : 0.0f;
+                }
+                int32_t r = static_cast<int32_t>(nk_cap);
+                if (is_mtp) {
+                    r = k_train;
+                } else if (fc.mode == flex_route_cfg_t::MODE_STATIC) {
+                    r = std::min<int32_t>(fc.k_static, static_cast<int32_t>(nk_cap));
+                } else if (fc.mode == flex_route_cfg_t::MODE_LAYER) {
+                    const int32_t lk = (layer >= 0 && layer < 128) ? fc.layer_k[layer] : k_train;
+                    r = std::min<int32_t>(lk, static_cast<int32_t>(nk_cap));
+                } else if (fc.mode == flex_route_cfg_t::MODE_DYN_REL) {
+                    const float thr = fc.thresh * p_sel[0];
+                    int32_t cnt = 0;
+                    const int32_t kmax = std::min<int32_t>(fc.k_max, static_cast<int32_t>(nk_cap));
+                    for (int32_t j = 0; j < kmax; ++j) {
+                        if (p_sel[j] >= thr) ++cnt;
+                        else break;
+                    }
+                    r = std::max<int32_t>(fc.k_min, std::min<int32_t>(cnt, kmax));
+                } else if (fc.mode == flex_route_cfg_t::MODE_DYN_TOPP) {
+                    // Cumulative mass relative to top-k_max mass so threshold is well-scaled on flat routers
+                    const int32_t kmax = std::min<int32_t>(fc.k_max, static_cast<int32_t>(nk_cap));
+                    float tot = 0.0f;
+                    for (int32_t j = 0; j < kmax; ++j) tot += p_sel[j];
+                    const float target = fc.thresh * tot;
+                    float acc = 0.0f;
+                    int32_t cnt = 0;
+                    for (int32_t j = 0; j < kmax; ++j) {
+                        acc += p_sel[j];
+                        ++cnt;
+                        if (cnt >= fc.k_min && acc >= target) break;
+                    }
+                    r = std::max<int32_t>(fc.k_min, std::min<int32_t>(cnt, kmax));
+                }
+                r = std::max<int32_t>(1, std::min<int32_t>(r, static_cast<int32_t>(nk_cap)));
+                if (!is_mtp) exp_sum_batch += static_cast<uint64_t>(r);
+
+                float denom = 0.0f;
+                if (is_mtp || fc.norm == flex_route_cfg_t::NORM_SUM1) {
+                    for (int32_t j = 0; j < r; ++j) denom += p_sel[j];
+                } else {
+                    for (int32_t j = 0; j < k_train; ++j) denom += p_sel[j];
+                }
+                const float inv_denom = 1.0f / std::max(denom, 1e-8f);
+                float * wdst = tl_new_w.data() + static_cast<size_t>(t) * n_k;
+                for (int32_t j = 0; j < r; ++j) {
+                    wdst[j] = p_sel[j] * inv_denom;
+                }
+                for (uint32_t j = static_cast<uint32_t>(r); j < n_k; ++j) {
+                    wdst[j] = 0.0f;
+                    ids_compact[static_cast<size_t>(t) * n_k + j] = -1;
+                }
+            }
+            if (!is_mtp) {
+                g_flex_stat_tok_layers.fetch_add(n_t, std::memory_order_relaxed);
+                g_flex_stat_experts_sum.fetch_add(exp_sum_batch, std::memory_order_relaxed);
+            }
+            const size_t w_bytes = tl_new_w.size() * sizeof(float);
+            if (w_leaf->buffer && !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(w_leaf->buffer))) {
+                ggml_backend_tensor_set(w_leaf, tl_new_w.data(), 0, w_bytes);
+            } else {
+                std::memcpy(w_leaf->data, tl_new_w.data(), w_bytes);
+            }
         }
     }
 
