@@ -100,6 +100,7 @@ struct move_task_t {
     uint64_t exec_start_tsc = 0; // [TMR] actual DMA enqueue start
     uint64_t done_tsc = 0;       // [TMR] DMA/memcpy finished
     bool     high_priority = true; // demand/demote > speculative prefetch
+    uint8_t  regime = 0;           // 0 = DECODE (B < 16), 1 = PREFILL (B >= 16)
     bool failed = false;       // set by the move worker when a column could
                                // not be copied (no DMA path / DMA error);
                                // drain_moves then fails the dst slot instead
@@ -502,11 +503,20 @@ public:
     uint64_t vram_direct_drops()      const { return n_vram_direct_drops_.load(std::memory_order_relaxed); }
     uint64_t vram_clean_copies()      const { return n_vram_clean_copies_.load(std::memory_order_relaxed); }
     uint64_t alloc_evict_stalls()     const { return n_alloc_evict_stalls_.load(std::memory_order_relaxed); }
-    uint32_t move_pipeline_cap()      const { return compute_move_pipeline_cap(); }
+    uint32_t move_pipeline_cap(uint8_t regime = 0u) const { return compute_move_pipeline_cap(regime); }
+    uint32_t bbr_max_if(uint8_t regime) const { return bbr_state_[regime ? 1u : 0u].max_if; }
+    double   bbr_admit_margin(uint8_t regime) const { return bbr_state_[regime ? 1u : 0u].admit_margin; }
+    double   bbr_window_alpha(uint8_t regime) const { return bbr_state_[regime ? 1u : 0u].window_alpha; }
+    double   estimate_layer_prior_ns(uint32_t n_t) const;
+    double   estimate_layer_window_ns(uint32_t n_t) const { return estimate_layer_ns(n_t); }
     void     set_policy_cfg(const sched_policy_cfg_t& cfg) {
         policy_cfg_ = cfg;
-        bbr_promo_max_if_ = cfg.promo_max_if;
-        bbr_promo_admit_margin_ = cfg.promo_admit_margin;
+        bbr_state_[0].max_if = cfg.promo_max_if;
+        bbr_state_[0].admit_margin = cfg.promo_admit_margin;
+        bbr_state_[0].window_alpha = 0.45;
+        bbr_state_[1].max_if = std::max<uint32_t>(cfg.promo_max_if, 8u);
+        bbr_state_[1].admit_margin = std::min(cfg.promo_admit_margin, 1.15);
+        bbr_state_[1].window_alpha = 0.65;
     }
     const sched_policy_cfg_t& policy_cfg() const { return policy_cfg_; }
 
@@ -530,6 +540,16 @@ public:
     }
     bool        should_use_decode_scratch_dma(uint32_t pool, uint32_t layer,
                                               uint32_t k_miss, double avg_tok_per_miss) const;
+    double      optimal_dev_work_share(uint32_t pool, uint32_t layer,
+                                       double avg_tok_per_exp, uint32_t n_active_exp) const;
+    bool        should_offload_prefill_scratch_expert(uint32_t pool, uint32_t layer,
+                                                      double tok_hits) const;
+    void        record_prefill_scratch_experts(uint32_t n) {
+        n_prefill_scratch_experts_.fetch_add(n, std::memory_order_relaxed);
+    }
+    uint64_t    prefill_scratch_experts() const {
+        return n_prefill_scratch_experts_.load(std::memory_order_relaxed);
+    }
     double   decode_compute_ema_ns()  const { return decode_compute_ema_ns_.load(std::memory_order_relaxed); }
     double   decode_pin_wait_ema_ns() const { return decode_pin_wait_ema_ns_.load(std::memory_order_relaxed); }
     double   prefill_compute_ema_ns() const { return prefill_compute_ema_ns_.load(std::memory_order_relaxed); }
@@ -581,12 +601,15 @@ private:
                                 const uint16_t* experts, uint16_t n_active);
     // Asymmetric cushion-based proactive clean-copy D2H (keep_src=true):
     // backs up cold VRAM sole copies to free RAM slots before eviction needs them.
-    void maybe_clean_copy_vram(uint32_t cur_layer);
+    // Paused during prefill (n_t >= 16) to avoid D2H contention on PCIe.
+    void maybe_clean_copy_vram(uint32_t cur_layer, uint32_t n_t = 1u);
     // Unified capacity pressure in [0, 1] combining static pool headroom and
     // post-fill capacity miss rate EMA.
     double group_capacity_pressure(uint32_t gidx) const;
     // Bandwidth/profile-scaled move_worker async inflight pipeline depth (4..16).
-    uint32_t compute_move_pipeline_cap() const;
+    uint32_t compute_move_pipeline_cap(uint8_t regime = 0u) const;
+    // True when active_present_ is actually waiting on device DMA (not SSD-only DIO).
+    bool active_waiting_for_dma() const;
     // Proactive cross-layer prefetch (RAM->VRAM promotion + SSD->LLC async DIO)
     // driven by dynamic layer lag T_layer(B) and BBR-style SSD lag-knee control.
     void maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
@@ -767,11 +790,21 @@ private:
     std::atomic<uint64_t>   n_vram_direct_drops_{0};
     std::atomic<uint64_t>   n_alloc_evict_stalls_{0};
     sched_policy_cfg_t      policy_cfg_{};
-    double                  move_rtt_ema_ns_ = 0.0;
-    double                  move_rtt_base_ns_ = 0.0;
-    uint32_t                move_knee_samples_ = 0;
-    uint32_t                bbr_promo_max_if_ = 2u;
-    double                  bbr_promo_admit_margin_ = 1.5;
+    struct move_bbr_state_t {
+        double   rtt_ema_ns      = 0.0;
+        double   rtt_base_ns     = 0.0;
+        uint32_t knee_samples    = 0;
+        uint32_t max_if          = 2u;
+        double   admit_margin    = 1.5;
+        double   window_alpha    = 0.45;
+        uint64_t last_pin_stalls = 0;
+    };
+    // Regime-isolated BBR state: [0] = DECODE (B < 16), [1] = PREFILL (B >= 16).
+    move_bbr_state_t        bbr_state_[2] = {
+        { 0.0, 0.0, 0u, 2u, 1.5,  0.45, 0u },
+        { 0.0, 0.0, 0u, 8u, 1.15, 0.65, 0u },
+    };
+    std::atomic<uint8_t>    last_regime_{0};
     std::atomic<bool>       prefetch_enabled_{true};
     std::atomic<uint32_t>   prefetch_budget_{4};
     uint32_t                prefetch_max_budget_ = 8;
@@ -780,6 +813,7 @@ private:
     std::atomic<uint32_t>   moves_in_flight_{0};
     std::atomic<uint32_t>   d2h_moves_in_flight_{0};
     std::atomic<uint64_t>   n_vram_clean_copies_{0};
+    std::atomic<uint64_t>   n_prefill_scratch_experts_{0};
     uint64_t                alpha_last_lookups_ = 0;
     uint64_t                cap_last_lookups_   = 0;
     uint64_t                cap_last_misses_    = 0;

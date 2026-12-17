@@ -795,6 +795,18 @@ size_t route_b_format_perf_delta(char* buf, size_t buf_sz) {
         static_cast<unsigned long long>(d_devr),
         static_cast<unsigned long long>(d_cpur));
     size_t used = (w > 0) ? static_cast<size_t>(std::min<int>(w, static_cast<int>(buf_sz - 1))) : 0;
+    static uint64_t prev_pscratch = 0;
+    uint64_t tot_pscratch = 0;
+    for (const auto& mp : g_pools) {
+        if (mp && mp->sched) tot_pscratch += mp->sched->prefill_scratch_experts();
+    }
+    const uint64_t d_pscratch = (tot_pscratch >= prev_pscratch) ? (tot_pscratch - prev_pscratch) : tot_pscratch;
+    prev_pscratch = tot_pscratch;
+    if (d_pscratch > 0 && used + 1 < buf_sz) {
+        int wp = std::snprintf(buf + used, buf_sz - used, " pscratch=%llu",
+                               static_cast<unsigned long long>(d_pscratch));
+        if (wp > 0) used = std::min(buf_sz - 1, used + static_cast<size_t>(wp));
+    }
     if (d_plook > 0 && used + 1 < buf_sz) {
         const double ph_pct = 100.0 * static_cast<double>(d_phit2) / static_cast<double>(d_plook);
         const double p_mb   = static_cast<double>(d_pbytes) / (1024.0 * 1024.0);

@@ -243,9 +243,13 @@ public:
             return true;
         }
         const double t_dma = std::max(50'000.0, it->second.dma_h2d_ns_per_mb * std::max(0.1, expert_mb));
-        const double t_gpu = predict_expert_work_ns_unlocked(dev, expert_mb, 1.0);
-        const double t_cpu = predict_expert_work_ns_unlocked("CPU", expert_mb, 1.0);
-        return (t_dma + t_gpu) < (t_cpu + mixed_overhead_ns);
+        const double t_gpu_dec = predict_expert_work_ns_unlocked(dev, expert_mb, 1.0);
+        const double t_cpu_dec = predict_expert_work_ns_unlocked("CPU", expert_mb, 1.0);
+        if ((t_dma + t_gpu_dec) < (t_cpu_dec + mixed_overhead_ns)) return true;
+        // Phase 3: also reserve tail scratch slots when Prefill overload offload (heavy expert ~64 tok) beats CPU.
+        const double t_gpu_pre = predict_expert_work_ns_unlocked(dev, expert_mb, 64.0);
+        const double t_cpu_pre = predict_expert_work_ns_unlocked("CPU", expert_mb, 64.0);
+        return (t_dma + t_gpu_pre) < t_cpu_pre;
     }
 
     // Returns true when this device still needs initial exact calibration samples (< 16)

@@ -3385,7 +3385,9 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     const bool scratch_force_cpu_dev  = false;
     const bool scratch_test_split_env = false;
 #endif
-    if (n_t <= 8u && !scratch_force_cpu_dev && !scratch_test_split_env) {
+    const bool is_decode_scratch  = (n_t <= 8u);
+    const bool is_prefill_scratch = (n_t >= 16u);
+    if ((is_decode_scratch || is_prefill_scratch) && !scratch_force_cpu_dev && !scratch_test_split_env) {
         int32_t target_bid = -1;
         uint32_t target_pool = 0;
         const expert_scheduler::subpool_t * target_sp = nullptr;
@@ -3439,13 +3441,62 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     tl_ram_misses.push_back({ e, rslot, rsp, tl_exp_tok_hits[e] });
                     total_miss_hits += static_cast<double>(tl_exp_tok_hits[e]);
                 }
-                if (cols_ok && !tl_ram_misses.empty() && tl_ram_misses.size() <= target_sp->n_scratch) {
+                bool scratch_eligible = false;
+                if (cols_ok && !tl_ram_misses.empty()) {
                     sched_register_pool_fast(sched, target_pool, target_dv->be);
-                    const double avg_tok_per_miss = total_miss_hits / static_cast<double>(tl_ram_misses.size());
-                    if (sched.should_use_decode_scratch_dma(
-                            target_pool, static_cast<uint32_t>(layer),
-                            static_cast<uint32_t>(tl_ram_misses.size()), avg_tok_per_miss) &&
-                        !target_sp->scratch_busy->exchange(true, std::memory_order_acquire)) {
+                    if (is_decode_scratch) {
+                        if (tl_ram_misses.size() <= target_sp->n_scratch) {
+                            const double avg_tok_per_miss = total_miss_hits / static_cast<double>(tl_ram_misses.size());
+                            scratch_eligible = sched.should_use_decode_scratch_dma(
+                                target_pool, static_cast<uint32_t>(layer),
+                                static_cast<uint32_t>(tl_ram_misses.size()), avg_tok_per_miss);
+                        }
+                    } else if (is_prefill_scratch) {
+                        // Phase 3: offload heaviest overload RAM experts into tail scratch slots
+                        // up to the compute-balanced GPU share r*_gpu(B), trimming CPU tail bubbles.
+                        double w_gpu = 0.0;
+                        uint32_t n_active_exp = 0u;
+                        for (uint32_t e = 0; e < n_expert; ++e) {
+                            if (tl_exp_tok_hits[e] == 0) continue;
+                            ++n_active_exp;
+                            if (expert_pool[e] == static_cast<int32_t>(target_pool)) {
+                                w_gpu += static_cast<double>(tl_exp_tok_hits[e]);
+                            }
+                        }
+                        const double w_tot = w_gpu + total_miss_hits;
+                        if (w_tot > 0.0 && n_active_exp > 0u) {
+                            const double avg_tok_all = w_tot / static_cast<double>(n_active_exp);
+                            const double r_star = sched.optimal_dev_work_share(
+                                target_pool, static_cast<uint32_t>(layer), avg_tok_all, n_active_exp);
+                            const double w_gap = r_star * w_tot - w_gpu;
+                            if (w_gap > 0.0) {
+                                std::sort(tl_ram_misses.begin(), tl_ram_misses.end(),
+                                          [](const scratch_miss_t & a, const scratch_miss_t & b) {
+                                              return a.tok_hits > b.tok_hits;
+                                          });
+                                size_t selected = 0;
+                                double picked_hits = 0.0;
+                                const size_t max_k = std::min<size_t>(tl_ram_misses.size(), target_sp->n_scratch);
+                                for (size_t j = 0; j < max_k && picked_hits < w_gap; ++j) {
+                                    if (!sched.should_offload_prefill_scratch_expert(
+                                            target_pool, static_cast<uint32_t>(layer),
+                                            static_cast<double>(tl_ram_misses[j].tok_hits))) {
+                                        break;
+                                    }
+                                    picked_hits += static_cast<double>(tl_ram_misses[j].tok_hits);
+                                    ++selected;
+                                }
+                                tl_ram_misses.resize(selected);
+                                scratch_eligible = (selected > 0);
+                            }
+                        }
+                    }
+                }
+                if (scratch_eligible) {
+                    if (!target_sp->scratch_busy->exchange(true, std::memory_order_acquire)) {
+                        if (is_prefill_scratch) {
+                            sched.record_prefill_scratch_experts(static_cast<uint32_t>(tl_ram_misses.size()));
+                        }
                         scratch_guard.busy   = target_sp->scratch_busy.get();
                         scratch_guard.be     = target_dv->be;
                         scratch_guard.synced = false;

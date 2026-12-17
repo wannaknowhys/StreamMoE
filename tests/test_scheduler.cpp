@@ -1083,6 +1083,264 @@ static bool test_scheduler_prefill_borrow_multicolumn_and_evict() {
     return true;
 }
 
+static bool test_scheduler_phase2_prior_and_bbr_isolation() {
+    std::printf("--- test_scheduler_phase2_prior_and_bbr_isolation ---\n");
+    const std::string path = "temp/test_sched_phase2.bin";
+    constexpr uint32_t P_LAYERS = 4;
+    constexpr uint32_t P_EXPERTS = 64;
+    constexpr uint32_t COL_STRIDE = 4096;
+    constexpr uint32_t EXP_BYTES = COL_STRIDE * 3;
+
+    {
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        std::vector<uint8_t> blk(EXP_BYTES, 0x3A);
+        for (uint32_t i = 0; i < P_LAYERS * P_EXPERTS; ++i) {
+            ofs.write(reinterpret_cast<const char*>(blk.data()), blk.size());
+        }
+    }
+
+    auto dio = async_dio_engine::create(64);
+    TEST_ASSERT(dio != nullptr, "dio init");
+    dio_file_t* f = dio->open_file(path);
+    TEST_ASSERT(f != nullptr, "open file");
+
+    moe_model_topology_t topo{};
+    topo.n_layer          = P_LAYERS;
+    topo.n_expert         = P_EXPERTS;
+    topo.n_expert_used    = 8;
+    topo.embedding_length = 16;
+    topo.expert_slot_size = EXP_BYTES;
+
+    moe_model_topology_t::expert_group_t g{};
+    g.idx = 0;
+    for (uint32_t l = 0; l < P_LAYERS; ++l) g.layers.push_back(l);
+    g.expert_size = EXP_BYTES;
+    g.total_bytes = static_cast<uint64_t>(P_LAYERS) * P_EXPERTS * EXP_BYTES;
+    const char* tags[3] = { "gate", "up", "down" };
+    for (uint32_t c = 0; c < 3; ++c) {
+        moe_model_topology_t::expert_group_t::column_t col{};
+        col.col_index  = c;
+        col.name       = std::string("blk.0.ffn_") + tags[c] + "_exps.weight";
+        col.tag        = tags[c];
+        col.ggml_type  = 0;
+        col.ne[0]      = 16; col.ne[1] = 16; col.ne[2] = 1; col.ne[3] = 1;
+        col.per_expert = COL_STRIDE;
+        g.columns.push_back(col);
+    }
+    topo.groups.push_back(g);
+
+    topo.experts.resize(static_cast<size_t>(P_LAYERS) * P_EXPERTS);
+    for (uint32_t l = 0; l < P_LAYERS; ++l) {
+        for (uint32_t e = 0; e < P_EXPERTS; ++e) {
+            auto& info = topo.experts[static_cast<size_t>(l) * P_EXPERTS + e];
+            info.layer_idx  = static_cast<int32_t>(l);
+            info.expert_idx = static_cast<int32_t>(e);
+            info.total_expert_bytes = EXP_BYTES;
+            sub_tensor_req_t reqs[3]{};
+            for (uint32_t c = 0; c < 3; ++c) {
+                const uint64_t foff = (static_cast<uint64_t>(l) * P_EXPERTS + e) * EXP_BYTES + c * COL_STRIDE;
+                sub_tensor_info_t st{};
+                st.name            = std::string("ffn_") + tags[c] + "_exps.weight";
+                st.shard_idx       = 0;
+                st.abs_file_offset = foff;
+                st.byte_size       = COL_STRIDE;
+                st.slot_offset     = c * COL_STRIDE;
+                info.sub_tensors.push_back(st);
+                reqs[c].shard_idx   = 0;
+                reqs[c].file_offset = foff;
+                reqs[c].byte_size   = COL_STRIDE;
+                reqs[c].column      = c;
+                reqs[c].col_off     = 0;
+            }
+            info.read_plan = build_expert_read_plan(reqs, 3);
+        }
+    }
+    topo.expert_dio_staging_size = topo.experts[0].read_plan.total_staging_size;
+
+    const uint32_t vram_slots = 16;
+    std::vector<uint8_t> vram_buf(vram_slots * EXP_BYTES, 0);
+    mock_dev_buf dev_ctx{ &vram_buf, 0, 0 };
+    vram_region_t vr{ 1, 0, vram_buf.data(), true, vram_slots, &dev_ctx, "TEST_P2_GPU" };
+
+    expert_scheduler sched;
+    sched.set_pool_dma_read(1, mock_dma_read);
+    sched.set_pool_dma_write(1, mock_dma_write);
+    sched.set_pool_dma_wait(1, mock_dma_wait);
+    sched.set_pool_dma_poll(1, mock_dma_poll);
+    TEST_ASSERT(sched.init(topo, *dio, {f}, 64u * EXP_BYTES, {vr}), "init phase2 sched");
+    sched.start();
+
+    // 1. Dual-regime BBR isolation & BDP pipeline cap
+    TEST_ASSERT(sched.bbr_max_if(0) == 2u, "decode BBR max_if starts at 2");
+    TEST_ASSERT(sched.bbr_max_if(1) >= 8u, "prefill BBR max_if starts >= 8");
+    TEST_ASSERT(sched.bbr_window_alpha(1) > sched.bbr_window_alpha(0),
+                "prefill window_alpha > decode window_alpha");
+    TEST_ASSERT(sched.move_pipeline_cap(1) >= sched.move_pipeline_cap(0),
+                "prefill BDP move pipeline cap >= decode cap");
+
+    // 2. Feedforward prior zero-lag jump from Decode (B=1) to Prefill (B=2048)
+    const double t_dec = sched.estimate_layer_window_ns(1);
+    const double t_pre = sched.estimate_layer_window_ns(2048);
+    std::printf("  [p2] t_dec=%.1f us, t_pre=%.1f us, cap_dec=%u, cap_pre=%u\n",
+                t_dec / 1e3, t_pre / 1e3, sched.move_pipeline_cap(0), sched.move_pipeline_cap(1));
+    TEST_ASSERT(t_pre > t_dec * 1.5, "prefill prior window jumps immediately without EMA lag");
+
+    // 3. Prefill (n_t >= 16) pauses preventive clean-copy D2H
+    const auto* vsp = sched.vram_subpool(0);
+    TEST_ASSERT(vsp != nullptr, "vram subpool ready");
+    for (uint32_t e = 0; e < vsp->n_slots; ++e) {
+        uint64_t need[BITMAP_WORDS] = { 0 };
+        expert_scheduler::bit_set(need, e);
+        batch_await_t aw;
+        expert_handle_t h{};
+        const int32_t np = sched.pin_layer(0, need, aw, &h, 1);
+        TEST_ASSERT(np == 1 && h.pinned, "pin vram sole copy");
+        sched.unpin(h);
+    }
+    const uint64_t clean_before = sched.vram_clean_copies();
+    uint16_t active_ex[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    uint16_t active_cnt[8] = { 256, 256, 256, 256, 256, 256, 256, 256 };
+    sched.publish_layer_ids(0, 1, /*n_t=*/2048, 0, active_ex, active_cnt, 8, nullptr, 0, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    TEST_ASSERT(sched.vram_clean_copies() == clean_before,
+                "prefill (n_t=2048) pauses preventive clean-copy D2H");
+
+    sched.stop();
+    dio->close_file(f);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::printf("[+] test_scheduler_phase2_prior_and_bbr_isolation PASSED\n"); std::fflush(stdout);
+    return true;
+}
+
+// Phase 3a: Verify tail scratch slots [n_slots, n_slots + n_scratch) remain strictly
+// unborrowed by prefill borrow_device_regions, and Prefill overload scratch offload gating works.
+static bool test_scheduler_phase3_prefill_scratch_disjoint_and_offload() {
+    const std::string path = "temp/test_sched_phase3.bin";
+    constexpr uint32_t P_LAYERS   = 2;
+    constexpr uint32_t P_EXPERTS  = 32;
+    constexpr size_t   COL_STRIDE = 4096;
+    constexpr size_t   EXP_BYTES  = 3 * COL_STRIDE;
+    {
+        std::filesystem::create_directories("temp");
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        TEST_ASSERT(ofs.good(), "create phase3 test file");
+        std::vector<uint8_t> buf(P_LAYERS * P_EXPERTS * EXP_BYTES, 0x33);
+        ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+
+    auto dio = async_dio_engine::create(64);
+    TEST_ASSERT(dio != nullptr, "dio init");
+    dio_file_t* f = dio->open_file(path);
+    TEST_ASSERT(f != nullptr, "open file");
+
+    moe_model_topology_t topo{};
+    topo.n_layer          = P_LAYERS;
+    topo.n_expert         = P_EXPERTS;
+    topo.n_expert_used    = 8;
+    topo.embedding_length = 16;
+    topo.expert_slot_size = EXP_BYTES;
+
+    moe_model_topology_t::expert_group_t g{};
+    g.idx = 0;
+    for (uint32_t l = 0; l < P_LAYERS; ++l) g.layers.push_back(l);
+    g.expert_size = EXP_BYTES;
+    g.total_bytes = static_cast<uint64_t>(P_LAYERS) * P_EXPERTS * EXP_BYTES;
+    const char* tags[3] = { "gate", "up", "down" };
+    for (uint32_t c = 0; c < 3; ++c) {
+        moe_model_topology_t::expert_group_t::column_t col{};
+        col.col_index  = c;
+        col.name       = std::string("blk.0.ffn_") + tags[c] + "_exps.weight";
+        col.tag        = tags[c];
+        col.ggml_type  = 0;
+        col.ne[0]      = 16; col.ne[1] = 16; col.ne[2] = 1; col.ne[3] = 1;
+        col.per_expert = COL_STRIDE;
+        g.columns.push_back(col);
+    }
+    topo.groups.push_back(g);
+
+    topo.experts.resize(static_cast<size_t>(P_LAYERS) * P_EXPERTS);
+    for (uint32_t l = 0; l < P_LAYERS; ++l) {
+        for (uint32_t e = 0; e < P_EXPERTS; ++e) {
+            auto& info = topo.experts[static_cast<size_t>(l) * P_EXPERTS + e];
+            info.layer_idx  = static_cast<int32_t>(l);
+            info.expert_idx = static_cast<int32_t>(e);
+            info.total_expert_bytes = EXP_BYTES;
+            sub_tensor_req_t reqs[3]{};
+            for (uint32_t c = 0; c < 3; ++c) {
+                const uint64_t foff = (static_cast<uint64_t>(l) * P_EXPERTS + e) * EXP_BYTES + c * COL_STRIDE;
+                sub_tensor_info_t st{};
+                st.name            = std::string("ffn_") + tags[c] + "_exps.weight";
+                st.shard_idx       = 0;
+                st.abs_file_offset = foff;
+                st.byte_size       = COL_STRIDE;
+                st.slot_offset     = c * COL_STRIDE;
+                info.sub_tensors.push_back(st);
+                reqs[c].shard_idx   = 0;
+                reqs[c].file_offset = foff;
+                reqs[c].byte_size   = COL_STRIDE;
+                reqs[c].column      = c;
+                reqs[c].col_off     = 0;
+            }
+            info.read_plan = build_expert_read_plan(reqs, 3);
+        }
+    }
+    topo.expert_dio_staging_size = topo.experts[0].read_plan.total_staging_size;
+
+    // 40 VRAM slots (< 64 total experts) so tail scratch slots are reserved.
+    const uint32_t vram_slots = 40;
+    std::vector<uint8_t> vram_buf(vram_slots * EXP_BYTES, 0);
+    mock_dev_buf dev_ctx{ &vram_buf, 0, 0 };
+    vram_region_t vr{ 1, 0, vram_buf.data(), true, vram_slots, &dev_ctx, "TEST_P3_GPU" };
+
+    expert_scheduler sched;
+    sched.set_pool_dma_read(1, mock_dma_read);
+    sched.set_pool_dma_write(1, mock_dma_write);
+    sched.set_pool_dma_wait(1, mock_dma_wait);
+    sched.set_pool_dma_poll(1, mock_dma_poll);
+    TEST_ASSERT(sched.init(topo, *dio, {f}, 64u * EXP_BYTES, {vr}), "init phase3 sched");
+    sched.start();
+
+    const auto* vsp = sched.vram_subpool(0);
+    TEST_ASSERT(vsp != nullptr && vsp->n_scratch > 0u, "tail scratch slots reserved on subpool");
+    TEST_ASSERT(vsp->n_slots + vsp->n_scratch == vram_slots, "n_slots + n_scratch == total");
+
+    // Borrow up to max_evict (n_slots - per_layer = 38 - 32 = 6 slots) and verify EVERY granted
+    // byte range lies strictly below sp.n_slots * col.stride (disjoint from [n_slots, n_slots + n_scratch)).
+    size_t req[expert_scheduler::kBorrowRegionCount] = { 6 * COL_STRIDE, 6 * COL_STRIDE, 6 * COL_STRIDE, 0, 0, 0 };
+    expert_scheduler::borrowed_region_grant_t grants[expert_scheduler::kBorrowRegionCount]{};
+    expert_scheduler::borrow_summary_t summary{};
+    TEST_ASSERT(sched.borrow_device_regions("TEST_P3_GPU", req, 50, 2048, grants, &summary),
+                "borrow with tail scratch reserved succeeds");
+    for (size_t r = 0; r < 3; ++r) {
+        TEST_ASSERT(grants[r].size == 6 * COL_STRIDE, "grant size matches");
+        const size_t g_beg = grants[r].base_off;
+        const size_t g_end = g_beg + grants[r].size;
+        for (const auto& col : vsp->cols) {
+            const size_t sc_beg = col.off + static_cast<size_t>(vsp->n_slots) * col.stride;
+            const size_t sc_end = sc_beg + static_cast<size_t>(vsp->n_scratch) * col.stride;
+            const bool overlaps = (g_beg < sc_end) && (sc_beg < g_end);
+            TEST_ASSERT(!overlaps, "borrowed region strictly disjoint from tail scratch slots");
+        }
+    }
+    // Verify Prefill overload scratch offload decision & counter work even while borrow is active.
+    // Tiny 12KB synthetic expert hits the 50us DMA floor, so light (4 tok) stays on CPU while heavy (2048 tok) offloads.
+    TEST_ASSERT(!sched.should_offload_prefill_scratch_expert(1, 0, 4),
+                "light prefill expert (4 tok) stays on CPU when DMA floor dominates");
+    TEST_ASSERT(sched.should_offload_prefill_scratch_expert(1, 0, 2048),
+                "heavy prefill expert (2048 tok) eligible for scratch offload while borrow active");
+    sched.record_prefill_scratch_experts(5);
+    TEST_ASSERT(sched.prefill_scratch_experts() == 5u, "prefill_scratch_experts counter increments");
+
+    sched.release_device_regions("TEST_P3_GPU");
+    sched.stop();
+    dio->close_file(f);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::printf("[+] test_scheduler_phase3_prefill_scratch_disjoint_and_offload PASSED\n"); std::fflush(stdout);
+    return true;
+}
+
 int main() {
     std::filesystem::remove("temp/test_sched_hw_profile.json");
 #ifdef _WIN32
@@ -1101,6 +1359,8 @@ int main() {
     ok = test_scheduler_llc_evicts_replica_before_sole() && ok;
     ok = test_scheduler_decode_scratch_slots() && ok;
     ok = test_scheduler_prefill_borrow_multicolumn_and_evict() && ok;
+    ok = test_scheduler_phase2_prior_and_bbr_isolation() && ok;
+    ok = test_scheduler_phase3_prefill_scratch_disjoint_and_offload() && ok;
     if (ok) { std::printf("ALL SCHEDULER TESTS PASSED\n"); return 0; }
     std::printf("SOME SCHEDULER TESTS FAILED\n");
     return 1;
