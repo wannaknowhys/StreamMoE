@@ -1011,6 +1011,71 @@ static bool test_scheduler_prefill_borrow_multicolumn_and_evict() {
         sched.stop();
     }
 
+    // 4. Concave per-subpool balance: a small wide-stride group (12 slots, 8KB/col) vs
+    // a large narrower-stride group (60 slots, 7KB/col) should route a 64KB region to the
+    // large group (~15% evicted) rather than crushing the small group (~67% evicted).
+    {
+        moe_model_topology_t asym_topo{};
+        asym_topo.n_layer = 2;
+        asym_topo.n_expert = 2;
+        asym_topo.n_expert_used = 1;
+
+        auto make_grp = [&](uint32_t gidx, uint32_t layer, size_t stride) {
+            moe_model_topology_t::expert_group_t grp{};
+            grp.idx = gidx;
+            grp.layers = { layer };
+            grp.expert_size = 3 * stride;
+            grp.total_bytes = 2 * grp.expert_size;
+            for (uint32_t c = 0; c < 3; ++c) {
+                moe_model_topology_t::expert_group_t::column_t col{};
+                col.col_index = c;
+                col.name = std::string("blk.") + std::to_string(layer) + ".ffn_" + tags[c] + "_exps.weight";
+                col.tag = tags[c];
+                col.per_expert = stride;
+                grp.columns.push_back(col);
+            }
+            return grp;
+        };
+        const auto g_small = make_grp(0, 0, 8192);
+        const auto g_large = make_grp(1, 1, 7168);
+        asym_topo.groups = { g_small, g_large };
+        asym_topo.experts.resize(4);
+        for (uint32_t l = 0; l < 2; ++l) {
+            const size_t stride = (l == 0) ? 8192u : 7168u;
+            for (uint32_t e = 0; e < 2; ++e) {
+                auto& info = asym_topo.experts[l * 2 + e];
+                info.layer_idx = static_cast<int32_t>(l);
+                info.expert_idx = static_cast<int32_t>(e);
+                info.total_expert_bytes = 3 * stride;
+                sub_tensor_req_t reqs[3]{};
+                for (uint32_t c = 0; c < 3; ++c) {
+                    reqs[c].shard_idx = 0;
+                    reqs[c].file_offset = c * stride;
+                    reqs[c].byte_size = stride;
+                    reqs[c].column = c;
+                    reqs[c].col_off = 0;
+                }
+                info.read_plan = build_expert_read_plan(reqs, 3);
+            }
+        }
+        asym_topo.expert_dio_staging_size = asym_topo.experts[0].read_plan.total_staging_size;
+
+        std::vector<uint8_t> small_buf(12 * g_small.expert_size, 0);
+        std::vector<uint8_t> large_buf(60 * g_large.expert_size, 0);
+        int dummy_small = 1, dummy_large = 2;
+        vram_region_t rs{ 1, 0, small_buf.data(), true, 12, &dummy_small, "TEST_ASYM_GPU" };
+        vram_region_t rl{ 1, 1, large_buf.data(), true, 60, &dummy_large, "TEST_ASYM_GPU" };
+
+        expert_scheduler sched;
+        TEST_ASSERT(sched.init(asym_topo, *dio, {f}, 0, {rs, rl}), "init asym balance sched");
+        size_t req[expert_scheduler::kBorrowRegionCount] = { 65536, 0, 0, 0, 0, 0 };
+        expert_scheduler::borrowed_region_grant_t grants[expert_scheduler::kBorrowRegionCount]{};
+        expert_scheduler::borrow_summary_t summary{};
+        TEST_ASSERT(sched.borrow_device_regions("TEST_ASYM_GPU", req, 50, 2048, grants, &summary), "asym borrow succeeds");
+        TEST_ASSERT(grants[0].dev_buf == &dummy_large, "balanced planner chooses large group over crushing small group");
+        sched.release_device_regions("TEST_ASYM_GPU");
+    }
+
     dio->close_file(f);
     std::error_code ec;
     std::filesystem::remove(path, ec);

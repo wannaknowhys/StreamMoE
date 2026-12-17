@@ -101,6 +101,12 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
     // below: null base, out-of-range group, or zero slots count as absent).
     // Reserve decode tail scratch slots only when a RAM pool exists (pool_bytes > 0)
     // and only on the primary (first valid) device region for each (pool, group).
+    for (const auto& reg : vregions) {
+        if (reg.base == nullptr || reg.group >= topo.groups.size() || reg.n_slots == 0) continue;
+        if (!reg.dev_name.empty()) {
+            register_pool_device_name(reg.pool, reg.dev_name);
+        }
+    }
     std::vector<uint32_t> reg_scratch(vregions.size(), 0);
     if (pool_bytes > 0) {
         hw_profile_store::instance().load_once();
@@ -109,9 +115,6 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
         for (size_t i = 0; i < vregions.size(); ++i) {
             const auto& reg = vregions[i];
             if (reg.base == nullptr || reg.group >= topo.groups.size() || reg.n_slots == 0) continue;
-            if (!reg.dev_name.empty()) {
-                register_pool_device_name(reg.pool, reg.dev_name);
-            }
             const uint64_t pg_key = (static_cast<uint64_t>(reg.pool) << 32) | static_cast<uint64_t>(reg.group);
             if (std::find(seen_primary.begin(), seen_primary.end(), pg_key) != seen_primary.end()) continue;
             seen_primary.push_back(pg_key);
@@ -3533,7 +3536,8 @@ bool expert_scheduler::process_borrow_cmd() {
             const size_t sz = align_up_4k(borrow_req_sizes_[r]);
             int best_ci = -1;
             int best_col = -1;
-            uint32_t best_delta = UINT32_MAX;
+            bool best_is_free = false;
+            double best_cost = std::numeric_limits<double>::infinity();
             uint32_t best_new_evict = 0;
             double best_tie_score = -1.0;
 
@@ -3550,11 +3554,20 @@ bool expert_scheduler::process_borrow_cmd() {
                     const uint32_t delta_evict = new_evict - cand.evict_slots;
                     if (total_evict + delta_evict > max_total_evict) continue;
 
-                    // Tie-break: when delta_evict == 0, prefer the column with the most
-                    // remaining shadow-tail headroom; when delta_evict > 0, balance evictions
-                    // across subpools by remaining evictable fraction.
+                    // Free shadow-tail placement (delta_evict == 0) always wins.
+                    // Otherwise use a concave per-subpool balanced cost:
+                    //   cost = delta_evict * (1 + 2 * (new_evict / n_slots)^2)
+                    // so a small wide-stride subpool is not heavily squeezed when a larger
+                    // subpool can absorb the region at a much lower per-subpool eviction fraction.
+                    const bool is_free = (delta_evict == 0u);
+                    const double evict_frac = static_cast<double>(new_evict) /
+                                              static_cast<double>(std::max<uint32_t>(1u, cand.n_slots));
+                    const double cost = is_free
+                        ? 0.0
+                        : static_cast<double>(delta_evict) * (1.0 + 2.0 * evict_frac * evict_frac);
+
                     double tie_score = 0.0;
-                    if (delta_evict == 0) {
+                    if (is_free) {
                         const size_t shadow_cap = static_cast<size_t>(cand.evict_slots + cand.n_scratch) * cc.stride;
                         tie_score = static_cast<double>(shadow_cap >= new_used ? (shadow_cap - new_used) : 0u);
                     } else {
@@ -3562,12 +3575,15 @@ bool expert_scheduler::process_borrow_cmd() {
                                     static_cast<double>(std::max<uint32_t>(1u, cand.n_slots));
                     }
 
-                    if (best_ci < 0 ||
-                        delta_evict < best_delta ||
-                        (delta_evict == best_delta && tie_score > best_tie_score)) {
+                    const bool better = (best_ci < 0) ||
+                        (is_free && !best_is_free) ||
+                        (is_free == best_is_free && (cost + 1e-6 < best_cost ||
+                         (std::abs(cost - best_cost) <= 1e-6 && tie_score > best_tie_score)));
+                    if (better) {
                         best_ci = ci;
                         best_col = col_i;
-                        best_delta = delta_evict;
+                        best_is_free = is_free;
+                        best_cost = cost;
                         best_new_evict = new_evict;
                         best_tie_score = tie_score;
                     }
