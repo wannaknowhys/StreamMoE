@@ -2136,6 +2136,7 @@ enum p3a_upload_kind_t : uint8_t {
     P3A_UP_IDS_EXP  = 2,
     P3A_UP_HOST_SRC = 3,
     P3A_UP_W_IDX    = 4,
+    P3A_UP_W_NEW    = 5,
 };
 
 struct p3a_stage_upload_t {
@@ -2272,6 +2273,7 @@ struct bucket_build_t {
     int32_t *              ids_exp  = nullptr;
     int32_t *              ids_slot = nullptr;
     int32_t *              ids_w_idx = nullptr;
+    const float *          w_data   = nullptr;
     const ggml_tensor *    ids = nullptr;     // main routing ids (read-only, full)
     const ggml_tensor *    ids_data = nullptr;   // full main ids data (read-only)
     int64_t ids_ne0 = 0, ids_ne1 = 0;
@@ -2661,6 +2663,14 @@ static ggml_tensor * bucket_gather_per_slot(bucket_build_t & b, const ggml_tenso
     // longer applies: gather flat element offsets.
     chain_ctx_t & c = *b.c;
     const size_t esz = sizeof(float);
+    // P3A compacted host weights (flex_route): upload directly into coalesced async stage
+    // buffer, eliminating both blocking H2D writeback to w_leaf and ggml_get_rows.
+    if (b.r == nullptr && b.w_data != nullptr) {
+        int64_t wne[4] = { 1, b.w_b, b.n_active, 1 };
+        size_t  wnb[4] = { esz, esz, (size_t) b.w_b * esz,
+                           (size_t) b.w_b * (size_t) b.n_active * esz };
+        return bucket_upload_leaf(c, GGML_TYPE_F32, wne, wnb, b.w_data, P3A_UP_W_NEW);
+    }
     const bool m_contig = (m->nb[0] == esz && m->nb[1] == esz &&
                            m->nb[2] == (size_t) m->ne[1] * esz);
     // Identity: the round covers the whole (t,k) grid -> reference the source.
@@ -2669,11 +2679,19 @@ static ggml_tensor * bucket_gather_per_slot(bucket_build_t & b, const ggml_tenso
         for (int i = 0; i < 4; ++i) { ne[i] = m->ne[i]; nb[i] = m->nb[i]; }
         return bucket_direct_leaf(b, m, ne, nb);
     }
-    // P3A contiguous prefix (n_t == 1, active slots [0..w_b)) -> zero-copy direct view.
-    if (b.p3a_prefix_view && b.n_active == 1 && m_contig && b.w_b <= m->ne[1]) {
-        int64_t ne[4] = { 1, b.w_b, 1, 1 };
-        size_t  nb[4] = { esz, esz, (size_t) b.w_b * esz, (size_t) b.w_b * esz };
-        return bucket_direct_leaf(b, m, ne, nb);
+    // P3A contiguous prefix (active slots [0..w_b) per token) -> zero-copy direct view.
+    // For n_active > 1, requires m on the same device so bucket_source_leaf binds m->data
+    // directly with original token stride m->nb[2] (no contiguous host-to-stage copy).
+    if (b.p3a_prefix_view && m_contig && b.w_b <= m->ne[1]) {
+        const bool m_same_dev = (c.dev && c.dev->be && m->buffer &&
+                                 ggml_backend_buffer_get_type(m->buffer) ==
+                                     ggml_backend_get_default_buffer_type(c.dev->be));
+        if (b.n_active == 1 || m_same_dev) {
+            int64_t ne[4] = { 1, b.w_b, b.n_active, 1 };
+            const size_t t_stride = (b.n_active == 1) ? ((size_t) b.w_b * esz) : m->nb[2];
+            size_t  nb[4] = { esz, esz, t_stride, t_stride * (size_t) b.n_active };
+            return bucket_direct_leaf(b, m, ne, nb);
+        }
     }
     // flat source [1, span] over m->data; index uses the tensor's real strides
     // so a strided view still works. span = max flat element index + 1.
@@ -3149,7 +3167,7 @@ struct p3a_moe_key_t {
     const moe_layer_exec_t * ex               = nullptr;
     bool                     direct_out       = false;
     bool                     moe_out_same_dev = false;
-    bool                     w_gather         = false;
+    uint8_t                  w_mode           = 0;
 
     bool operator==(const p3a_moe_key_t & o) const {
         return build_id == o.build_id && layer == o.layer && next_layer == o.next_layer &&
@@ -3160,7 +3178,7 @@ struct p3a_moe_key_t {
                arena_base_off == o.arena_base_off && acc_off == o.acc_off &&
                stage == o.stage && moe_out_data == o.moe_out_data && ex == o.ex &&
                direct_out == o.direct_out && moe_out_same_dev == o.moe_out_same_dev &&
-               w_gather == o.w_gather;
+               w_mode == o.w_mode;
     }
 };
 
@@ -3676,7 +3694,9 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                                                        std::unordered_set<const route_b_relay_t *> & executed_relays,
                                                        int32_t next_layer,
                                                        bool & out_fused_tail,
-                                                       bool & out_fused_head_next) {
+                                                       bool & out_fused_head_next,
+                                                       const float * flex_w_host = nullptr,
+                                                       ggml_tensor * flex_w_leaf = nullptr) {
     out_fused_tail = false;
     out_fused_head_next = false;
     if (n_t == 0 || n_k == 0) return GGML_STATUS_SUCCESS;
@@ -4744,6 +4764,17 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     const bool p3a_active    = p3a_eligible;
     const bool p3a_pure_gpu  = p3a_active && single_dev_target;
 
+    // Non-P3A (prefill) or mixed CPU+GPU rounds still read weights from flex_w_leaf;
+    // pure-GPU P3A uploads compacted weights asynchronously via P3A_UP_W_NEW instead.
+    if (flex_w_host != nullptr && flex_w_leaf != nullptr && !p3a_pure_gpu) {
+        const size_t w_bytes = static_cast<size_t>(n_t) * n_k * sizeof(float);
+        if (flex_w_leaf->buffer && !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(flex_w_leaf->buffer))) {
+            ggml_backend_tensor_set(flex_w_leaf, flex_w_host, 0, w_bytes);
+        } else {
+            std::memcpy(flex_w_leaf->data, flex_w_host, w_bytes);
+        }
+    }
+
     if (p3a_active) {
         device_target_t & t = *p3a_dt;
         const size_t full_cells = static_cast<size_t>(n_k) * n_t;
@@ -4794,18 +4825,34 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         }
 
         const uint32_t w_eff = std::max<uint32_t>(1u, std::min<uint32_t>(w_compact, n_k));
-        const bool p3a_full_width  = (w_eff == n_k);
-        const bool use_prefix_view = (!p3a_full_width && w_compact == w_prefix && n_t == 1u);
-        const bool use_w_gather    = (!p3a_full_width && !use_prefix_view);
+        const bool p3a_full_width = (w_eff == n_k);
+        const bool use_host_w     = (flex_w_host != nullptr);
+        bool w_same_dev = false;
+        if (!use_host_w && !p3a_full_width && w_compact == w_prefix && n_t > 1u &&
+            flex_w_leaf && flex_w_leaf->buffer && t.be) {
+            w_same_dev = (ggml_backend_buffer_get_type(flex_w_leaf->buffer) ==
+                          ggml_backend_get_default_buffer_type(t.be));
+        }
+        const bool use_prefix_view = (!use_host_w && !p3a_full_width &&
+                                      w_compact == w_prefix && (n_t == 1u || w_same_dev));
+        const bool use_w_gather    = (!use_host_w && !p3a_full_width && !use_prefix_view);
+        const uint8_t p3a_w_mode   = use_host_w ? 2u : (use_w_gather ? 1u : 0u);
+
         int32_t * p3a_ids_exp  = raw_exp;
         int32_t * p3a_ids_slot = raw_slot;
         int32_t * p3a_w_idx    = nullptr;
-        if (!p3a_full_width) {
+        float *   p3a_w_data   = nullptr;
+        if (!p3a_full_width || use_host_w) {
             const size_t eff_cells = static_cast<size_t>(w_eff) * n_t;
-            p3a_ids_exp  = c.scratch->a32(eff_cells);
-            p3a_ids_slot = c.scratch->a32(eff_cells);
+            if (!p3a_full_width) {
+                p3a_ids_exp  = c.scratch->a32(eff_cells);
+                p3a_ids_slot = c.scratch->a32(eff_cells);
+            }
             if (use_w_gather) {
                 p3a_w_idx = c.scratch->a32(eff_cells);
+            }
+            if (use_host_w) {
+                p3a_w_data = reinterpret_cast<float *>(c.scratch->a32(eff_cells));
             }
             for (uint32_t tok = 0; tok < n_t; ++tok) {
                 uint32_t dst = 0;
@@ -4813,17 +4860,23 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     const size_t q = static_cast<size_t>(tok) * n_k + k;
                     if (raw_slot[q] >= 0) {
                         const size_t dq = static_cast<size_t>(tok) * w_eff + dst;
-                        p3a_ids_exp[dq]  = raw_exp[q];
-                        p3a_ids_slot[dq] = raw_slot[q];
+                        if (!p3a_full_width) {
+                            p3a_ids_exp[dq]  = raw_exp[q];
+                            p3a_ids_slot[dq] = raw_slot[q];
+                        }
                         if (use_w_gather) p3a_w_idx[dq] = static_cast<int32_t>(q);
+                        if (use_host_w)   p3a_w_data[dq] = flex_w_host[q];
                         ++dst;
                     }
                 }
                 for (; dst < w_eff; ++dst) {
                     const size_t dq = static_cast<size_t>(tok) * w_eff + dst;
-                    p3a_ids_exp[dq]  = 0;
-                    p3a_ids_slot[dq] = -1;
+                    if (!p3a_full_width) {
+                        p3a_ids_exp[dq]  = 0;
+                        p3a_ids_slot[dq] = -1;
+                    }
                     if (use_w_gather) p3a_w_idx[dq] = 0;
+                    if (use_host_w)   p3a_w_data[dq] = 0.0f;
                 }
             }
         }
@@ -4847,7 +4900,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
 
         const p3a_slot_id_t slot_id{
             route_b_active_chain_key(), layer, p3a_mode, static_cast<uint8_t>(n_t),
-            static_cast<uint8_t>(w_eff), static_cast<uint8_t>(use_w_gather ? 1u : 0u)
+            static_cast<uint8_t>(w_eff), p3a_w_mode
         };
         p3a_moe_key_t mkey{};
         mkey.build_id         = route_b_build_id();
@@ -4870,7 +4923,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         mkey.ex               = ex;
         mkey.direct_out       = direct_out;
         mkey.moe_out_same_dev = t.moe_out_same_dev;
-        mkey.w_gather         = use_w_gather;
+        mkey.w_mode           = p3a_w_mode;
 
         p3a_moe_entry_t hit;
         bool p3a_hit_ok = false;
@@ -4888,6 +4941,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 if (u.kind == P3A_UP_IDS_SLOT) src_ptr = p3a_ids_slot;
                 else if (u.kind == P3A_UP_IDS_EXP) src_ptr = p3a_ids_exp;
                 else if (u.kind == P3A_UP_W_IDX) src_ptr = p3a_w_idx;
+                else if (u.kind == P3A_UP_W_NEW) src_ptr = p3a_w_data;
                 else if (u.kind == P3A_UP_HOST_SRC && u.host_src) src_ptr = u.host_src->data;
                 if (!src_ptr) { stage_ok = false; break; }
                 std::memcpy(t.stage_host_buf + u.stage_off, src_ptr, u.nbytes);
@@ -4938,20 +4992,21 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             b.w_b             = w_eff;
             b.n_active        = n_t;
             b.tok_full        = true;
-            b.cell_full       = p3a_full_width;
+            b.cell_full       = p3a_full_width && !use_host_w;
             b.p3a_prefix_view = use_prefix_view;
             b.t_round         = nullptr;
             b.order           = nullptr;
             b.ids_exp         = p3a_ids_exp;
             b.ids_slot        = p3a_ids_slot;
             b.ids_w_idx       = p3a_w_idx;
+            b.w_data          = p3a_w_data;
             b.round_sp        = p3a_gpu_sp;
             b.clear_round();
             b.n_arena = 0; b.n_heap = 0;
 
             ggml_tensor * last = append_bucket_chain_compact(b);
             if (!last) {
-                b.p3a_prefix_view = false; b.ids_w_idx = nullptr;
+                b.p3a_prefix_view = false; b.ids_w_idx = nullptr; b.w_data = nullptr;
                 c.ctx = ctx; c.dev = nullptr; c.gf = nullptr;
                 c.p3a_uploads = nullptr; c.p3a_n_uploads = nullptr; c.p3a_cacheable = nullptr;
                 ggml_free(pctx);
@@ -4972,7 +5027,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 out_dest = &acc_dest_shell;
             }
             ggml_tensor * per_token = append_expert_fold(b, last, out_dest, true);
-            b.p3a_prefix_view = false; b.ids_w_idx = nullptr;
+            b.p3a_prefix_view = false; b.ids_w_idx = nullptr; b.w_data = nullptr;
             c.ctx = ctx; c.dev = nullptr; c.gf = nullptr;
             c.p3a_uploads = nullptr; c.p3a_n_uploads = nullptr; c.p3a_cacheable = nullptr;
             if (!per_token || per_token->ne[1] != static_cast<int64_t>(n_t)) {
@@ -6604,6 +6659,8 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
             ids_compact[static_cast<size_t>(t) * n_k + k] = moe_id_at(ids_bytes, ids, static_cast<int>(t), static_cast<int>(k));
         }
     }
+    const float * flex_w_host = nullptr;
+    ggml_tensor * flex_w_leaf = nullptr;
     if (flex_route_enabled()) {
         const auto & fc = get_flex_route_cfg();
         // Locate contiguous routing weights external leaf ([n_k, n_t] or [1, n_k, n_t] F32).
@@ -6628,97 +6685,124 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
             }
         }
         if (w_leaf) {
-            static thread_local std::vector<float> tl_orig_w;
-            static thread_local std::vector<float> tl_new_w;
-            const size_t w_count = static_cast<size_t>(n_t) * n_k;
-            const size_t w_bytes_in = w_count * sizeof(float);
-            tl_orig_w.resize(w_count);
-            tensor_read_host(w_leaf, tl_orig_w.data(), 0, w_bytes_in);
-            tl_new_w.assign(w_count, 0.0f);
+            flex_w_leaf = w_leaf;
+            const int32_t nk_cap = static_cast<int32_t>(n_k);
             const int32_t k_train_raw = (fc.k_train > 0)
                 ? fc.k_train
-                : (topo.n_expert_used > 0 ? static_cast<int32_t>(topo.n_expert_used) : static_cast<int32_t>(n_k));
-            const int32_t k_train = std::max<int32_t>(1, std::min<int32_t>(k_train_raw, static_cast<int32_t>(n_k)));
+                : (topo.n_expert_used > 0 ? static_cast<int32_t>(topo.n_expert_used) : nk_cap);
+            const int32_t k_train = std::max<int32_t>(1, std::min<int32_t>(k_train_raw, nk_cap));
             const bool is_mtp = (topo.n_layer > 0 && layer >= static_cast<int32_t>(topo.n_layer));
-            const float w_scale = (std::strncmp(w_leaf->name, "ffn_moe_weights_scaled", 22) == 0 &&
-                                   topo.expert_weights_scale > 0.0f)
-                ? topo.expert_weights_scale
-                : 1.0f;
-            uint64_t exp_sum_batch = 0;
-            const int32_t nk_cap = static_cast<int32_t>(n_k);
-            for (uint32_t t = 0; t < n_t; ++t) {
-                const float * p_sel = tl_orig_w.data() + static_cast<size_t>(t) * n_k;
-                int32_t r = nk_cap;
-                if (is_mtp) {
-                    r = k_train;
-                } else if (fc.mode == flex_route_cfg_t::MODE_STATIC) {
-                    r = std::min<int32_t>(fc.k_static, nk_cap);
-                } else if (fc.mode == flex_route_cfg_t::MODE_LAYER) {
-                    const int32_t lk = (layer >= 0 && static_cast<size_t>(layer) < fc.layer_k.size() &&
-                                        fc.layer_k[static_cast<size_t>(layer)] > 0)
-                        ? fc.layer_k[static_cast<size_t>(layer)]
-                        : k_train;
-                    r = std::min<int32_t>(lk, nk_cap);
-                } else if (fc.mode == flex_route_cfg_t::MODE_DYN_REL) {
-                    // Use max(p_sel) and scan without early break so biased routers (DeepSeek exp_probs_b)
-                    // with non-monotonic unbiased probs are handled identically to monotonic softmax routers.
-                    const int32_t kmax = std::min<int32_t>(fc.k_max, nk_cap);
-                    float p_max = 0.0f;
-                    for (int32_t j = 0; j < kmax; ++j) {
-                        if (p_sel[j] > p_max) p_max = p_sel[j];
-                    }
-                    const float thr = fc.thresh * p_max;
-                    int32_t cnt = 0;
-                    for (int32_t j = 0; j < kmax; ++j) {
-                        if (p_sel[j] >= thr) ++cnt;
-                    }
-                    r = std::max<int32_t>(fc.k_min, std::min<int32_t>(cnt, kmax));
-                } else if (fc.mode == flex_route_cfg_t::MODE_DYN_TOPP) {
-                    // Cumulative mass relative to top-k_max mass so threshold is well-scaled on flat routers
-                    const int32_t kmax = std::min<int32_t>(fc.k_max, nk_cap);
-                    float tot = 0.0f;
-                    for (int32_t j = 0; j < kmax; ++j) tot += p_sel[j];
-                    const float target = fc.thresh * tot;
-                    float acc = 0.0f;
-                    int32_t cnt = 0;
-                    for (int32_t j = 0; j < kmax; ++j) {
-                        acc += p_sel[j];
-                        ++cnt;
-                        if (cnt >= fc.k_min && acc >= target) break;
-                    }
-                    r = std::max<int32_t>(fc.k_min, std::min<int32_t>(cnt, kmax));
-                }
-                r = std::max<int32_t>(1, std::min<int32_t>(r, nk_cap));
-                if (!is_mtp) exp_sum_batch += static_cast<uint64_t>(r);
-
-                float denom = 0.0f;
-                if (is_mtp || fc.norm == flex_route_cfg_t::NORM_SUM1) {
-                    for (int32_t j = 0; j < r; ++j) denom += p_sel[j];
-                } else if (fc.norm == flex_route_cfg_t::NORM_CLIP) {
-                    const int32_t d_end = std::max(r, k_train);
-                    for (int32_t j = 0; j < d_end; ++j) denom += p_sel[j];
-                } else {
-                    for (int32_t j = 0; j < k_train; ++j) denom += p_sel[j];
-                }
-                const float scale = w_scale / std::max(denom, 1e-8f);
-                float * wdst = tl_new_w.data() + static_cast<size_t>(t) * n_k;
-                for (int32_t j = 0; j < r; ++j) {
-                    wdst[j] = p_sel[j] * scale;
-                }
-                for (uint32_t j = static_cast<uint32_t>(r); j < n_k; ++j) {
-                    wdst[j] = 0.0f;
-                    ids_compact[static_cast<size_t>(t) * n_k + j] = -1;
-                }
+            const bool is_static_r = is_mtp ||
+                                     fc.mode == flex_route_cfg_t::MODE_STATIC ||
+                                     fc.mode == flex_route_cfg_t::MODE_LAYER;
+            int32_t r_static = nk_cap;
+            if (is_mtp) {
+                r_static = k_train;
+            } else if (fc.mode == flex_route_cfg_t::MODE_STATIC) {
+                r_static = std::max<int32_t>(1, std::min<int32_t>(fc.k_static, nk_cap));
+            } else if (fc.mode == flex_route_cfg_t::MODE_LAYER) {
+                const int32_t lk = (layer >= 0 && static_cast<size_t>(layer) < fc.layer_k.size() &&
+                                    fc.layer_k[static_cast<size_t>(layer)] > 0)
+                    ? fc.layer_k[static_cast<size_t>(layer)]
+                    : k_train;
+                r_static = std::max<int32_t>(1, std::min<int32_t>(lk, nk_cap));
             }
-            if (!is_mtp) {
-                g_flex_stat_tok_layers.fetch_add(n_t, std::memory_order_relaxed);
-                g_flex_stat_experts_sum.fetch_add(exp_sum_batch, std::memory_order_relaxed);
-            }
-            const size_t w_bytes = tl_new_w.size() * sizeof(float);
-            if (w_leaf->buffer && !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(w_leaf->buffer))) {
-                ggml_backend_tensor_set(w_leaf, tl_new_w.data(), 0, w_bytes);
+            // Zero-roundtrip fast path: when r is static for this layer and llama-graph already
+            // normalized w_leaf over top-k_train (nk_cap == k_train), eq4 and clip (r <= k_train)
+            // keep w_leaf[0..r-1] bit-identical -> skip both w_leaf D2H and H2D completely.
+            const bool w_is_normed = (std::strncmp(w_leaf->name, "ffn_moe_weights_norm", 20) == 0 ||
+                                      std::strncmp(w_leaf->name, "ffn_moe_weights_scaled", 22) == 0 ||
+                                      std::strncmp(w_leaf->name, "ffn_moe_weights_softmax", 23) == 0);
+            const auto eff_norm = is_mtp ? flex_route_cfg_t::NORM_SUM1 : fc.norm;
+            const bool w_unchanged = is_static_r && w_is_normed && (nk_cap == k_train) &&
+                                     ((eff_norm == flex_route_cfg_t::NORM_EQ4) ||
+                                      (eff_norm == flex_route_cfg_t::NORM_CLIP && r_static <= k_train) ||
+                                      (eff_norm == flex_route_cfg_t::NORM_SUM1 && r_static == k_train));
+            if (w_unchanged) {
+                for (uint32_t t = 0; t < n_t; ++t) {
+                    for (uint32_t j = static_cast<uint32_t>(r_static); j < n_k; ++j) {
+                        ids_compact[static_cast<size_t>(t) * n_k + j] = -1;
+                    }
+                }
+                if (!is_mtp) {
+                    g_flex_stat_tok_layers.fetch_add(n_t, std::memory_order_relaxed);
+                    g_flex_stat_experts_sum.fetch_add(static_cast<uint64_t>(n_t) * static_cast<uint64_t>(r_static),
+                                                      std::memory_order_relaxed);
+                }
             } else {
-                std::memcpy(w_leaf->data, tl_new_w.data(), w_bytes);
+                static thread_local std::vector<float> tl_orig_w;
+                static thread_local std::vector<float> tl_new_w;
+                const size_t w_count = static_cast<size_t>(n_t) * n_k;
+                const size_t w_bytes_in = w_count * sizeof(float);
+                tl_orig_w.resize(w_count);
+                tensor_read_host(w_leaf, tl_orig_w.data(), 0, w_bytes_in);
+                tl_new_w.assign(w_count, 0.0f);
+                const float w_scale = (std::strncmp(w_leaf->name, "ffn_moe_weights_scaled", 22) == 0 &&
+                                       topo.expert_weights_scale > 0.0f)
+                    ? topo.expert_weights_scale
+                    : 1.0f;
+                uint64_t exp_sum_batch = 0;
+                for (uint32_t t = 0; t < n_t; ++t) {
+                    const float * p_sel = tl_orig_w.data() + static_cast<size_t>(t) * n_k;
+                    int32_t r = r_static;
+                    if (!is_static_r) {
+                        if (fc.mode == flex_route_cfg_t::MODE_DYN_REL) {
+                            // Use max(p_sel) and scan without early break so biased routers (DeepSeek exp_probs_b)
+                            // with non-monotonic unbiased probs are handled identically to monotonic softmax routers.
+                            const int32_t kmax = std::min<int32_t>(fc.k_max, nk_cap);
+                            float p_max = 0.0f;
+                            for (int32_t j = 0; j < kmax; ++j) {
+                                if (p_sel[j] > p_max) p_max = p_sel[j];
+                            }
+                            const float thr = fc.thresh * p_max;
+                            int32_t cnt = 0;
+                            for (int32_t j = 0; j < kmax; ++j) {
+                                if (p_sel[j] >= thr) ++cnt;
+                            }
+                            r = std::max<int32_t>(fc.k_min, std::min<int32_t>(cnt, kmax));
+                        } else if (fc.mode == flex_route_cfg_t::MODE_DYN_TOPP) {
+                            // Cumulative mass relative to top-k_max mass so threshold is well-scaled on flat routers
+                            const int32_t kmax = std::min<int32_t>(fc.k_max, nk_cap);
+                            float tot = 0.0f;
+                            for (int32_t j = 0; j < kmax; ++j) tot += p_sel[j];
+                            const float target = fc.thresh * tot;
+                            float acc = 0.0f;
+                            int32_t cnt = 0;
+                            for (int32_t j = 0; j < kmax; ++j) {
+                                acc += p_sel[j];
+                                ++cnt;
+                                if (cnt >= fc.k_min && acc >= target) break;
+                            }
+                            r = std::max<int32_t>(fc.k_min, std::min<int32_t>(cnt, kmax));
+                        }
+                    }
+                    r = std::max<int32_t>(1, std::min<int32_t>(r, nk_cap));
+                    if (!is_mtp) exp_sum_batch += static_cast<uint64_t>(r);
+
+                    float denom = 0.0f;
+                    if (is_mtp || fc.norm == flex_route_cfg_t::NORM_SUM1) {
+                        for (int32_t j = 0; j < r; ++j) denom += p_sel[j];
+                    } else if (fc.norm == flex_route_cfg_t::NORM_CLIP) {
+                        const int32_t d_end = std::max(r, k_train);
+                        for (int32_t j = 0; j < d_end; ++j) denom += p_sel[j];
+                    } else {
+                        for (int32_t j = 0; j < k_train; ++j) denom += p_sel[j];
+                    }
+                    const float scale = w_scale / std::max(denom, 1e-8f);
+                    float * wdst = tl_new_w.data() + static_cast<size_t>(t) * n_k;
+                    for (int32_t j = 0; j < r; ++j) {
+                        wdst[j] = p_sel[j] * scale;
+                    }
+                    for (uint32_t j = static_cast<uint32_t>(r); j < n_k; ++j) {
+                        wdst[j] = 0.0f;
+                        ids_compact[static_cast<size_t>(t) * n_k + j] = -1;
+                    }
+                }
+                if (!is_mtp) {
+                    g_flex_stat_tok_layers.fetch_add(n_t, std::memory_order_relaxed);
+                    g_flex_stat_experts_sum.fetch_add(exp_sum_batch, std::memory_order_relaxed);
+                }
+                flex_w_host = tl_new_w.data();
             }
         }
     }
@@ -6829,7 +6913,8 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
     }
 
     const enum ggml_status st = exec_layer_burst_chain_buckets(layer, ctx, cpu, sched, ex, cmeta, pins, ids, n_k, n_t, ids_compact,
-                                                               executed_relays, next_layer, out_fused_tail, out_fused_head_next);
+                                                               executed_relays, next_layer, out_fused_tail, out_fused_head_next,
+                                                               flex_w_host, flex_w_leaf);
 #ifdef STREAM_MOE_TEMP
     dbg_leaf6("closure-post-burst", layer);
     dbg_leaf6("closure-post-burst-next", next_layer);
