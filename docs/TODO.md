@@ -74,3 +74,8 @@
   - **落地**：`--dense-placement C1:<dev>,C2:<dev>`（`llama_model_params.dense_placement` → route-b `get_layer_buft_list` 钩子），默认全 CPU；`-ngl` 在 `--expert-backend` 下被拒绝；KV/DSV4/recurrent 跟随物理 C1（`dev_layer_physical`）。详见 `docs/DENSE_PLACEMENT.md` §5。
   - **仍待（Phase 1b/2）**：按层区间表（`L<a>-<b>:<dev>`）与动态 C1 迁移（需要 managed C1 weight pool，见该文档 §5/§8）。
 - [x] **7.2 默认 offload 语义澄清**：`-ngl` 在 `--expert-backend` 下已显式拒绝（warn + exit），dense 放置只经 `--dense-placement`；`--no-kv-offload` 与 GPU 物理 C1 冲突时报错。见 `docs/DENSE_PLACEMENT.md` §5 与 `docs/CHECKPOINT.md` §2。
+
+- [ ] **7.3 C2 细拆（	oken_embd 放 RAM、output.weight 留 VRAM）**
+  - 背景：实测 Qwen4-35B-A3B 下整块 C2:RAM 可省 675 MiB VRAM（支持 P100 跑满 12 GiB 专家池），但因 LM Head (output.weight) 落到 CPU，Decode TG 下降约 30%（53–55 → 32–38 t/s）；而 	oken_embd 仅做行查表拷贝，放 RAM 几乎无 Decode 惩罚。
+  - 适用场景：DeepSeek 等大词表模型（	oken_embd 与 output.weight 各占数百 MiB~数 GiB），后续可将 --dense-placement 扩展为支持 EMBD:<dev>,HEAD:<dev>（或 C2_EMBD / C2_HEAD）独立放置。
+
