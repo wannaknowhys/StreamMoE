@@ -136,6 +136,7 @@ static pinned_staging_t g_pinned_stage_h2d;   // t.stage_host_buf / flush_stage_
 static pinned_staging_t g_pinned_scratch_h2d; // Phase 2 decode scratch-slot DMA only
 static pinned_staging_t g_pinned_fold_h2d;    // P3-A mixed-layer CPU acc_d -> moe_out H2D only
 static pinned_staging_t g_pinned_d2h;
+static pinned_staging_t g_pinned_cpu_leaf_d2h; // CPU-round device-source leaf D2H (cur/probs)
 static pinned_staging_t g_pinned_d2d;
 static std::vector<uint8_t> g_d2d_fallback_buf;
 
@@ -1444,6 +1445,8 @@ struct exec_scratch_t {
     // sizing cannot be overrun by a leaf read (docs/DEVICE_DENSE_CLOSURE.md 3.8).
     std::vector<uint8_t>              leaf_host;
     std::vector<std::vector<uint8_t>> leaf_blocks;
+    // CPU accumulator [d_out, n_t]: thread-lifetime grow-only, zeroed per layer.
+    std::vector<float>                acc_d;
     size_t i32_used = 0, f32_used = 0, leaf_used = 0;
     void reset() {
         i32_used = 0; f32_used = 0; leaf_used = 0;
@@ -1454,12 +1457,13 @@ struct exec_scratch_t {
     int32_t * a32(size_t n) { int32_t * p = i32.data() + i32_used; i32_used += n; return p; }
     float   * af32(size_t n) { float * p = f32.data() + f32_used; f32_used += n; return p; }
     uint8_t * abytes(size_t n) {
-        if (leaf_used + n > leaf_host.size()) {
+        const size_t aligned = (leaf_used + 63u) & ~size_t(63u);
+        if (aligned + n > leaf_host.size()) {
             leaf_blocks.emplace_back(n);
             return leaf_blocks.back().data();
         }
-        uint8_t * p = leaf_host.data() + leaf_used;
-        leaf_used += n;
+        uint8_t * p = leaf_host.data() + aligned;
+        leaf_used = aligned + n;
         return p;
     }
 };
@@ -1848,9 +1852,6 @@ struct chain_ctx_t {
     bool fold_repl = false;
     int64_t                 d_out = 0;
     int64_t                 n_slots = 0;          // full routed slot count (ids ne0)
-    // CPU accumulator [d_out, n_t]: process-lifetime grow-only, zeroed per layer.
-    // Device targets keep their own acc_d in the device arena.
-    std::vector<float>      acc_d;
     // (b) Per-round temporaries (fold pc/s/acc, gathers, cur gather) each get
     // their OWN backend buffer instead of a shared bump with a guessed size
     // (docs/DEVICE_DENSE_CLOSURE.md 3.8). Freed at the layer end.
@@ -1871,6 +1872,18 @@ struct chain_ctx_t {
     static constexpr size_t k_host_src_cache_cap = 16;
     host_src_entry_t host_src_cache[k_host_src_cache_cap]{};
     size_t           host_src_cache_n = 0;
+    // Pre-sized pinned host slab for CPU-round device-source leaves and deferred D2H list
+    // (flushed after GPU Wave 0 submit so D2H overlaps with GPU compute on cudaStreamPerThread).
+    uint8_t * cpu_leaf_pinned_base = nullptr;
+    size_t    cpu_leaf_pinned_cap  = 0;
+    size_t    cpu_leaf_pinned_used = 0;
+    struct deferred_d2h_t {
+        const ggml_tensor * src    = nullptr;
+        uint8_t *           dst    = nullptr;
+        size_t              nbytes = 0;
+    };
+    deferred_d2h_t deferred_d2h[k_host_src_cache_cap]{};
+    size_t         deferred_d2h_n = 0;
 };
 
 // Fold / exit helpers live after bucket_build_t (they need bind_fresh).
@@ -2220,8 +2233,21 @@ static ggml_tensor * bucket_source_leaf(chain_ctx_t & c, const ggml_tensor * src
             }
         }
         if (!buf) {
-            buf = c.scratch->abytes(bytes);
-            tensor_read_host(src, buf, 0, bytes);
+            if (c.cpu_leaf_pinned_base && bytes > 0) {
+                const size_t aligned = (c.cpu_leaf_pinned_used + 63u) & ~size_t(63u);
+                if (aligned + bytes <= c.cpu_leaf_pinned_cap) {
+                    buf = c.cpu_leaf_pinned_base + aligned;
+                    c.cpu_leaf_pinned_used = aligned + bytes;
+                }
+            }
+            if (!buf) {
+                buf = c.scratch->abytes(bytes);
+            }
+            if (c.deferred_d2h_n < chain_ctx_t::k_host_src_cache_cap) {
+                c.deferred_d2h[c.deferred_d2h_n++] = { src, buf, bytes };
+            } else {
+                tensor_read_host(src, buf, 0, bytes);
+            }
             if (c.host_src_cache_n < chain_ctx_t::k_host_src_cache_cap) {
                 c.host_src_cache[c.host_src_cache_n++] = { src, buf };
             }
@@ -4020,11 +4046,28 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             // twins fall back to the f32 scratch when verify had no layout
             for (const auto * cn : ex->compute) f32_need += (ggml_nbytes(cn) + 3) / 4 + 16;
         }
-        sc.i32.resize(i32_need + 64);
-        sc.f32.resize(f32_need + 64);
-        // Device-source leaves read on CPU rounds are cached per unique src in
-        // chain_ctx_t::host_src_cache, so 2x ext_ref is a generous upper bound.
-        sc.leaf_host.resize(ext_ref * 2 + 64);
+        const size_t i32_want = i32_need + 64;
+        if (sc.i32.size() < i32_want) sc.i32.resize(i32_want);
+        const size_t f32_want = f32_need + 64;
+        if (sc.f32.size() < f32_want) sc.f32.resize(f32_want);
+        // Device-source leaves read on CPU rounds include cur [d_in, n_t], routing weights,
+        // and non-MMID external leaves. Prefer one persistent pinned slab; fall back to
+        // grow-only sc.leaf_host so we never VirtualAlloc/page-fault 16 MB per layer.
+        const size_t leaf_want = ext_ref * 2
+            + static_cast<size_t>(d_in) * static_cast<size_t>(n_t) * sizeof(float)
+            + static_cast<size_t>(n_per_slot) * static_cast<size_t>(n_k) * static_cast<size_t>(n_t) * sizeof(float)
+            + 65536u;
+        if (has_cpu_round && !dev_targets.empty() && dev_targets[0].be) {
+            ggml_backend_dev_t pdev = ggml_backend_get_device(dev_targets[0].be);
+            if (void * p = g_pinned_cpu_leaf_d2h.ensure(pdev, leaf_want)) {
+                c.cpu_leaf_pinned_base = static_cast<uint8_t *>(p);
+                c.cpu_leaf_pinned_cap  = leaf_want;
+                c.cpu_leaf_pinned_used = 0;
+            }
+        }
+        if (!c.cpu_leaf_pinned_base && sc.leaf_host.size() < leaf_want) {
+            sc.leaf_host.resize(leaf_want);
+        }
     }
     auto align128 = [](size_t x) { return (x + 127u) & ~size_t(127u); };
     size_t extra_wave_max_bump = 0;
@@ -4275,10 +4318,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         }
     }
 
-    if (!direct_out && !single_dev_target) {
-        if (c.acc_d.size() < acc_sz) c.acc_d.resize(acc_sz);
-        std::memset(c.acc_d.data(), 0, acc_bytes);
-    }
+    // CPU acc_d zeroing is deferred until after GPU Wave 0 submit to overlap with GPU compute.
 
 #ifdef STREAM_MOE_TEMP
     // ACC / SUM_ROWS micro-bench (STREAM_MOE_TMP_ACC_BENCH=1), min of 5, on the
@@ -4986,6 +5026,18 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     static tmr_acc_t g_tsync{ "tail_sync" }, g_tread{ "tail_read" }, g_tfold{ "tail_fold" };
     auto _tt0 = std::chrono::steady_clock::now();
 #endif
+    // Flush deferred CPU-round device-source leaf D2H (pinned, cudaStreamPerThread)
+    // and zero the grow-only CPU accumulator now that GPU Wave 0..N are already in flight.
+    for (size_t di_d2h = 0; di_d2h < c.deferred_d2h_n; ++di_d2h) {
+        const auto & d = c.deferred_d2h[di_d2h];
+        if (d.src && d.dst && d.nbytes > 0) {
+            tensor_read_host(d.src, d.dst, 0, d.nbytes);
+        }
+    }
+    if (!direct_out && !single_dev_target) {
+        if (sc.acc_d.size() < acc_sz) sc.acc_d.resize(acc_sz);
+        std::memset(sc.acc_d.data(), 0, acc_bytes);
+    }
     if (gf_cpu && gf_cpu->n_nodes > 0) {
 #ifdef STREAM_MOE_TEMP
         static tmr_acc_t g_cpu_moe_dec{ "cpu_moe_dec" }, g_cpu_moe_pre{ "cpu_moe_pre" };
@@ -5000,7 +5052,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             if (!src_base) continue;
             const size_t src_nb1 = cs.per_token->nb[1];
             for (uint32_t i = 0; i < cs.n_active; ++i) {
-                float * dst = c.acc_d.data() + static_cast<size_t>(cs.t_sorted[i]) * c.d_out;
+                float * dst = sc.acc_d.data() + static_cast<size_t>(cs.t_sorted[i]) * c.d_out;
                 const float * row = reinterpret_cast<const float *>(src_base + static_cast<size_t>(i) * src_nb1);
                 for (int64_t j = 0; j < c.d_out; ++j) {
                     dst[j] += row[j];
@@ -5033,7 +5085,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     }
     auto & dev_accs = tl_dev_accs;
     auto & accs     = tl_accs;
-    if (!direct_out) accs.push_back(c.acc_d.data());
+    if (!direct_out) accs.push_back(sc.acc_d.data());
     bool gpu_folded = false;
     size_t di = 0;
     for (device_target_t & t : dev_targets) {
@@ -5137,9 +5189,9 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 void * fold_pinned = (t.be && acc_bytes > 0)
                     ? g_pinned_fold_h2d.ensure(ggml_backend_get_device(t.be), acc_bytes)
                     : nullptr;
-                const void * fold_src_ptr = c.acc_d.data();
+                const void * fold_src_ptr = sc.acc_d.data();
                 if (fold_pinned) {
-                    std::memcpy(fold_pinned, c.acc_d.data(), acc_bytes);
+                    std::memcpy(fold_pinned, sc.acc_d.data(), acc_bytes);
                     fold_src_ptr = fold_pinned;
                 }
 
@@ -5318,7 +5370,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     if (const char * ad = direct_out ? nullptr : std::getenv("STREAM_MOE_TMP_ACC_DUMP")) {
         char fn[512];
         snprintf(fn, sizeof(fn), "%s/acc_L%d_cpu.bin", ad, layer);
-        if (FILE * f = fopen(fn, "wb")) { fwrite(c.acc_d.data(), sizeof(float), acc_sz, f); fclose(f); }
+        if (FILE * f = fopen(fn, "wb")) { fwrite(sc.acc_d.data(), sizeof(float), acc_sz, f); fclose(f); }
         size_t q = 0;
         for (const auto & t : dev_targets) {
             snprintf(fn, sizeof(fn), "%s/acc_L%d_p%u.bin", ad, layer, t.pool);
@@ -5333,7 +5385,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             double s = 0; for (float x : v) s += (double) x * x; return std::sqrt(s);
         };
         fprintf(stderr, "[devdbg] L%d d_out=%lld n_t=%u cpu_nodes=%d devs=%zu cpu_acc=%.5g\n",
-                layer, (long long) d_out, n_t, gf_cpu ? gf_cpu->n_nodes : 0, dev_targets.size(), nrm(c.acc_d));
+                layer, (long long) d_out, n_t, gf_cpu ? gf_cpu->n_nodes : 0, dev_targets.size(), nrm(sc.acc_d));
         for (const auto & t : dev_targets) {
             double sa = 0;
             if (t.arena_map) {
