@@ -497,13 +497,21 @@ LLAMA_API bool route_b_flex_kv_override(const char* model_path, llama_model_kv_o
         const int32_t k_train = static_cast<int32_t>(topo.n_expert_used);
         const int32_t k_req = moe_flex_required_k(k_train);
         if (k_req <= k_train) return false;
-        const int32_t k_clamped = std::min<int32_t>(k_req, static_cast<int32_t>(topo.n_expert));
+        // Upstream ggml-cuda mmid.cu only specializes {2, 4, 6, 8, 10, 16, 32}; its generic <0>
+        // fallback corrupts prefill mul_mat_id output (e.g. k=7,9,11,12,14). Round up to the
+        // smallest specialized value >= k_req (clamped to n_expert) so CUDA prefill stays safe.
+        int32_t k_safe = k_req;
+        static constexpr int32_t kMmidSpecialized[] = { 2, 4, 6, 8, 10, 16, 32 };
+        for (int32_t sk : kMmidSpecialized) {
+            if (sk >= k_req) { k_safe = sk; break; }
+        }
+        const int32_t k_clamped = std::min<int32_t>(k_safe, static_cast<int32_t>(topo.n_expert));
         std::memset(out_override, 0, sizeof(*out_override));
         out_override->tag = LLAMA_KV_OVERRIDE_TYPE_INT;
         std::snprintf(out_override->key, sizeof(out_override->key), "%s.expert_used_count", topo.arch_name.c_str());
         out_override->val_i64 = static_cast<int64_t>(k_clamped);
-        std::fprintf(stderr, "route B: flex_route auto-override %s=%d (model k_train=%d)\n",
-                     out_override->key, k_clamped, k_train);
+        std::fprintf(stderr, "route B: flex_route auto-override %s=%d (req=%d, model k_train=%d)\n",
+                     out_override->key, k_clamped, k_req, k_train);
         return true;
     }
     return false;
