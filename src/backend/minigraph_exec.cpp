@@ -1337,27 +1337,6 @@ int32_t moe_flex_required_k(int32_t model_k_train) {
     }
 }
 
-struct flex_probs_cache_t {
-    int32_t layer = -1;
-    int64_t n_exp = 0;
-    int64_t n_tok = 0;
-    std::vector<float> data;
-};
-static thread_local flex_probs_cache_t tl_flex_probs;
-
-static void capture_flex_probs_tensor(int32_t layer, const ggml_tensor * probs) {
-    if (!probs || !probs->data || probs->type != GGML_TYPE_F32) return;
-    const int64_t n_exp = probs->ne[0];
-    const int64_t n_tok = probs->ne[1];
-    if (n_exp <= 0 || n_tok <= 0) return;
-    if (probs->nb[0] != sizeof(float) || probs->nb[1] != (size_t) n_exp * sizeof(float)) return;
-    const size_t total = (size_t) n_exp * (size_t) n_tok;
-    tl_flex_probs.layer = layer;
-    tl_flex_probs.n_exp = n_exp;
-    tl_flex_probs.n_tok = n_tok;
-    tl_flex_probs.data.resize(total);
-    tensor_read_host(probs, tl_flex_probs.data.data(), 0, total * sizeof(float));
-}
 
 struct smrt_file_header_t {
     char     magic[4];
@@ -1556,7 +1535,7 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
                 return sub.empty() ? GGML_STATUS_SUCCESS : run_dense_subgraph(ctx, be, sub, layer, stage);
             }
         }
-        if (router_dump_enabled() || flex_route_enabled()) {
+        if (router_dump_enabled()) {
             auto is_moe_probs_node = [](const ggml_tensor * t) {
                 if (!t || std::strncmp(t->name, "ffn_moe_probs-", 14) != 0) return false;
                 if (t->op == GGML_OP_SOFT_MAX) return true;
@@ -1579,8 +1558,7 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
                         enum ggml_status st = run_dense_subgraph(ctx, be, sub, layer, stage);
                         if (st != GGML_STATUS_SUCCESS) return st;
                         const int32_t pl = std::atoi(nd->name + 14);
-                        if (router_dump_enabled()) dump_router_probs_tensor(pl, nd);
-                        if (flex_route_enabled())  capture_flex_probs_tensor(pl, nd);
+                        dump_router_probs_tensor(pl, nd);
                         sub.clear();
                     }
                 }
@@ -2157,6 +2135,7 @@ enum p3a_upload_kind_t : uint8_t {
     P3A_UP_IDS_SLOT = 1,
     P3A_UP_IDS_EXP  = 2,
     P3A_UP_HOST_SRC = 3,
+    P3A_UP_W_IDX    = 4,
 };
 
 struct p3a_stage_upload_t {
@@ -2278,8 +2257,9 @@ struct bucket_build_t {
     int64_t w_b = 0, n_active = 0;
     // Identity-selection flags for the current round (docs/BUCKET_FAST_PATH):
     // tok_full  = n_active == n_t  -> the cur gather is identity;
-    // cell_full = tok_full && w_b == n_k -> the weights gather is identity.
-    bool tok_full = false, cell_full = false;
+    // cell_full = tok_full && w_b == n_k -> the weights gather is identity;
+    // p3a_prefix_view = n_active == 1 && active slots are contiguous [0..w_b).
+    bool tok_full = false, cell_full = false, p3a_prefix_view = false;
     // index of the closure node currently being cloned (== its out_off slot).
     // Twins write their compact output at the SAME out_off region as the main
     // full-width node (compact [d, w_b, n_t] <= full [d, n_k, n_t], so it stays
@@ -2291,6 +2271,7 @@ struct bucket_build_t {
     // the layer's graph_compute).
     int32_t *              ids_exp  = nullptr;
     int32_t *              ids_slot = nullptr;
+    int32_t *              ids_w_idx = nullptr;
     const ggml_tensor *    ids = nullptr;     // main routing ids (read-only, full)
     const ggml_tensor *    ids_data = nullptr;   // full main ids data (read-only)
     int64_t ids_ne0 = 0, ids_ne1 = 0;
@@ -2680,12 +2661,18 @@ static ggml_tensor * bucket_gather_per_slot(bucket_build_t & b, const ggml_tenso
     // longer applies: gather flat element offsets.
     chain_ctx_t & c = *b.c;
     const size_t esz = sizeof(float);
+    const bool m_contig = (m->nb[0] == esz && m->nb[1] == esz &&
+                           m->nb[2] == (size_t) m->ne[1] * esz);
     // Identity: the round covers the whole (t,k) grid -> reference the source.
-    if (b.cell_full &&
-        (!c.dev || (m->nb[0] == esz && m->nb[1] == esz &&
-                    m->nb[2] == (size_t) m->ne[1] * esz))) {
+    if (b.cell_full && (!c.dev || m_contig)) {
         int64_t ne[4]; size_t nb[4];
         for (int i = 0; i < 4; ++i) { ne[i] = m->ne[i]; nb[i] = m->nb[i]; }
+        return bucket_direct_leaf(b, m, ne, nb);
+    }
+    // P3A contiguous prefix (n_t == 1, active slots [0..w_b)) -> zero-copy direct view.
+    if (b.p3a_prefix_view && b.n_active == 1 && m_contig && b.w_b <= m->ne[1]) {
+        int64_t ne[4] = { 1, b.w_b, 1, 1 };
+        size_t  nb[4] = { esz, esz, (size_t) b.w_b * esz, (size_t) b.w_b * esz };
         return bucket_direct_leaf(b, m, ne, nb);
     }
     // flat source [1, span] over m->data; index uses the tensor's real strides
@@ -2697,18 +2684,23 @@ static ggml_tensor * bucket_gather_per_slot(bucket_build_t & b, const ggml_tenso
     size_t  snb[4] = { esz, esz, span * esz, span * esz };
     ggml_tensor * flat = bucket_source_leaf(c, m, sne, snb);
     const int64_t n = (int64_t) b.w_b * b.n_active;
-    int32_t * idx = c.scratch->a32((size_t) n);
-    for (int64_t i = 0; i < b.n_active; ++i) {
-        const uint32_t a = b.order[(size_t) i];
-        for (int64_t s = 0; s < b.w_b; ++s) {
-            const mix_scatter_t & sc = b.scat(a, s);
-            idx[(size_t) i * b.w_b + (size_t) s] =
-                (int32_t)((sc.k * stride_k + sc.t * stride_t) / esz);
-        }
-    }
     int64_t ine[4] = { n, 1, 1, 1 };
     size_t  inb[4] = { 4, (size_t) n * 4, (size_t) n * 4, (size_t) n * 4 };
-    ggml_tensor * idx_leaf = bucket_upload_leaf(c, GGML_TYPE_I32, ine, inb, idx);
+    ggml_tensor * idx_leaf = nullptr;
+    if (b.r == nullptr && b.ids_w_idx != nullptr && m_contig) {
+        idx_leaf = bucket_upload_leaf(c, GGML_TYPE_I32, ine, inb, b.ids_w_idx, P3A_UP_W_IDX);
+    } else {
+        int32_t * idx = c.scratch->a32((size_t) n);
+        for (int64_t i = 0; i < b.n_active; ++i) {
+            const uint32_t a = b.order[(size_t) i];
+            for (int64_t s = 0; s < b.w_b; ++s) {
+                const mix_scatter_t & sc = b.scat(a, s);
+                idx[(size_t) i * b.w_b + (size_t) s] =
+                    (int32_t)((sc.k * stride_k + sc.t * stride_t) / esz);
+            }
+        }
+        idx_leaf = bucket_upload_leaf(c, GGML_TYPE_I32, ine, inb, idx);
+    }
     ggml_tensor * gr = ggml_get_rows(c.ctx, flat, idx_leaf);
     b.bind_fresh(gr, (size_t) b.w_b * b.n_active * sizeof(float), false);
     return ggml_reshape_3d(c.ctx, gr, 1, b.w_b, b.n_active);
@@ -3035,9 +3027,12 @@ struct p3a_slot_id_t {
     int32_t      layer     = -1;
     uint8_t      mode      = 0;
     uint8_t      n_t       = 0;
+    uint8_t      w_eff     = 0;
+    uint8_t      w_gather  = 0;
 
     bool operator==(const p3a_slot_id_t & o) const {
-        return chain_key == o.chain_key && layer == o.layer && mode == o.mode && n_t == o.n_t;
+        return chain_key == o.chain_key && layer == o.layer && mode == o.mode &&
+               n_t == o.n_t && w_eff == o.w_eff && w_gather == o.w_gather;
     }
 };
 
@@ -3047,6 +3042,8 @@ struct p3a_slot_hash_t {
         h ^= std::hash<int32_t>{}(s.layer) * 0x9e3779b97f4a7c15ull + 0x9e3779b9 + (h << 6) + (h >> 2);
         h ^= std::hash<uint8_t>{}(s.mode) * 0xbf58476d1ce4e5b9ull + (h << 6) + (h >> 2);
         h ^= std::hash<uint8_t>{}(s.n_t) * 0x94d049bb133111ebull + (h << 6) + (h >> 2);
+        h ^= std::hash<uint8_t>{}(s.w_eff) * 0x517cc1b727220a95ull + (h << 6) + (h >> 2);
+        h ^= std::hash<uint8_t>{}(s.w_gather) * 0x2545f4914f6cdd1dull + (h << 6) + (h >> 2);
         return h;
     }
 };
@@ -3141,6 +3138,7 @@ struct p3a_moe_key_t {
     void *                   subpool_dev_buf  = nullptr;
     uint32_t                 sp_stride_slots  = 0;
     uint32_t                 n_k              = 0;
+    uint32_t                 w_eff            = 0;
     uint32_t                 n_t              = 0;
     ggml_backend_buffer_t    arena            = nullptr;
     ggml_backend_buffer_t    bump_arena       = nullptr;
@@ -3151,16 +3149,18 @@ struct p3a_moe_key_t {
     const moe_layer_exec_t * ex               = nullptr;
     bool                     direct_out       = false;
     bool                     moe_out_same_dev = false;
+    bool                     w_gather         = false;
 
     bool operator==(const p3a_moe_key_t & o) const {
         return build_id == o.build_id && layer == o.layer && next_layer == o.next_layer &&
                mode == o.mode && pool == o.pool && be == o.be &&
                subpool_dev_buf == o.subpool_dev_buf && sp_stride_slots == o.sp_stride_slots &&
-               n_k == o.n_k && n_t == o.n_t && arena == o.arena &&
+               n_k == o.n_k && w_eff == o.w_eff && n_t == o.n_t && arena == o.arena &&
                bump_arena == o.bump_arena &&
                arena_base_off == o.arena_base_off && acc_off == o.acc_off &&
                stage == o.stage && moe_out_data == o.moe_out_data && ex == o.ex &&
-               direct_out == o.direct_out && moe_out_same_dev == o.moe_out_same_dev;
+               direct_out == o.direct_out && moe_out_same_dev == o.moe_out_same_dev &&
+               w_gather == o.w_gather;
     }
 };
 
@@ -3460,7 +3460,7 @@ static tier2_fusion_check_t check_tier2_fusion(
 #ifdef STREAM_MOE_TEMP
         if (std::getenv("STREAM_MOE_TMP_NO_HEAD_FUSE")) ok = false;
 #endif
-        res.can_fuse_head = ok && !router_dump_enabled() && !flex_route_enabled();
+        res.can_fuse_head = ok && !router_dump_enabled();
     }
     return res;
 }
@@ -4747,15 +4747,19 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     if (p3a_active) {
         device_target_t & t = *p3a_dt;
         const size_t full_cells = static_cast<size_t>(n_k) * n_t;
-        int32_t * p3a_ids_exp  = c.scratch->a32(full_cells);
-        int32_t * p3a_ids_slot = c.scratch->a32(full_cells);
+        int32_t * raw_exp  = c.scratch->a32(full_cells);
+        int32_t * raw_slot = c.scratch->a32(full_cells);
+        uint32_t w_compact = 0;
+        uint32_t w_prefix  = 0;
         for (uint32_t tok = 0; tok < n_t; ++tok) {
+            uint32_t cnt = 0;
+            int32_t  last_valid = -1;
             for (uint32_t k = 0; k < n_k; ++k) {
                 const size_t q = static_cast<size_t>(tok) * n_k + k;
                 const int32_t e = ids_compact[q];
                 if (e == -1 && flex_route_enabled()) {
-                    p3a_ids_exp[q]  = 0;
-                    p3a_ids_slot[q] = -1;
+                    raw_exp[q]  = 0;
+                    raw_slot[q] = -1;
                     continue;
                 }
                 if (e < 0 || e >= static_cast<int32_t>(n_expert)) {
@@ -4774,11 +4778,52 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                         }
                         local_slot = gslot - static_cast<int32_t>(p3a_gpu_sp->slot_begin);
                     }
-                    p3a_ids_exp[q]  = e;
-                    p3a_ids_slot[q] = local_slot;
+                    raw_exp[q]  = e;
+                    raw_slot[q] = local_slot;
+                    ++cnt;
+                    last_valid = static_cast<int32_t>(k);
                 } else {
-                    p3a_ids_exp[q]  = 0;
-                    p3a_ids_slot[q] = -1;
+                    raw_exp[q]  = 0;
+                    raw_slot[q] = -1;
+                }
+            }
+            if (cnt > w_compact) w_compact = cnt;
+            if (last_valid >= 0 && static_cast<uint32_t>(last_valid + 1) > w_prefix) {
+                w_prefix = static_cast<uint32_t>(last_valid + 1);
+            }
+        }
+
+        const uint32_t w_eff = std::max<uint32_t>(1u, std::min<uint32_t>(w_compact, n_k));
+        const bool p3a_full_width  = (w_eff == n_k);
+        const bool use_prefix_view = (!p3a_full_width && w_compact == w_prefix && n_t == 1u);
+        const bool use_w_gather    = (!p3a_full_width && !use_prefix_view);
+        int32_t * p3a_ids_exp  = raw_exp;
+        int32_t * p3a_ids_slot = raw_slot;
+        int32_t * p3a_w_idx    = nullptr;
+        if (!p3a_full_width) {
+            const size_t eff_cells = static_cast<size_t>(w_eff) * n_t;
+            p3a_ids_exp  = c.scratch->a32(eff_cells);
+            p3a_ids_slot = c.scratch->a32(eff_cells);
+            if (use_w_gather) {
+                p3a_w_idx = c.scratch->a32(eff_cells);
+            }
+            for (uint32_t tok = 0; tok < n_t; ++tok) {
+                uint32_t dst = 0;
+                for (uint32_t k = 0; k < n_k; ++k) {
+                    const size_t q = static_cast<size_t>(tok) * n_k + k;
+                    if (raw_slot[q] >= 0) {
+                        const size_t dq = static_cast<size_t>(tok) * w_eff + dst;
+                        p3a_ids_exp[dq]  = raw_exp[q];
+                        p3a_ids_slot[dq] = raw_slot[q];
+                        if (use_w_gather) p3a_w_idx[dq] = static_cast<int32_t>(q);
+                        ++dst;
+                    }
+                }
+                for (; dst < w_eff; ++dst) {
+                    const size_t dq = static_cast<size_t>(tok) * w_eff + dst;
+                    p3a_ids_exp[dq]  = 0;
+                    p3a_ids_slot[dq] = -1;
+                    if (use_w_gather) p3a_w_idx[dq] = 0;
                 }
             }
         }
@@ -4800,7 +4845,10 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             single_dev_name = gpu_dev_name;
         }
 
-        const p3a_slot_id_t slot_id{ route_b_active_chain_key(), layer, p3a_mode, static_cast<uint8_t>(n_t) };
+        const p3a_slot_id_t slot_id{
+            route_b_active_chain_key(), layer, p3a_mode, static_cast<uint8_t>(n_t),
+            static_cast<uint8_t>(w_eff), static_cast<uint8_t>(use_w_gather ? 1u : 0u)
+        };
         p3a_moe_key_t mkey{};
         mkey.build_id         = route_b_build_id();
         mkey.layer            = layer;
@@ -4811,6 +4859,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         mkey.subpool_dev_buf  = p3a_gpu_sp->dev_buf;
         mkey.sp_stride_slots  = p3a_gpu_sp->n_slots + p3a_gpu_sp->n_scratch;
         mkey.n_k              = n_k;
+        mkey.w_eff            = w_eff;
         mkey.n_t              = n_t;
         mkey.arena            = t.arena;
         mkey.bump_arena       = t.bump_arena;
@@ -4821,6 +4870,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         mkey.ex               = ex;
         mkey.direct_out       = direct_out;
         mkey.moe_out_same_dev = t.moe_out_same_dev;
+        mkey.w_gather         = use_w_gather;
 
         p3a_moe_entry_t hit;
         bool p3a_hit_ok = false;
@@ -4837,6 +4887,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 const void * src_ptr = nullptr;
                 if (u.kind == P3A_UP_IDS_SLOT) src_ptr = p3a_ids_slot;
                 else if (u.kind == P3A_UP_IDS_EXP) src_ptr = p3a_ids_exp;
+                else if (u.kind == P3A_UP_W_IDX) src_ptr = p3a_w_idx;
                 else if (u.kind == P3A_UP_HOST_SRC && u.host_src) src_ptr = u.host_src->data;
                 if (!src_ptr) { stage_ok = false; break; }
                 std::memcpy(t.stage_host_buf + u.stage_off, src_ptr, u.nbytes);
@@ -4883,21 +4934,24 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             c.p3a_n_uploads = &n_uploads;
             c.p3a_cacheable = &cacheable;
 
-            b.r         = nullptr;
-            b.w_b       = n_k;
-            b.n_active  = n_t;
-            b.tok_full  = true;
-            b.cell_full = true;
-            b.t_round   = nullptr;
-            b.order     = nullptr;
-            b.ids_exp   = p3a_ids_exp;
-            b.ids_slot  = p3a_ids_slot;
-            b.round_sp  = p3a_gpu_sp;
+            b.r               = nullptr;
+            b.w_b             = w_eff;
+            b.n_active        = n_t;
+            b.tok_full        = true;
+            b.cell_full       = p3a_full_width;
+            b.p3a_prefix_view = use_prefix_view;
+            b.t_round         = nullptr;
+            b.order           = nullptr;
+            b.ids_exp         = p3a_ids_exp;
+            b.ids_slot        = p3a_ids_slot;
+            b.ids_w_idx       = p3a_w_idx;
+            b.round_sp        = p3a_gpu_sp;
             b.clear_round();
             b.n_arena = 0; b.n_heap = 0;
 
             ggml_tensor * last = append_bucket_chain_compact(b);
             if (!last) {
+                b.p3a_prefix_view = false; b.ids_w_idx = nullptr;
                 c.ctx = ctx; c.dev = nullptr; c.gf = nullptr;
                 c.p3a_uploads = nullptr; c.p3a_n_uploads = nullptr; c.p3a_cacheable = nullptr;
                 ggml_free(pctx);
@@ -4918,6 +4972,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 out_dest = &acc_dest_shell;
             }
             ggml_tensor * per_token = append_expert_fold(b, last, out_dest, true);
+            b.p3a_prefix_view = false; b.ids_w_idx = nullptr;
             c.ctx = ctx; c.dev = nullptr; c.gf = nullptr;
             c.p3a_uploads = nullptr; c.p3a_n_uploads = nullptr; c.p3a_cacheable = nullptr;
             if (!per_token || per_token->ne[1] != static_cast<int64_t>(n_t)) {
@@ -5554,7 +5609,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     const uint8_t fuse_mode = ftier2.can_fuse_tail
                         ? (ftier2.can_fuse_head ? 2u : 1u) : 0u;
 
-                    const p3a_slot_id_t fslot_id{ route_b_active_chain_key(), layer, fuse_mode, static_cast<uint8_t>(n_t) };
+                    const p3a_slot_id_t fslot_id{ route_b_active_chain_key(), layer, fuse_mode, static_cast<uint8_t>(n_t), 0u, 0u };
                     p3a_fold_key_t fkey{};
                     fkey.build_id   = route_b_build_id();
                     fkey.layer      = layer;
@@ -6549,18 +6604,23 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
             ids_compact[static_cast<size_t>(t) * n_k + k] = moe_id_at(ids_bytes, ids, static_cast<int>(t), static_cast<int>(k));
         }
     }
-    if (flex_route_enabled() && tl_flex_probs.layer == layer &&
-        tl_flex_probs.n_tok == static_cast<int64_t>(n_t) &&
-        tl_flex_probs.n_exp == static_cast<int64_t>(topo.n_expert)) {
+    if (flex_route_enabled()) {
         const auto & fc = get_flex_route_cfg();
-        // Locate routing weights external leaf [1, n_k, n_t] F32
+        // Locate contiguous routing weights external leaf ([n_k, n_t] or [1, n_k, n_t] F32).
+        // Because all flex_route selection and normalization formulas are scale-invariant
+        // (homogeneous of degree 0 in p_sel), reading w_leaf directly avoids capturing the
+        // full [n_exp, n_t] ffn_moe_probs tensor and preserves Tier-2 head fusion.
         ggml_tensor * w_leaf = nullptr;
         for (const auto & el : ex->external_leaves) {
             ggml_tensor * et = el.tensor;
             const bool shape_2d = (et && et->ne[0] == static_cast<int64_t>(n_k) &&
-                                   et->ne[1] == static_cast<int64_t>(n_t) && et->ne[2] == 1);
+                                   et->ne[1] == static_cast<int64_t>(n_t) && et->ne[2] == 1 &&
+                                   et->nb[0] == sizeof(float) &&
+                                   et->nb[1] == static_cast<size_t>(n_k) * sizeof(float));
             const bool shape_3d = (et && et->ne[0] == 1 && et->ne[1] == static_cast<int64_t>(n_k) &&
-                                   et->ne[2] == static_cast<int64_t>(n_t));
+                                   et->ne[2] == static_cast<int64_t>(n_t) &&
+                                   et->nb[0] == sizeof(float) && et->nb[1] == sizeof(float) &&
+                                   et->nb[2] == static_cast<size_t>(n_k) * sizeof(float));
             if (et && et->data && et->type == GGML_TYPE_F32 && (shape_2d || shape_3d) &&
                 std::strncmp(et->name, "ffn_moe_weights", 15) == 0) {
                 w_leaf = et;
@@ -6568,10 +6628,13 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
             }
         }
         if (w_leaf) {
+            static thread_local std::vector<float> tl_orig_w;
             static thread_local std::vector<float> tl_new_w;
-            static thread_local std::vector<float> tl_p_sel;
-            tl_new_w.assign(static_cast<size_t>(n_t) * n_k, 0.0f);
-            tl_p_sel.resize(n_k);
+            const size_t w_count = static_cast<size_t>(n_t) * n_k;
+            const size_t w_bytes_in = w_count * sizeof(float);
+            tl_orig_w.resize(w_count);
+            tensor_read_host(w_leaf, tl_orig_w.data(), 0, w_bytes_in);
+            tl_new_w.assign(w_count, 0.0f);
             const int32_t k_train_raw = (fc.k_train > 0)
                 ? fc.k_train
                 : (topo.n_expert_used > 0 ? static_cast<int32_t>(topo.n_expert_used) : static_cast<int32_t>(n_k));
@@ -6584,12 +6647,7 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
             uint64_t exp_sum_batch = 0;
             const int32_t nk_cap = static_cast<int32_t>(n_k);
             for (uint32_t t = 0; t < n_t; ++t) {
-                const float * row = tl_flex_probs.data.data() + static_cast<size_t>(t) * tl_flex_probs.n_exp;
-                float * p_sel = tl_p_sel.data();
-                for (int32_t j = 0; j < nk_cap; ++j) {
-                    const int32_t eid = ids_compact[static_cast<size_t>(t) * n_k + static_cast<size_t>(j)];
-                    p_sel[j] = (eid >= 0 && eid < static_cast<int32_t>(tl_flex_probs.n_exp)) ? row[eid] : 0.0f;
-                }
+                const float * p_sel = tl_orig_w.data() + static_cast<size_t>(t) * n_k;
                 int32_t r = nk_cap;
                 if (is_mtp) {
                     r = k_train;
