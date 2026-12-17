@@ -1075,7 +1075,12 @@ double expert_scheduler::eval_slot_evict_value(uint32_t layer, uint32_t expert, 
         const uint64_t recency = (cur_tok > last) ? (cur_tok - last) : 0;
         p_hit = 1.0 / (1.0 + static_cast<double>(recency));
     }
-    return std::max(1e-6, (p_hit * sole_cost) / dist_denom);
+    // Sharper cyclic-horizon protection (d_mod^0.85) for sole LLC copies plus a
+    // smooth p_stat tie-breaker so large-batch prefill (where p_hit saturates to 1.0)
+    // evicts the coldest expert in the furthest layer rather than low-index hot ones.
+    const double sole_dist_denom = std::pow(static_cast<double>(std::max<uint32_t>(1u, d_mod)), 0.85);
+    const double freq_tie = 1.0 + 0.5 * std::min(p_stat, 1.0);
+    return std::max(1e-6, (p_hit * sole_cost * freq_tie) / sole_dist_denom);
 }
 
 bool expert_scheduler::should_demote_vram_sole(uint32_t layer, uint32_t expert, uint32_t b_eff,
@@ -1316,7 +1321,16 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
             }
         }
         if (allow_demote) {
-            const int32_t dst = alloc_or_evict(v_layer, v_expert, lower_pool);
+            uint32_t v_pos = 0;
+            for (; v_pos < n_g_layers; ++v_pos) if (g_layers[v_pos] == v_layer) break;
+            uint32_t v_d_mod = (v_pos < n_g_layers) ? ((v_pos + n_g_layers - pos) % n_g_layers) : n_g_layers;
+            if (v_d_mod == 0) v_d_mod = n_g_layers;
+            const double v_dist_denom = std::pow(static_cast<double>(v_d_mod), 0.50);
+            const double demote_val = eval_slot_evict_value(v_layer, v_expert, lower_pool, gidx,
+                                                            cur, b_eff, v_dist_denom, v_d_mod,
+                                                            cap_pressure, eff_ram_rep_mult, sole_cost);
+            const int32_t dst = alloc_or_evict(v_layer, v_expert, lower_pool,
+                                               layer, demote_val, 1.0, b_eff);
             if (dst >= 0) {
                 if (submit_move(v_layer, v_expert, pool, static_cast<uint32_t>(victim),
                                 lower_pool, static_cast<uint32_t>(dst))) {
@@ -2683,7 +2697,17 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
     const double t_ssd_raw  = ssd_lat_ema_ns_.load(std::memory_order_relaxed);
     const double t_ssd_ns   = (t_ssd_raw > 0.0) ? t_ssd_raw : 10'000'000.0;
     const uint32_t d_max_cap = std::max<uint32_t>(1u, std::min<uint32_t>(6u, topo_->n_layer / 4u));
-    const uint32_t d_time    = static_cast<uint32_t>(std::ceil(t_ssd_ns / t_layer_ns));
+    const double bw_gbps = ssd_bw_gbps_.load(std::memory_order_relaxed);
+    double t_drain_ns = t_ssd_ns;
+    if (bw_gbps > 0.05 && total_dio_if_pre > 0u) {
+        const uint32_t next_g = group_of((cur_layer + 1u) % topo_->n_layer);
+        const double exp_bytes = (next_g < group_tiers_.size())
+            ? (group_expert_mb(next_g) * 1024.0 * 1024.0)
+            : (2.0 * 1024.0 * 1024.0);
+        const double queue_ns = static_cast<double>(total_dio_if_pre + 1u) * exp_bytes / bw_gbps;
+        t_drain_ns = std::max(t_ssd_ns, queue_ns);
+    }
+    const uint32_t d_time    = static_cast<uint32_t>(std::ceil(t_drain_ns / t_layer_ns));
     const uint32_t D_ssd     = std::max<uint32_t>(1u, std::min<uint32_t>(d_time, d_max_cap));
     ssd_pf_horizon_.store(D_ssd, std::memory_order_relaxed);
 
@@ -2937,7 +2961,7 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
         const uint32_t gidx = group_of(L);
         if (gidx >= group_tiers_.size() || group_tiers_[gidx].empty()) { chain_n = 0; continue; }
         const uint32_t dst_pool = group_tiers_[gidx].back();
-        const double dist_denom = std::pow(static_cast<double>(d), 0.50);
+        const double dist_denom = std::pow(static_cast<double>(d), 0.85);
 
         // Low eviction pressure (free slots available) or low SSD load -> gently lower floor
         const bool has_free = pool_has_free_slot(gidx, dst_pool);
@@ -2945,8 +2969,8 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
         if (has_free && eff_ratio < 1.35) {
             eff_min_prob = std::min(eff_min_prob, 0.15);
         }
-        if (B >= 16 && d == 1) {
-            // Large-batch prefill streams nearly the entire next layer
+        if (B >= 16 && d <= D_ssd) {
+            // Large-batch prefill streams nearly the entire next layer(s) within queue-lag horizon
             eff_min_prob = 0.05;
         }
 
@@ -3020,7 +3044,8 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
             const double p_use = (B == 1) ? std::min(p_tok, 1.0)
                 : (1.0 - std::pow(1.0 - std::min(p_tok, 0.999), static_cast<double>(B)));
             if (p_use < eff_min_prob) continue;
-            const double val = (p_use * sole_cost) / dist_denom;
+            const double freq_tie = 1.0 + 0.5 * std::min(p_tok, 1.0);
+            const double val = (p_use * sole_cost * freq_tie) / dist_denom;
 
             if (n_cands < k_max) {
                 uint32_t pos = n_cands++;
