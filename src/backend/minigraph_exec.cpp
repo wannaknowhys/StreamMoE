@@ -1203,7 +1203,7 @@ static bool router_dump_enabled() {
 // Zero overhead when unset.
 struct flex_route_cfg_t {
     enum mode_t { MODE_NONE = 0, MODE_STATIC, MODE_LAYER, MODE_DYN_REL, MODE_DYN_TOPP };
-    enum norm_t { NORM_EQ4 = 0, NORM_SUM1 };
+    enum norm_t { NORM_EQ4 = 0, NORM_SUM1, NORM_CLIP };
     bool     enabled  = false;
     mode_t   mode     = MODE_NONE;
     norm_t   norm     = NORM_EQ4;
@@ -1240,6 +1240,7 @@ static const flex_route_cfg_t & get_flex_route_cfg() {
             if (key == "norm") {
                 if (val == "sum1") c.norm = flex_route_cfg_t::NORM_SUM1;
                 else if (val == "eq4") c.norm = flex_route_cfg_t::NORM_EQ4;
+                else if (val == "clip") c.norm = flex_route_cfg_t::NORM_CLIP;
             } else if (key == "ktrain") {
                 c.k_train = std::max(1, std::atoi(val.c_str()));
             } else if (key == "mode") {
@@ -1289,7 +1290,7 @@ static const flex_route_cfg_t & get_flex_route_cfg() {
         }
         if (c.enabled) {
             LOG_INFO("stream_moe: flex_route enabled (" << c.raw_spec
-                     << ") norm=" << (c.norm == flex_route_cfg_t::NORM_EQ4 ? "eq4" : "sum1")
+                     << ") norm=" << (c.norm == flex_route_cfg_t::NORM_EQ4 ? "eq4" : (c.norm == flex_route_cfg_t::NORM_SUM1 ? "sum1" : "clip"))
                      << " k_train=" << c.k_train);
             std::atexit([]() {
                 const auto & fc = get_flex_route_cfg();
@@ -6592,6 +6593,9 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
                 float denom = 0.0f;
                 if (is_mtp || fc.norm == flex_route_cfg_t::NORM_SUM1) {
                     for (int32_t j = 0; j < r; ++j) denom += p_sel[j];
+                } else if (fc.norm == flex_route_cfg_t::NORM_CLIP) {
+                    const int32_t d_end = std::max(r, k_train);
+                    for (int32_t j = 0; j < d_end; ++j) denom += p_sel[j];
                 } else {
                     for (int32_t j = 0; j < k_train; ++j) denom += p_sel[j];
                 }
