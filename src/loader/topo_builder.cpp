@@ -32,6 +32,16 @@ std::string topo_kv_str(const gguf_context* ctx, const char* key, const std::str
     return gguf_get_val_str(ctx, id);
 }
 
+float topo_kv_f32(const gguf_context* ctx, const char* key, float def = 1.0f) {
+    const int64_t id = gguf_find_key(ctx, key);
+    if (id < 0) return def;
+    switch (gguf_get_kv_type(ctx, id)) {
+        case GGUF_TYPE_FLOAT32: return gguf_get_val_f32(ctx, id);
+        case GGUF_TYPE_FLOAT64: return static_cast<float>(gguf_get_val_f64(ctx, id));
+        default: return def;
+    }
+}
+
 } // namespace
 
 moe_model_topology_t build_topology(const model_t& m, const std::string& main_gguf_path) {
@@ -66,6 +76,8 @@ moe_model_topology_t build_topology(const model_t& m, const std::string& main_gg
         topo.kv_lora_rank = static_cast<uint32_t>(topo_kv_int(ctx0, (arch + ".attention.kv_lora_rank").c_str(), 0));
         topo.q_lora_rank  = static_cast<uint32_t>(topo_kv_int(ctx0, (arch + ".attention.q_lora_rank").c_str(), 0));
         topo.qk_rope_dim  = static_cast<uint32_t>(topo_kv_int(ctx0, (arch + ".rope.dimension_count").c_str(), 64));
+        const float w_scale = topo_kv_f32(ctx0, (arch + ".expert_weights_scale").c_str(), 1.0f);
+        topo.expert_weights_scale = (w_scale > 0.0f) ? w_scale : 1.0f;
         const uint32_t key_len = static_cast<uint32_t>(topo_kv_int(ctx0, (arch + ".attention.key_length").c_str(), 0));
         if (topo.kv_lora_rank > 0 || (topo.head_count_kv == 1 && key_len == 512) ||
             arch.find("deepseek") != std::string::npos) {

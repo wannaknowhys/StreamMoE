@@ -43,6 +43,7 @@ struct moe_model_topology_t {
     uint32_t                 n_layer = 0;
     uint32_t                 n_expert = 0;
     uint32_t                 n_expert_used = 0;
+    float                    expert_weights_scale = 1.0f;
     bool                     incomplete = false; // v2 chunk (strip files): dense tensors strip-scattered, need takeover
     bool needs_staging() const { return layout != gguf_layout_t::V2_EXPERT_BLOCKS; }
     

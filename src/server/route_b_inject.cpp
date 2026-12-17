@@ -2,6 +2,7 @@
 #include "../../third_party/llama.cpp/src/tsc_timer.h"
 
 #include "backend/moe_backend.h"
+#include "backend/minigraph_exec.h"
 #include "backend/device_iface.h"
 #include "backend/route_b_chain.h"
 #include "backend/scheduler.h"
@@ -485,6 +486,27 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
         std::fprintf(stderr, "route B: setup failed: %s\n", e.what());
         return nullptr;
     }
+}
+
+LLAMA_API bool route_b_flex_kv_override(const char* model_path, llama_model_kv_override* out_override) {
+    if (!model_path || !out_override) return false;
+    for (const auto& p : g_pools) {
+        if (p->model_path != model_path || !p->topo) continue;
+        const auto& topo = *p->topo;
+        if (topo.n_expert == 0 || topo.n_expert_used == 0 || topo.arch_name.empty()) return false;
+        const int32_t k_train = static_cast<int32_t>(topo.n_expert_used);
+        const int32_t k_req = moe_flex_required_k(k_train);
+        if (k_req <= k_train) return false;
+        const int32_t k_clamped = std::min<int32_t>(k_req, static_cast<int32_t>(topo.n_expert));
+        std::memset(out_override, 0, sizeof(*out_override));
+        out_override->tag = LLAMA_KV_OVERRIDE_TYPE_INT;
+        std::snprintf(out_override->key, sizeof(out_override->key), "%s.expert_used_count", topo.arch_name.c_str());
+        out_override->val_i64 = static_cast<int64_t>(k_clamped);
+        std::fprintf(stderr, "route B: flex_route auto-override %s=%d (model k_train=%d)\n",
+                     out_override->key, k_clamped, k_train);
+        return true;
+    }
+    return false;
 }
 
 LLAMA_API bool route_b_fill_dense(const char* tensor_name, ggml_tensor* t) {

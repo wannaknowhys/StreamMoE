@@ -64,4 +64,9 @@ LLAMA_API const char * route_b_kv_device(const char* spec, int il, int n_layer_a
 // call into `buf`. Returns number of bytes written (0 when inactive/no traffic).
 LLAMA_API size_t route_b_format_perf_delta(char* buf, size_t buf_sz);
 
+// If STREAM_MOE_FLEX_ROUTE requires a top-k ceiling higher than the model's
+// native expert_used_count, fill `out_override` with `<arch>.expert_used_count`
+// and return true. Returns false when no override is needed.
+LLAMA_API bool route_b_flex_kv_override(const char* model_path, llama_model_kv_override* out_override);
+
 } // namespace stream_moe

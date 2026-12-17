@@ -26,4 +26,8 @@ enum ggml_status moe_exec_mul_mat_id(
 // Invalidate and free any persistent P3-A decode graphs associated with `chain_key`.
 void moe_exec_invalidate_chain_cache(const void * chain_key);
 
+// Return the maximum top-k ceiling required by STREAM_MOE_FLEX_ROUTE for a
+// model whose native expert_used_count is `model_k_train` (0 when disabled).
+int32_t moe_flex_required_k(int32_t model_k_train);
+
 } // namespace stream_moe

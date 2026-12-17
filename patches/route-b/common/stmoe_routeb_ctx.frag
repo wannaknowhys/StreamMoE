@@ -20,6 +20,23 @@
             }
             params.tensor_buft_overrides.push_back({ nullptr, nullptr }); // terminator
         }
+        llama_model_kv_override flex_kvo{};
+        if (stream_moe::route_b_flex_kv_override(params.model.path.c_str(), &flex_kvo)) {
+            bool already_set = false;
+            for (const auto & kvo : params.kv_overrides) {
+                if (kvo.key[0] == '\0') break;
+                if (std::strcmp(kvo.key, flex_kvo.key) == 0) { already_set = true; break; }
+            }
+            if (!already_set) {
+                if (!params.kv_overrides.empty() && params.kv_overrides.back().key[0] == '\0') {
+                    params.kv_overrides.pop_back();
+                }
+                params.kv_overrides.push_back(flex_kvo);
+                llama_model_kv_override term{};
+                term.key[0] = '\0';
+                params.kv_overrides.push_back(term);
+            }
+        }
 
         mparams.n_gpu_layers = 0;   // dense default CPU; --dense-placement overrides
         if (!params.dense_placement.empty()) {
