@@ -3606,10 +3606,13 @@ bool expert_scheduler::process_borrow_cmd() {
             borrow_res_grants_[r].base_off      = base_off;
             borrow_res_grants_[r].size          = sz;
             borrow_res_grants_[r].subpool_index = static_cast<uint32_t>(cand.sp_idx);
+            borrow_res_grants_[r].group_index   = sp.group;
+            borrow_res_grants_[r].col_index     = static_cast<uint32_t>(best_col);
             total_granted_bytes += sz;
         }
 
         // Commit active_slots clamp so no new alloc/prefetch/warmup enters borrowed tails.
+        borrow_res_summary_                  = borrow_summary_t{};
         uint32_t sp_used = 0;
         for (const auto& cand : cands) {
             if (cand.any_used) {
@@ -3617,9 +3620,18 @@ bool expert_scheduler::process_borrow_cmd() {
                 auto& sp = subpools_[cand.sp_idx];
                 sp.borrowed_slots = cand.evict_slots;
                 sp.active_slots   = sp.n_slots - cand.evict_slots;
+                if (borrow_res_summary_.n_sp_stats < kMaxBorrowSubpoolStats) {
+                    size_t placed = 0;
+                    for (const auto& cc : cand.cols) placed += cc.used_bytes;
+                    auto& st = borrow_res_summary_.sp_stats[borrow_res_summary_.n_sp_stats++];
+                    st.group          = sp.group;
+                    st.borrowed_slots = cand.evict_slots;
+                    st.n_slots        = sp.n_slots;
+                    st.placed_bytes   = placed;
+                    st.slot_cap_bytes = static_cast<size_t>(cand.evict_slots) * sp.expert_size;
+                }
             }
         }
-        borrow_res_summary_                  = borrow_summary_t{};
         borrow_res_summary_.total_bytes      = total_granted_bytes;
         borrow_res_summary_.borrowed_slots   = total_evict;
         borrow_res_summary_.total_pool_slots = total_pool_slots;

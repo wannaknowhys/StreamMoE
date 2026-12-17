@@ -1777,9 +1777,11 @@ static void tmp_dump_chain_struct(const moe_layer_exec_t * ex) {
 struct device_target_t {
     uint32_t               pool = 0;
     ggml_backend_t         be = nullptr;
-    ggml_backend_buffer_t  arena = nullptr;   // chain intermediates + acc_d
-    ggml_backend_buffer_t  stage = nullptr;   // uploaded cur/ids/weights/scale
+    ggml_backend_buffer_t  arena = nullptr;      // chain intermediates (ex.result_bytes)
+    ggml_backend_buffer_t  bump_arena = nullptr; // acc_d + bump temporaries (may alias arena)
+    ggml_backend_buffer_t  stage = nullptr;      // uploaded cur/ids/weights/scale
     uint8_t *              arena_map = nullptr;
+    uint8_t *              bump_arena_map = nullptr;
     uint8_t *              stage_map = nullptr;
     size_t                 arena_base_off = 0; // base offset inside arena buffer (0 or route_b scratch tail)
     size_t                 arena_used = 0;    // bump region (above result_bytes)
@@ -1995,11 +1997,11 @@ struct bucket_build_t {
         // Bump-allocate device temporaries out of the pre-sized grow-only
         // cc.dev->arena (avoids thousands of per-round vkAllocateMemory calls
         // and WDDM VRAM fragmentation). Fall back to owned buffer only on overflow.
-        if (cc.dev && cc.dev->arena) {
+        if (cc.dev && cc.dev->bump_arena) {
             const size_t off = (cc.dev->arena_used + 127u) & ~size_t(127u);
             if (off + nbytes <= cc.dev->arena_size) {
-                t->buffer = cc.dev->arena;
-                t->data   = stmoe_buffer_offset(cc.dev->arena, off);
+                t->buffer = cc.dev->bump_arena;
+                t->data   = stmoe_buffer_offset(cc.dev->bump_arena, off);
                 cc.dev->arena_used = off + nbytes;
                 return;
             }
@@ -2777,6 +2779,7 @@ struct p3a_moe_key_t {
     uint32_t                 n_k              = 0;
     uint32_t                 n_t              = 0;
     ggml_backend_buffer_t    arena            = nullptr;
+    ggml_backend_buffer_t    bump_arena       = nullptr;
     size_t                   arena_base_off   = 0;
     size_t                   acc_off          = 0;
     ggml_backend_buffer_t    stage            = nullptr;
@@ -2790,6 +2793,7 @@ struct p3a_moe_key_t {
                mode == o.mode && pool == o.pool && be == o.be &&
                subpool_dev_buf == o.subpool_dev_buf && sp_stride_slots == o.sp_stride_slots &&
                n_k == o.n_k && n_t == o.n_t && arena == o.arena &&
+               bump_arena == o.bump_arena &&
                arena_base_off == o.arena_base_off && acc_off == o.acc_off &&
                stage == o.stage && moe_out_data == o.moe_out_data && ex == o.ex &&
                direct_out == o.direct_out && moe_out_same_dev == o.moe_out_same_dev;
@@ -4004,18 +4008,28 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
 
         ggml_backend_buffer_t rb_moe_buf = nullptr;
         size_t rb_moe_off = 0, rb_moe_size = 0;
-        const bool has_rb_moe_window = !can_carve_rb && dev_name &&
+        const bool has_rb_moe_base = !can_carve_rb && dev_name &&
             route_b_device_moe_arena_window(dev_name, &rb_moe_buf, &rb_moe_off, &rb_moe_size) &&
             rb_moe_buf != nullptr && dv && ggml_backend_buffer_get_type(rb_moe_buf) == dv->arena_buft;
-        const bool can_use_rb_moe = has_rb_moe_window && rb_moe_size >= moe_arena_bytes;
-        if (has_rb_moe_window && !can_use_rb_moe) {
+        ggml_backend_buffer_t rb_bump_buf = nullptr;
+        size_t rb_bump_off = 0, rb_bump_size = 0;
+        const bool has_rb_moe_bump = !can_carve_rb && dev_name &&
+            route_b_device_moe_bump_window(dev_name, &rb_bump_buf, &rb_bump_off, &rb_bump_size) &&
+            rb_bump_buf != nullptr && dv && ggml_backend_buffer_get_type(rb_bump_buf) == dv->arena_buft;
+
+        const size_t bump_need = acc_reserve + t.pool_bump_bytes;
+        const bool can_use_rb_moe_split = has_rb_moe_bump && rb_bump_size >= bump_need &&
+            (base == 0 || (has_rb_moe_base && rb_moe_size >= base));
+        const bool can_use_rb_moe_unified = !can_use_rb_moe_split && has_rb_moe_base && rb_moe_size >= moe_arena_bytes;
+        if ((has_rb_moe_base || has_rb_moe_bump) && !can_use_rb_moe_split && !can_use_rb_moe_unified) {
             static bool s_logged_moe_short = false;
             if (!s_logged_moe_short) {
                 s_logged_moe_short = true;
                 fprintf(stderr,
-                        "[stream_moe] prefill borrow moe_exec window too small on %s: have %.1f MiB < need %.1f MiB; "
+                        "[stream_moe] prefill borrow moe_exec window too small on %s: base %.1f/%.1f MiB bump %.1f/%.1f MiB; "
                         "falling back to dv->arena\n",
-                        dev_name, rb_moe_size / (1024.0 * 1024.0), moe_arena_bytes / (1024.0 * 1024.0));
+                        dev_name, rb_moe_size / (1024.0 * 1024.0), base / (1024.0 * 1024.0),
+                        rb_bump_size / (1024.0 * 1024.0), bump_need / (1024.0 * 1024.0));
             }
         }
 
@@ -4026,33 +4040,52 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             }
             const size_t safe_tail_off = rb_off_scratch + base;
             t.arena          = rb_buf;
+            t.bump_arena     = rb_buf;
             t.arena_base_off = safe_tail_off;
             t.acc_off        = safe_tail_off + base;
             t.arena_used     = safe_tail_off + base + acc_reserve;
             t.arena_size     = rb_off_scratch + rb_scratch_size;
             t.arena_map      = static_cast<uint8_t *>(stmoe_dev_buffer_host_ptr(rb_buf));
-        } else if (can_use_rb_moe) {
+            t.bump_arena_map = t.arena_map;
+        } else if (can_use_rb_moe_split) {
+            if (!stream_moe_backend_device_ensure(t.pool, 0, stage_est)) {
+                LOG_ERROR("stream_moe: device stage alloc failed pool " << t.pool);
+                return GGML_STATUS_FAILED;
+            }
+            t.arena          = (base > 0) ? rb_moe_buf : rb_bump_buf;
+            t.bump_arena     = rb_bump_buf;
+            t.arena_base_off = (base > 0) ? rb_moe_off : rb_bump_off;
+            t.acc_off        = rb_bump_off;
+            t.arena_used     = rb_bump_off + acc_reserve;
+            t.arena_size     = rb_bump_off + rb_bump_size;
+            t.arena_map      = static_cast<uint8_t *>(stmoe_dev_buffer_host_ptr(t.arena));
+            t.bump_arena_map = static_cast<uint8_t *>(stmoe_dev_buffer_host_ptr(rb_bump_buf));
+        } else if (can_use_rb_moe_unified) {
             if (!stream_moe_backend_device_ensure(t.pool, 0, stage_est)) {
                 LOG_ERROR("stream_moe: device stage alloc failed pool " << t.pool);
                 return GGML_STATUS_FAILED;
             }
             t.arena          = rb_moe_buf;
+            t.bump_arena     = rb_moe_buf;
             t.arena_base_off = rb_moe_off;
             t.acc_off        = rb_moe_off + base;
             t.arena_used     = rb_moe_off + base + acc_reserve;
             t.arena_size     = rb_moe_off + rb_moe_size;
             t.arena_map      = static_cast<uint8_t *>(stmoe_dev_buffer_host_ptr(rb_moe_buf));
+            t.bump_arena_map = t.arena_map;
         } else {
             if (!stream_moe_backend_device_ensure(t.pool, moe_arena_bytes, stage_est)) {
                 LOG_ERROR("stream_moe: device arena/stage alloc failed pool " << t.pool);
                 return GGML_STATUS_FAILED;
             }
             t.arena          = dv->arena;
+            t.bump_arena     = dv->arena;
             t.arena_base_off = 0;
             t.acc_off        = base;
             t.arena_used     = base + acc_reserve;
             t.arena_size     = dv->arena ? ggml_backend_buffer_get_size(dv->arena) : 0;
             t.arena_map      = dv->arena_map;
+            t.bump_arena_map = dv->arena_map;
         }
         t.stage      = dv->stage;
         t.stage_map  = dv->stage_map;
@@ -4083,16 +4116,16 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 t.acc_buf  = moe_out->buffer;
                 t.acc_data = moe_out->data;
             } else {
-                t.acc_buf  = t.arena;
-                t.acc_data = stmoe_buffer_offset(t.arena, t.acc_off);
+                t.acc_buf  = t.bump_arena;
+                t.acc_data = stmoe_buffer_offset(t.bump_arena, t.acc_off);
             }
             if (!p3a_will_run) {
                 t.acc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_out, n_t);
                 t.acc->nb[0] = 4; t.acc->nb[1] = (size_t) d_out * 4;
                 t.acc->buffer = t.acc_buf;
                 t.acc->data   = t.acc_data;
-                if (t.arena_map && t.acc_buf == t.arena) {
-                    std::memset(t.arena_map + t.acc_off, 0, acc_bytes);
+                if (t.bump_arena_map && t.acc_buf == t.bump_arena) {
+                    std::memset(t.bump_arena_map + t.acc_off, 0, acc_bytes);
                 } else if (acc_bytes <= 256u * 1024u && t.be && t.acc_buf &&
                            ggml_backend_buffer_get_type(t.acc_buf) == ggml_backend_get_default_buffer_type(t.be)) {
                     const void * zptr = g_pinned_zero.get(ggml_backend_get_device(t.be), acc_bytes);
@@ -4267,6 +4300,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         mkey.n_k              = n_k;
         mkey.n_t              = n_t;
         mkey.arena            = t.arena;
+        mkey.bump_arena       = t.bump_arena;
         mkey.arena_base_off   = t.arena_base_off;
         mkey.acc_off          = t.acc_off;
         mkey.stage            = t.stage;
@@ -4911,8 +4945,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     acc_shell.data   = t.acc_data;
                     ggml_tensor * acc_ptr = t.acc ? t.acc : &acc_shell;
                     if (moe_out_host) {
-                        if (t.arena_map && t.acc_buf == t.arena && acc_bytes <= 65536) {
-                            ggml_backend_tensor_set(moe_out, t.arena_map + t.acc_off, 0, acc_bytes);
+                        if (t.bump_arena_map && t.acc_buf == t.bump_arena && acc_bytes <= 65536) {
+                            ggml_backend_tensor_set(moe_out, t.bump_arena_map + t.acc_off, 0, acc_bytes);
                         } else {
                             ggml_backend_tensor_get(acc_ptr, moe_out->data, 0, acc_bytes);
                         }
@@ -5081,8 +5115,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 }
             } else {
                 dev_accs[di].assign(acc_sz, 0.0f);
-                if (t.arena_map && t.acc_buf == t.arena && acc_bytes <= 65536) {
-                    std::memcpy(dev_accs[di].data(), t.arena_map + t.acc_off, acc_bytes);
+                if (t.bump_arena_map && t.acc_buf == t.bump_arena && acc_bytes <= 65536) {
+                    std::memcpy(dev_accs[di].data(), t.bump_arena_map + t.acc_off, acc_bytes);
                 } else if (t.acc_data) {
                     ggml_tensor acc_shell{};
                     acc_shell.type   = GGML_TYPE_F32;

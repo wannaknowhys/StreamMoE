@@ -260,13 +260,23 @@ public:
     // Multi-subpool prefill arena tail-slot borrowing (control-plane synchronized).
     // Route-B calls borrow_device_regions() for large prefill ubatches (n_tok > resident_ub)
     // and release_device_regions() when returning to decode or shrinking.
-    static constexpr size_t kBorrowRegionCount = 6; // carry1, carryN, sync, scratch, xfer, moe_exec
+    static constexpr size_t kBorrowRegionCount = 7; // carry1, carryN, sync, scratch, xfer, moe_base, moe_bump
+    static constexpr size_t kMaxBorrowSubpoolStats = 16;
     struct borrowed_region_grant_t {
         void*    dev_buf       = nullptr; // ggml_backend_buffer_t of the owning subpool
         uint8_t* base_ptr      = nullptr; // exact device address (sp.base + base_off)
         size_t   base_off      = 0;       // byte offset inside dev_buf
         size_t   size          = 0;       // granted byte size (4096-aligned)
         uint32_t subpool_index = UINT32_MAX;
+        uint32_t group_index   = UINT32_MAX;
+        uint32_t col_index     = 0;
+    };
+    struct subpool_borrow_stat_t {
+        uint32_t group          = 0;
+        uint32_t borrowed_slots = 0;
+        uint32_t n_slots        = 0;
+        size_t   placed_bytes   = 0;
+        size_t   slot_cap_bytes = 0;
     };
     struct borrow_summary_t {
         size_t   total_bytes      = 0;
@@ -276,6 +286,8 @@ public:
         uint32_t d2d_compacted    = 0;
         uint32_t d2h_demoted      = 0;
         uint32_t direct_dropped   = 0;
+        subpool_borrow_stat_t sp_stats[kMaxBorrowSubpoolStats]{};
+        uint32_t n_sp_stats       = 0;
     };
     bool borrow_device_regions(const char* dev_name,
                                const size_t region_sizes[kBorrowRegionCount],

@@ -127,6 +127,13 @@ bool route_b_device_moe_arena_window(const char * dev_name,
                                      size_t * out_off,
                                      size_t * out_size);
 
+// Return the active chain's prefill-borrowed MoE bump/accumulator window
+// [off, off + size) on device `dev_name` (when split from moe_base).
+bool route_b_device_moe_bump_window(const char * dev_name,
+                                    ggml_backend_buffer_t * out_buf,
+                                    size_t * out_off,
+                                    size_t * out_size);
+
 // Debug: monotonic build counter (incremented by layout_arena per graph build),
 // so per-build dumps can be told apart.
 int route_b_build_id();
