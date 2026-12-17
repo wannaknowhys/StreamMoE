@@ -1112,11 +1112,17 @@ bool expert_scheduler::should_demote_vram_sole(uint32_t layer, uint32_t expert, 
             return false;
         }
     }
+    // When capacity pressure is low (RAM has headroom / full group fits in VRAM+RAM),
+    // demoting a VRAM sole copy to RAM incurs zero eviction harm and avoids repeated
+    // SSD reloads across future batches, so do not discount SSD penalty by prefetch eta.
+    if (cap_pressure < 0.20) {
+        return true;
+    }
     // Expected net SSD miss penalty (accounting for async prefetch hiding eta(b))
     // vs synchronous blocking D2H cost (normalized by t_dma via sole_cost = t_ssd / t_dma).
     const double eta = (b <= 4u)
         ? 0.0
-        : std::min(0.8, std::max(0.0, (std::log2(static_cast<double>(b)) - 2.0) / 9.0 * 0.8));
+        : std::min(0.5, std::max(0.0, (std::log2(static_cast<double>(b)) - 2.0) / 9.0 * 0.5));
     return (p_hit * (1.0 - eta) * sole_cost) > 1.0;
 }
 
@@ -2670,9 +2676,9 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
 
     const uint32_t B = std::max<uint32_t>(1u, n_t);
     const uint32_t total_dio_if_pre = dio_in_flight_.load(std::memory_order_relaxed);
-    const uint32_t pf_cap_base = ssd_pf_cap_.load(std::memory_order_relaxed);
-    const uint32_t prefill_cap_max = std::max<uint32_t>(32u, std::min<uint32_t>(64u, max_in_flight_ / 4u));
-    const uint32_t pf_cap = (B >= 16) ? std::max<uint32_t>(pf_cap_base, prefill_cap_max) : pf_cap_base;
+    // Obey the BBR-adapted ssd_pf_cap_ for both decode and prefill so speculative
+    // prefetch does not saturate DRAM-less NVMe queues and HoL-block demand misses.
+    const uint32_t pf_cap = ssd_pf_cap_.load(std::memory_order_relaxed);
     const double t_layer_ns = std::max(100'000.0, estimate_layer_ns(B));
     const double t_ssd_raw  = ssd_lat_ema_ns_.load(std::memory_order_relaxed);
     const double t_ssd_ns   = (t_ssd_raw > 0.0) ? t_ssd_raw : 10'000'000.0;
@@ -3204,8 +3210,7 @@ void expert_scheduler::refill_prefetch() {
     if (last_pf_nt_ < 16) return; // continuous streaming refill is for compute-bound prefill layers
     if (!prefetch_enabled_.load(std::memory_order_relaxed)) return;
     if (active_present_ && active_has_unsubmitted_absent() && active_waiting_for_dma()) return;
-    const uint32_t prefill_cap_max = std::max<uint32_t>(32u, std::min<uint32_t>(64u, max_in_flight_ / 4u));
-    const uint32_t eff_cap = std::max<uint32_t>(ssd_pf_cap_.load(std::memory_order_relaxed), prefill_cap_max);
+    const uint32_t eff_cap = ssd_pf_cap_.load(std::memory_order_relaxed);
     const bool ssd_has_room = (dio_prefetch_in_flight_ < (eff_cap * 3u) / 4u);
     const bool dma_has_room = !active_waiting_for_dma() &&
         (moves_in_flight_.load(std::memory_order_relaxed) < std::max<uint32_t>(2u, bbr_state_[1].max_if / 2u));
