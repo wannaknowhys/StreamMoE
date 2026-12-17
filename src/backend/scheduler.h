@@ -206,7 +206,8 @@ public:
     void refill_prefetch();
     bool refill_warmup();
     bool has_warmup_pending() const {
-        return !warmup_done_ && warmup_enabled_.load(std::memory_order_relaxed) &&
+        return (!warmup_done_ || !warmup_vram_done_) &&
+               warmup_enabled_.load(std::memory_order_relaxed) &&
                warmup_armed_.load(std::memory_order_acquire);
     }
     void update_alpha();
@@ -869,9 +870,13 @@ private:
     std::vector<warmup_item_t> warmup_queue_;
     size_t                     warmup_cursor_      = 0;
     uint32_t                   warmup_in_flight_   = 0;
-    uint32_t                   warmup_loaded_      = 0;
-    uint64_t                   warmup_start_tsc_   = 0;
-    uint64_t                   last_infer_tsc_     = 0;
+    uint32_t                   warmup_loaded_         = 0;
+    uint64_t                   warmup_start_tsc_      = 0;
+    bool                       warmup_vram_done_      = false;
+    size_t                     warmup_vram_cursor_    = 0;
+    uint32_t                   warmup_vram_promoted_  = 0;
+    uint64_t                   warmup_vram_start_tsc_ = 0;
+    uint64_t                   last_infer_tsc_        = 0;
     std::atomic<double>     ssd_lat_base_ns_{0.0};
     std::atomic<double>     ssd_lat_ema_ns_{0.0};
     std::atomic<double>     dma_lat_ema_ns_{0.0};

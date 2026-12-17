@@ -877,6 +877,14 @@ void expert_scheduler::stop() {
         move_thread_ = std::thread();   // reset so start() can relaunch
     }
     drain_telemetry();
+    std::fprintf(stderr,
+                 "[stream_moe] scheduler summary: lookups=%llu hits=%llu demand_ssd_misses=%llu prefetch_issued=%llu vram_direct_drops=%llu warmup_ram=%u warmup_vram=%u\n",
+                 static_cast<unsigned long long>(n_lookups_.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(n_hits_.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(n_misses_.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(n_prefetch_issued_.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(n_vram_direct_drops_.load(std::memory_order_relaxed)),
+                 warmup_loaded_, warmup_vram_promoted_);
     stats_.flush();
     hw_profile_store::instance().flush();
 }
@@ -1821,7 +1829,7 @@ void expert_scheduler::drain_completions(aio_req_t** done, uint32_t n) {
                 if (!t->failed) ++warmup_loaded_;
                 if (warmup_done_ && warmup_in_flight_ == 0 && warmup_start_tsc_ > 0) {
                     const double sec = static_cast<double>(tsc_delta_ns(tsc_now() - warmup_start_tsc_)) / 1e9;
-                    std::fprintf(stderr, "[warmup] complete: loaded %u experts in %.2fs\n", warmup_loaded_, sec);
+                    std::fprintf(stderr, "[warmup] complete: loaded %u experts in %.2fs (misses_so_far=%llu)\n", warmup_loaded_, sec, static_cast<unsigned long long>(n_misses_.load(std::memory_order_relaxed))); std::fflush(stderr);
                     warmup_start_tsc_ = 0;
                 }
             } else if (!t->failed && t->dio_tsc > t->req_tsc) {
@@ -3107,6 +3115,7 @@ void expert_scheduler::init_warmup_queue() {
     warmup_initialized_ = true;
     if (!warmup_enabled_.load(std::memory_order_relaxed) || !topo_ || !dir_) {
         warmup_done_ = true;
+        warmup_vram_done_ = true;
         return;
     }
     struct scored_t {
@@ -3123,11 +3132,12 @@ void expert_scheduler::init_warmup_queue() {
         const uint32_t dst_pool = group_tiers_[gidx].back();
         for (uint32_t e = 0; e < topo_->n_expert; ++e) {
             const uint64_t cnt = stats_.get_global_count(l, e);
-            if (cnt > 0) cands.push_back({ cnt, l, e, dst_pool });
+            cands.push_back({ cnt, l, e, dst_pool });
         }
     }
     if (cands.empty()) {
         warmup_done_ = true;
+        warmup_vram_done_ = true;
         return;
     }
     std::sort(cands.begin(), cands.end(), [](const scored_t& a, const scored_t& b) {
@@ -3153,17 +3163,22 @@ void expert_scheduler::arm_warmup() {
 }
 
 bool expert_scheduler::refill_warmup() {
-    if (warmup_done_ || !warmup_armed_.load(std::memory_order_acquire)) return false;
+    if ((warmup_done_ && warmup_vram_done_) || !warmup_armed_.load(std::memory_order_acquire)) return false;
     if (!warmup_initialized_) {
         init_warmup_queue();
-        if (warmup_done_) return false;
+        if (warmup_done_ && warmup_vram_done_) return false;
     }
     if (!warmup_enabled_.load(std::memory_order_relaxed)) {
         warmup_done_ = true;
+        warmup_vram_done_ = true;
         return false;
     }
-    // Pause immediately when real inference is active or recently active (1s cooldown)
-    if (active_present_ || has_active_work()) {
+    // Pause immediately when real inference is active or recently active (1s cooldown).
+    // Phase-2 VRAM warmup drives moves_in_flight_ itself, so only check moves_in_flight_
+    // during Phase-1 (SSD->RAM).
+    const bool infer_busy = active_present_ || !htod_pending_.empty() || has_pending_borrow() ||
+                            (!warmup_done_ && moves_in_flight_.load(std::memory_order_relaxed) > 0);
+    if (infer_busy) {
         last_infer_tsc_ = tsc_now();
         return false;
     }
@@ -3171,6 +3186,64 @@ bool expert_scheduler::refill_warmup() {
     if (last_infer_tsc_ > 0 && now >= last_infer_tsc_ &&
         tsc_delta_ns(now - last_infer_tsc_) < 1'000'000'000ULL) {
         return false;
+    }
+    if (warmup_done_) {
+        if (warmup_vram_done_ || warmup_in_flight_ > 0) return false;
+        if (warmup_vram_start_tsc_ == 0) warmup_vram_start_tsc_ = tsc_now();
+        static constexpr uint32_t VRAM_WARM_IF = 8u;
+        if (moves_in_flight_.load(std::memory_order_relaxed) >= VRAM_WARM_IF) return true;
+        bool submitted = false;
+        while (warmup_vram_cursor_ < warmup_queue_.size() &&
+               moves_in_flight_.load(std::memory_order_relaxed) < VRAM_WARM_IF) {
+            const warmup_item_t& item = warmup_queue_[warmup_vram_cursor_++];
+            const uint32_t gidx = group_of(item.layer);
+            if (gidx >= group_tiers_.size() || group_tiers_[gidx].size() < 2) continue;
+            const uint32_t vram_pool = group_tiers_[gidx][0];
+            if (dir_->state(item.layer, item.expert, vram_pool) != EXPERT_ABSENT) continue;
+            const uint32_t src_slot = dir_->find(item.layer, item.expert, item.pool);
+            if (src_slot == SLOT_UNASSIGNED) continue;
+            const int32_t dst_slot = alloc_free_slot_only(item.layer, item.expert, vram_pool);
+            if (dst_slot < 0) {
+                bool any_vram_free = false;
+                for (uint32_t g = 0; g < group_tiers_.size(); ++g) {
+                    if (group_tiers_[g].size() >= 2 && pool_has_free_slot(g, group_tiers_[g][0])) {
+                        any_vram_free = true;
+                        break;
+                    }
+                }
+                if (!any_vram_free) {
+                    warmup_vram_done_ = true;
+                    const double sec = static_cast<double>(tsc_delta_ns(tsc_now() - warmup_vram_start_tsc_)) / 1e9;
+                    std::fprintf(stderr, "[warmup] VRAM complete: promoted %u experts in %.2fs (misses_so_far=%llu)\n",
+                                 warmup_vram_promoted_, sec,
+                                 static_cast<unsigned long long>(n_misses_.load(std::memory_order_relaxed)));
+                    std::fflush(stderr);
+                    break;
+                }
+                continue;
+            }
+            if (submit_move(item.layer, item.expert, item.pool, src_slot,
+                            vram_pool, static_cast<uint32_t>(dst_slot),
+                            /*keep_src=*/true, /*high_priority=*/false)) {
+                dir_->transition(item.layer, item.expert, vram_pool, EXPERT_MOVING_IN,
+                                 static_cast<uint32_t>(dst_slot));
+                ++warmup_vram_promoted_;
+                submitted = true;
+            } else {
+                dir_->transition(item.layer, item.expert, vram_pool, EXPERT_ABSENT, SLOT_UNASSIGNED);
+                slots_[dst_slot].release_to_empty();
+                break;
+            }
+        }
+        if (!warmup_vram_done_ && warmup_vram_cursor_ >= warmup_queue_.size()) {
+            warmup_vram_done_ = true;
+            const double sec = static_cast<double>(tsc_delta_ns(tsc_now() - warmup_vram_start_tsc_)) / 1e9;
+            std::fprintf(stderr, "[warmup] VRAM complete: promoted %u experts in %.2fs (misses_so_far=%llu)\n",
+                         warmup_vram_promoted_, sec,
+                         static_cast<unsigned long long>(n_misses_.load(std::memory_order_relaxed)));
+            std::fflush(stderr);
+        }
+        return submitted;
     }
     const uint32_t wave_cap = std::max<uint32_t>(4u, std::min<uint32_t>(12u, max_in_flight_ / 4u));
     if (warmup_in_flight_ >= wave_cap || load_free_.size() <= 16) return false;
@@ -3182,14 +3255,7 @@ bool expert_scheduler::refill_warmup() {
         const warmup_item_t& item = warmup_queue_[warmup_cursor_++];
         const uint32_t gidx = group_of(item.layer);
         if (gidx >= group_tiers_.size()) continue;
-        bool already = false;
-        for (uint32_t tp : group_tiers_[gidx]) {
-            if (dir_->state(item.layer, item.expert, tp) != EXPERT_ABSENT) {
-                already = true;
-                break;
-            }
-        }
-        if (already) continue;
+        if (dir_->state(item.layer, item.expert, item.pool) != EXPERT_ABSENT) continue;
         const int32_t slot = alloc_free_slot_only(item.layer, item.expert, item.pool);
         if (slot < 0) {
             // Check whether any group still has a free slot in its LLC pool
@@ -3204,7 +3270,7 @@ bool expert_scheduler::refill_warmup() {
                 warmup_done_ = true;
                 if (warmup_in_flight_ == 0 && warmup_start_tsc_ > 0) {
                     const double sec = static_cast<double>(tsc_delta_ns(tsc_now() - warmup_start_tsc_)) / 1e9;
-                    std::fprintf(stderr, "[warmup] complete: loaded %u experts in %.2fs\n", warmup_loaded_, sec);
+                    std::fprintf(stderr, "[warmup] complete: loaded %u experts in %.2fs (misses_so_far=%llu)\n", warmup_loaded_, sec, static_cast<unsigned long long>(n_misses_.load(std::memory_order_relaxed))); std::fflush(stderr);
                     warmup_start_tsc_ = 0;
                 }
                 break;
@@ -3224,7 +3290,7 @@ bool expert_scheduler::refill_warmup() {
         warmup_done_ = true;
         if (warmup_in_flight_ == 0 && warmup_start_tsc_ > 0) {
             const double sec = static_cast<double>(tsc_delta_ns(tsc_now() - warmup_start_tsc_)) / 1e9;
-            std::fprintf(stderr, "[warmup] complete: loaded %u experts in %.2fs\n", warmup_loaded_, sec);
+            std::fprintf(stderr, "[warmup] complete: loaded %u experts in %.2fs (misses_so_far=%llu)\n", warmup_loaded_, sec, static_cast<unsigned long long>(n_misses_.load(std::memory_order_relaxed))); std::fflush(stderr);
             warmup_start_tsc_ = 0;
         }
     }
