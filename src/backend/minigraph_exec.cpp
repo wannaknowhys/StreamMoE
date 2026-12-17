@@ -3385,8 +3385,28 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     const bool scratch_force_cpu_dev  = false;
     const bool scratch_test_split_env = false;
 #endif
+    struct scratch_wave_h2d_t {
+        ggml_tensor     dst_slice;
+        const uint8_t * src_ptr = nullptr;
+        size_t          nbytes  = 0;
+    };
+    struct scratch_extra_wave_t {
+        uint32_t                        bucket_id = 0;
+        ggml_cgraph *                   gf        = nullptr;
+        std::vector<scratch_wave_h2d_t> h2d_ops;
+    };
+    static thread_local std::vector<scratch_extra_wave_t> tl_extra_waves;
+    tl_extra_waves.clear();
+    uint32_t scratch_target_pool = 0;
+    static const uint32_t kPrefillScratchMaxWaves = []() -> uint32_t {
+        const char * env = std::getenv("STREAM_MOE_PREFILL_SCRATCH_WAVES");
+        if (!env || !*env) return 8u;
+        const int v = std::atoi(env);
+        if (v <= 0) return 0u;
+        return static_cast<uint32_t>(std::min(v, 16));
+    }();
     const bool is_decode_scratch  = (n_t <= 8u);
-    const bool is_prefill_scratch = (n_t >= 16u);
+    const bool is_prefill_scratch = (n_t >= 16u) && (kPrefillScratchMaxWaves > 0u);
     if ((is_decode_scratch || is_prefill_scratch) && !scratch_force_cpu_dev && !scratch_test_split_env) {
         int32_t target_bid = -1;
         uint32_t target_pool = 0;
@@ -3452,43 +3472,50 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                                 static_cast<uint32_t>(tl_ram_misses.size()), avg_tok_per_miss);
                         }
                     } else if (is_prefill_scratch) {
-                        // Phase 3: offload heaviest overload RAM experts into tail scratch slots
-                        // up to the compute-balanced GPU share r*_gpu(B), trimming CPU tail bubbles.
-                        double w_gpu = 0.0;
-                        uint32_t n_active_exp = 0u;
+                        // Phase 3b: multi-wave min-max equilibrium offload. Pick heaviest overload RAM
+                        // experts (up to kPrefillScratchMaxWaves * n_scratch) while each expert is
+                        // individually faster via H2D+GPU than CPU and reduces max(T_gpu, T_cpu).
+                        double t_gpu_tot_ns = 0.0;
+                        double t_cpu_tot_ns = 0.0;
+                        bool costs_ok = true;
                         for (uint32_t e = 0; e < n_expert; ++e) {
                             if (tl_exp_tok_hits[e] == 0) continue;
-                            ++n_active_exp;
+                            double d_dma = 0.0, d_dev = 0.0, d_cpu = 0.0;
+                            if (!sched.predict_prefill_scratch_costs_ns(
+                                    target_pool, static_cast<uint32_t>(layer),
+                                    static_cast<double>(tl_exp_tok_hits[e]), d_dma, d_dev, d_cpu)) {
+                                costs_ok = false; break;
+                            }
                             if (expert_pool[e] == static_cast<int32_t>(target_pool)) {
-                                w_gpu += static_cast<double>(tl_exp_tok_hits[e]);
+                                t_gpu_tot_ns += d_dev;
+                            } else if (expert_pool[e] == 0) {
+                                t_cpu_tot_ns += d_cpu;
                             }
                         }
-                        const double w_tot = w_gpu + total_miss_hits;
-                        if (w_tot > 0.0 && n_active_exp > 0u) {
-                            const double avg_tok_all = w_tot / static_cast<double>(n_active_exp);
-                            const double r_star = sched.optimal_dev_work_share(
-                                target_pool, static_cast<uint32_t>(layer), avg_tok_all, n_active_exp);
-                            const double w_gap = r_star * w_tot - w_gpu;
-                            if (w_gap > 0.0) {
-                                std::sort(tl_ram_misses.begin(), tl_ram_misses.end(),
-                                          [](const scratch_miss_t & a, const scratch_miss_t & b) {
-                                              return a.tok_hits > b.tok_hits;
-                                          });
-                                size_t selected = 0;
-                                double picked_hits = 0.0;
-                                const size_t max_k = std::min<size_t>(tl_ram_misses.size(), target_sp->n_scratch);
-                                for (size_t j = 0; j < max_k && picked_hits < w_gap; ++j) {
-                                    if (!sched.should_offload_prefill_scratch_expert(
-                                            target_pool, static_cast<uint32_t>(layer),
-                                            static_cast<double>(tl_ram_misses[j].tok_hits))) {
-                                        break;
-                                    }
-                                    picked_hits += static_cast<double>(tl_ram_misses[j].tok_hits);
-                                    ++selected;
+                        if (costs_ok && t_cpu_tot_ns > t_gpu_tot_ns) {
+                            std::sort(tl_ram_misses.begin(), tl_ram_misses.end(),
+                                      [](const scratch_miss_t & a, const scratch_miss_t & b) {
+                                          return a.tok_hits > b.tok_hits;
+                                      });
+                            const size_t max_k = std::min<size_t>(
+                                tl_ram_misses.size(),
+                                static_cast<size_t>(kPrefillScratchMaxWaves) * static_cast<size_t>(target_sp->n_scratch));
+                            size_t selected = 0;
+                            for (size_t j = 0; j < max_k; ++j) {
+                                double d_dma = 0.0, d_dev = 0.0, d_cpu = 0.0;
+                                if (!sched.predict_prefill_scratch_costs_ns(
+                                        target_pool, static_cast<uint32_t>(layer),
+                                        static_cast<double>(tl_ram_misses[j].tok_hits), d_dma, d_dev, d_cpu)) {
+                                    break;
                                 }
-                                tl_ram_misses.resize(selected);
-                                scratch_eligible = (selected > 0);
+                                if (d_dev >= d_cpu || (d_dma + d_dev) >= d_cpu) break;
+                                if (t_gpu_tot_ns + d_dma + d_dev >= t_cpu_tot_ns) break;
+                                t_gpu_tot_ns += (d_dma + d_dev);
+                                t_cpu_tot_ns -= d_cpu;
+                                ++selected;
                             }
+                            tl_ram_misses.resize(selected);
+                            scratch_eligible = (selected > 0);
                         }
                     }
                 }
@@ -3502,8 +3529,10 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                         scratch_guard.synced = false;
                         use_scratch_dma      = true;
                         scratch_target_sp    = target_sp;
+                        scratch_target_pool  = target_pool;
                         tl_scratch_local_slot.assign(n_expert, -1);
 
+                        const uint32_t n_scratch_cap = target_sp->n_scratch;
                         size_t total_scratch_bytes = 0;
                         for (size_t ci = 0; ci < target_sp->cols.size(); ++ci) {
                             total_scratch_bytes += target_sp->cols[ci].stride;
@@ -3517,10 +3546,23 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
 
                         for (size_t j = 0; j < tl_ram_misses.size(); ++j) {
                             const auto & m = tl_ram_misses[j];
-                            const uint32_t local_slot = target_sp->n_slots + static_cast<uint32_t>(j);
+                            const uint32_t wave_idx     = static_cast<uint32_t>(j / n_scratch_cap);
+                            const uint32_t slot_in_wave = static_cast<uint32_t>(j % n_scratch_cap);
+                            const uint32_t local_slot   = target_sp->n_slots + slot_in_wave;
                             tl_scratch_local_slot[m.expert] = static_cast<int32_t>(local_slot);
                             expert_pool[m.expert]   = static_cast<int32_t>(target_pool);
-                            expert_bucket[m.expert] = target_bid;
+                            if (wave_idx == 0u) {
+                                expert_bucket[m.expert] = target_bid;
+                            } else {
+                                const size_t ew_idx = static_cast<size_t>(wave_idx - 1u);
+                                while (tl_extra_waves.size() <= ew_idx) {
+                                    scratch_extra_wave_t ew{};
+                                    ew.bucket_id = static_cast<uint32_t>(buckets.size());
+                                    buckets.push_back({ target_pool, target_sp });
+                                    tl_extra_waves.push_back(std::move(ew));
+                                }
+                                expert_bucket[m.expert] = static_cast<int32_t>(tl_extra_waves[ew_idx].bucket_id);
+                            }
                             for (size_t ci = 0; ci < target_sp->cols.size(); ++ci) {
                                 const auto & dst_col = target_sp->cols[ci];
                                 const auto & src_col = m.ram_sp->cols[ci];
@@ -3538,13 +3580,18 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                                 dst_slice.nb[3]  = dst_col.stride;
                                 dst_slice.buffer = dst_buf;
                                 dst_slice.data   = stmoe_buffer_offset(dst_buf, dst_off);
+                                const uint8_t * dma_src = src_ptr;
                                 if (p_scratch_stage != nullptr) {
                                     uint8_t * stage_dst = p_scratch_stage + stage_off;
                                     std::memcpy(stage_dst, src_ptr, dst_col.stride);
-                                    ggml_backend_tensor_set_async(target_dv->be, &dst_slice, stage_dst, 0, dst_col.stride);
+                                    dma_src = stage_dst;
                                     stage_off += dst_col.stride;
+                                }
+                                if (wave_idx == 0u) {
+                                    ggml_backend_tensor_set_async(target_dv->be, &dst_slice, dma_src, 0, dst_col.stride);
                                 } else {
-                                    ggml_backend_tensor_set_async(target_dv->be, &dst_slice, src_ptr, 0, dst_col.stride);
+                                    tl_extra_waves[static_cast<size_t>(wave_idx - 1u)].h2d_ops.push_back(
+                                        { dst_slice, dma_src, dst_col.stride });
                                 }
                             }
                         }
@@ -3704,6 +3751,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     //   direct C++ scatter-add into acc_d).
     static thread_local std::vector<uint8_t>       tl_round_is_coalesced;
     static thread_local std::vector<uint8_t>       tl_round_is_flat_cpu;
+    static thread_local std::vector<uint32_t>      tl_round_wave_idx;
     static thread_local std::vector<int32_t>       tl_coal_ids;
     static thread_local std::vector<mix_scatter_t> tl_coal_scatter;
     static thread_local std::vector<mix_round_t>   tl_coal_rounds;
@@ -3871,6 +3919,20 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             sc.plan_scatter.swap(coal_scatter);
             sc.plan_rounds.swap(coal_rounds);
         }
+        // Tag each round with its Phase 3b wave index (0 = main graph, 1+ = extra wave)
+        // before remapping virtual bucket ids back to physical pool ids.
+        tl_round_wave_idx.assign(sc.plan_rounds.size(), 0u);
+        if (!tl_extra_waves.empty()) {
+            for (size_t ri = 0; ri < sc.plan_rounds.size(); ++ri) {
+                const uint32_t bid = sc.plan_rounds[ri].pool;
+                for (size_t wi = 0; wi < tl_extra_waves.size(); ++wi) {
+                    if (bid == tl_extra_waves[wi].bucket_id) {
+                        tl_round_wave_idx[ri] = static_cast<uint32_t>(wi + 1u);
+                        break;
+                    }
+                }
+            }
+        }
         // Remap virtual (pool, subpool) bucket ids back to physical pool ids now
         // that per-bucket round coalescing is complete.
         for (auto & r : sc.plan_rounds) {
@@ -3959,6 +4021,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         sc.leaf_host.resize(ext_ref * 2 + 64);
     }
     auto align128 = [](size_t x) { return (x + 127u) & ~size_t(127u); };
+    size_t extra_wave_max_bump = 0;
     for (uint32_t ri = 0; ri < n_rounds; ++ri) {
         const mix_round_t & r = rounds[ri];
         if (r.width == 0 || r.n_active == 0) continue;
@@ -3977,7 +4040,17 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         b += align128((size_t) d_out * n_t * sizeof(float))                  // old_rows scatter
            + align128((size_t) d_in * r.n_active * sizeof(float))            // cur gather
            + (size_t) n_per_slot * align128(cells * sizeof(float));          // per-slot gathers
-        dt->pool_bump_bytes += b;
+        const uint32_t widx = (ri < tl_round_wave_idx.size()) ? tl_round_wave_idx[ri] : 0u;
+        if (widx >= 1u && r.pool == scratch_target_pool) {
+            if (b > extra_wave_max_bump) extra_wave_max_bump = b;
+        } else {
+            dt->pool_bump_bytes += b;
+        }
+    }
+    if (extra_wave_max_bump > 0) {
+        if (device_target_t * sdt = find_dev_target(scratch_target_pool)) {
+            if (extra_wave_max_bump > sdt->pool_bump_bytes) sdt->pool_bump_bytes = extra_wave_max_bump;
+        }
     }
     {
         uint64_t nr = 0, ndev = 0, ncpu = 0;
@@ -4519,8 +4592,26 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             }
             has_cpu_round = true;
         }
+        const uint32_t r_wave_idx = (ri < tl_round_wave_idx.size()) ? tl_round_wave_idx[ri] : 0u;
+        const bool is_extra_wave = (dt != nullptr && r_wave_idx >= 1u &&
+                                    static_cast<size_t>(r_wave_idx - 1u) < tl_extra_waves.size());
+        ggml_tensor * saved_dt_acc_cur = nullptr;
+        size_t        saved_arena_used = 0;
         c.dev = dt;
-        c.gf  = dt ? dt->gf : gf_cpu;
+        if (is_extra_wave) {
+            auto & ew = tl_extra_waves[static_cast<size_t>(r_wave_idx - 1u)];
+            if (!ew.gf) ew.gf = ggml_new_graph_custom(ctx, 1024, false);
+            // Extra waves execute strictly after t.gf on the same device stream, so
+            // bump arena after t.acc can be reused and acc_cur resets to leaf t.acc
+            // to avoid re-expanding t.gf's subgraph into ew.gf.
+            saved_arena_used = dt->arena_used;
+            dt->arena_used   = dt->acc_off + (direct_out ? 0 : acc_bytes);
+            saved_dt_acc_cur = dt->acc_cur;
+            dt->acc_cur      = dt->acc;
+            c.gf             = ew.gf;
+        } else {
+            c.gf = dt ? dt->gf : gf_cpu;
+        }
         const bool r_coalesced = is_round_coalesced(ri);
         const bool r_flat_cpu  = is_round_flat_cpu(ri);
         b.r = &r;
@@ -4695,6 +4786,10 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 ggml_build_forward_expand(c.gf, a);
             }
         }
+        if (is_extra_wave) {
+            dt->acc_cur    = saved_dt_acc_cur;
+            dt->arena_used = saved_arena_used;
+        }
     }
     c.dev = nullptr;
 
@@ -4703,7 +4798,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     // and Tail(L) (and optionally Head(L+1)) reside on this same device,
     // chain them directly into t.gf so the hardware queue executes them in a
     // single queue submission ("single break per layer").
-    if (!p3a_pure_gpu && single_dev_target && dev_targets.size() == 1) {
+    if (!p3a_pure_gpu && single_dev_target && dev_targets.size() == 1 && tl_extra_waves.empty()) {
         single_dt = &dev_targets[0];
         ggml_backend_dev_t bdev = ggml_backend_get_device(single_dt->be);
         const char * dev_name_c = bdev ? ggml_backend_dev_name(bdev) : "";
@@ -4827,6 +4922,21 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 LOG_ERROR("stream_moe: device graph submit failed pool " << t.pool);
                 if (t.be) ggml_backend_synchronize(t.be);
                 return GGML_STATUS_FAILED;
+            }
+            if (t.pool == scratch_target_pool && !tl_extra_waves.empty()) {
+                for (auto & ew : tl_extra_waves) {
+                    if (!ew.gf || ew.gf->n_nodes == 0) continue;
+                    fix_view_buffers(ew.gf);
+                    seed_fusion_use_counts(ew.gf);
+                    for (auto & op : ew.h2d_ops) {
+                        ggml_backend_tensor_set_async(t.be, &op.dst_slice, op.src_ptr, 0, op.nbytes);
+                    }
+                    if (ggml_backend_graph_compute_async(t.be, ew.gf) != GGML_STATUS_SUCCESS) {
+                        LOG_ERROR("stream_moe: scratch wave graph submit failed pool " << t.pool);
+                        if (t.be) ggml_backend_synchronize(t.be);
+                        return GGML_STATUS_FAILED;
+                    }
+                }
             }
         }
         // Low-frequency isolated GPU timing probe (1/16 during cold calibration, 1/128 steady):

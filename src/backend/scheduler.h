@@ -544,6 +544,10 @@ public:
                                        double avg_tok_per_exp, uint32_t n_active_exp) const;
     bool        should_offload_prefill_scratch_expert(uint32_t pool, uint32_t layer,
                                                       double tok_hits) const;
+    // Predict per-expert H2D DMA, device compute, and CPU compute times (ns) for
+    // Phase 3b multi-wave Prefill scratch min-max equilibrium planning.
+    bool        predict_prefill_scratch_costs_ns(uint32_t pool, uint32_t layer, double tok_hits,
+                                                 double& out_dma_ns, double& out_dev_ns, double& out_cpu_ns) const;
     void        record_prefill_scratch_experts(uint32_t n) {
         n_prefill_scratch_experts_.fetch_add(n, std::memory_order_relaxed);
     }

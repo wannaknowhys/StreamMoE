@@ -990,19 +990,25 @@ double expert_scheduler::optimal_dev_work_share(uint32_t pool, uint32_t layer,
     return hw_profile_store::instance().optimal_dev_work_share(dev, exp_mb, avg_tok_per_exp, n_active_exp);
 }
 
-bool expert_scheduler::should_offload_prefill_scratch_expert(uint32_t pool, uint32_t layer,
-                                                             double tok_hits) const {
+bool expert_scheduler::predict_prefill_scratch_costs_ns(uint32_t pool, uint32_t layer, double tok_hits,
+                                                        double& out_dma_ns, double& out_dev_ns, double& out_cpu_ns) const {
     if (!topo_ || pool == 0 || tok_hits <= 0.0) return false;
     const uint32_t gidx = group_of(layer);
     if (gidx == static_cast<uint32_t>(-1)) return false;
     const std::string dev = pool_device_name(pool);
     if (dev.empty()) return false;
     const double exp_mb = group_expert_mb(gidx);
-    if (!hw_profile_store::instance().is_dev_faster_than_cpu(dev, exp_mb, tok_hits)) return false;
-    const double t_dma = hw_profile_store::instance().predict_dma_ns(dev, exp_mb);
-    const double t_dev = hw_profile_store::instance().predict_expert_ns(dev, exp_mb, tok_hits);
-    const double t_cpu = hw_profile_store::instance().predict_expert_ns("CPU", exp_mb, tok_hits);
-    return (t_dma + t_dev) < t_cpu;
+    out_dma_ns = hw_profile_store::instance().predict_dma_ns(dev, exp_mb);
+    out_dev_ns = hw_profile_store::instance().predict_expert_ns(dev, exp_mb, tok_hits);
+    out_cpu_ns = hw_profile_store::instance().predict_expert_ns("CPU", exp_mb, tok_hits);
+    return true;
+}
+
+bool expert_scheduler::should_offload_prefill_scratch_expert(uint32_t pool, uint32_t layer,
+                                                             double tok_hits) const {
+    double t_dma = 0.0, t_dev = 0.0, t_cpu = 0.0;
+    if (!predict_prefill_scratch_costs_ns(pool, layer, tok_hits, t_dma, t_dev, t_cpu)) return false;
+    return (t_dev < t_cpu) && ((t_dma + t_dev) < t_cpu);
 }
 
 bool expert_scheduler::has_replica_in_lower_tier(uint32_t gidx, uint32_t pool,
