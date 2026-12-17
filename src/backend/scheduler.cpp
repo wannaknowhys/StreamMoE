@@ -954,9 +954,118 @@ bool expert_scheduler::should_use_decode_scratch_dma(uint32_t pool, uint32_t lay
     return hw_profile_store::instance().should_use_decode_scratch_dma(dev, exp_mb, k_miss, avg_tok_per_miss);
 }
 
+bool expert_scheduler::has_replica_in_lower_tier(uint32_t gidx, uint32_t pool,
+                                                 uint32_t layer, uint32_t expert) const {
+    const uint32_t lower_tier_hint = next_tier_pool(gidx, pool);
+    for (uint32_t lp = lower_tier_hint; lp != UINT32_MAX; lp = next_tier_pool(gidx, lp)) {
+        const expert_state lst = dir_->state(layer, expert, lp);
+        if (lst == EXPERT_READY || lst == EXPERT_LOADING || lst == EXPERT_MOVING_IN) return true;
+    }
+    return false;
+}
+
+bool expert_scheduler::has_replica_in_higher_tier(uint32_t gidx, uint32_t pool,
+                                                  uint32_t layer, uint32_t expert) const {
+    if (gidx >= group_tiers_.size()) return false;
+    for (uint32_t hp : group_tiers_[gidx]) {
+        if (hp == pool) break;
+        if (dir_->state(layer, expert, hp) == EXPERT_READY) return true;
+    }
+    return false;
+}
+
+double expert_scheduler::eval_slot_evict_value(uint32_t layer, uint32_t expert, uint32_t pool,
+                                               uint32_t gidx, uint64_t cur_tok, uint32_t b_eff,
+                                               double dist_denom, uint32_t d_mod,
+                                               double /*cap_pressure*/, double eff_ram_rep_mult,
+                                               double sole_cost) const {
+    const bool is_non_llc = (next_tier_pool(gidx, pool) != UINT32_MAX);
+    const uint64_t last = dir_->last_used(layer, expert);
+    if (is_non_llc) {
+        const size_t idx = static_cast<size_t>(layer) * topo_->n_expert + expert;
+        const double lfu = (idx < lfu_snap_.size()) ? lfu_snap_[idx] : 0.0;
+        const uint64_t recency = (cur_tok > last) ? (cur_tok - last) : 0;
+        double base = lfu + 1e-6 / (1.0 + static_cast<double>(recency));
+        if (policy_cfg_.vram_use_dmod && d_mod > 1u) {
+            const double d_den = std::pow(static_cast<double>(d_mod), policy_cfg_.vram_dmod_pow);
+            base /= std::max(1.0, d_den);
+        }
+        const double rep_mult = has_replica_in_lower_tier(gidx, pool, layer, expert)
+            ? (1.08 * policy_cfg_.vram_replica_mult) : 1.08;
+        return base * rep_mult;
+    }
+    if (has_replica_in_higher_tier(gidx, pool, layer, expert)) {
+        const size_t idx = static_cast<size_t>(layer) * topo_->n_expert + expert;
+        const double lfu = (idx < lfu_snap_.size()) ? lfu_snap_[idx] : 0.0;
+        if (policy_cfg_.ram_replica_inv_lfu) {
+            return eff_ram_rep_mult / (1.0 + lfu);
+        }
+        const double p_stat = stats_.get_combined_prob(layer, expert);
+        const double p_hit = (p_stat > 0.0)
+            ? ((b_eff == 1u) ? p_stat : (1.0 - std::pow(1.0 - std::min(p_stat, 0.999), static_cast<double>(b_eff))))
+            : ((b_eff >= 16u) ? 0.5 : (1.0 / (1.0 + static_cast<double>((cur_tok > last) ? (cur_tok - last) : 0))));
+        return std::max(1e-9, (p_hit * sole_cost * eff_ram_rep_mult) / dist_denom);
+    }
+    const double p_stat = stats_.get_combined_prob(layer, expert);
+    double p_hit = 0.0;
+    if (p_stat > 0.0) {
+        p_hit = (b_eff == 1u)
+            ? p_stat
+            : (1.0 - std::pow(1.0 - std::min(p_stat, 0.999), static_cast<double>(b_eff)));
+    } else if (b_eff >= 16u) {
+        p_hit = 0.5;
+    } else {
+        const uint64_t recency = (cur_tok > last) ? (cur_tok - last) : 0;
+        p_hit = 1.0 / (1.0 + static_cast<double>(recency));
+    }
+    return std::max(1e-6, (p_hit * sole_cost) / dist_denom);
+}
+
+bool expert_scheduler::should_demote_vram_sole(uint32_t layer, uint32_t expert, uint32_t b_eff,
+                                               double cap_pressure, double sole_cost,
+                                               double* out_cand_val) const {
+    const uint32_t b = std::max<uint32_t>(1u, b_eff);
+    const uint64_t cur = token_.load(std::memory_order_relaxed);
+    const uint64_t last = dir_->last_used(layer, expert);
+    const double p_stat = stats_.get_combined_prob(layer, expert);
+    double p_hit = 0.0;
+    if (p_stat > 0.0) {
+        p_hit = (b == 1u)
+            ? p_stat
+            : (1.0 - std::pow(1.0 - std::min(p_stat, 0.999), static_cast<double>(b)));
+    } else if (b >= 16u) {
+        p_hit = 0.5;
+    } else {
+        const uint64_t recency = (cur > last) ? (cur - last) : 0;
+        p_hit = 1.0 / (1.0 + static_cast<double>(recency));
+    }
+    if (out_cand_val) {
+        *out_cand_val = std::max(1e-6, p_hit * sole_cost);
+    }
+    // Apply the same LFU direct-drop threshold as alloc_or_evict when telemetry is active.
+    double eff_drop_thresh = policy_cfg_.vram_drop_lfu_thresh;
+    if (policy_cfg_.adaptive_pressure && eff_drop_thresh >= 0.0) {
+        eff_drop_thresh = (cap_pressure >= 0.20) ? (eff_drop_thresh * cap_pressure) : -1.0;
+    }
+    if (eff_drop_thresh >= 0.0 &&
+        (stats_.total_historical_tokens() > 0 || n_telemetry_events_.load(std::memory_order_relaxed) > 0)) {
+        const size_t vidx = static_cast<size_t>(layer) * topo_->n_expert + expert;
+        const double v_lfu = (vidx < lfu_snap_.size()) ? lfu_snap_[vidx] : 0.0;
+        if (v_lfu <= eff_drop_thresh) {
+            return false;
+        }
+    }
+    // Expected net SSD miss penalty (accounting for async prefetch hiding eta(b))
+    // vs synchronous blocking D2H cost (normalized by t_dma via sole_cost = t_ssd / t_dma).
+    const double eta = (b <= 4u)
+        ? 0.0
+        : std::min(0.8, std::max(0.0, (std::log2(static_cast<double>(b)) - 2.0) / 9.0 * 0.8));
+    return (p_hit * (1.0 - eta) * sole_cost) > 1.0;
+}
+
 int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool,
                                          uint32_t protect_layer, double min_cand_val,
-                                         double admit_margin) {
+                                         double admit_margin, uint32_t b_eff_override) {
     uint32_t gidx = group_of(layer);
     if (gidx == static_cast<uint32_t>(-1)) return -1;
     std::vector<const subpool_t*> pool_sps;
@@ -1029,30 +1138,14 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
     //     (prefer dropping redundant RAM replicas under RAM pressure), else 4.0.
     // Freshly-loaded (last == 0) slots remain protected on pass 0 unless the
     // pool has no other evictable victims (pass 1).
-    const uint32_t lower_tier_hint = next_tier_pool(gidx, pool);
-    auto has_replica_in_lower = [&](uint32_t L_u, uint32_t e) -> bool {
-        for (uint32_t lp = lower_tier_hint; lp != UINT32_MAX; lp = next_tier_pool(gidx, lp)) {
-            const expert_state lst = dir_->state(L_u, e, lp);
-            if (lst == EXPERT_READY || lst == EXPERT_LOADING || lst == EXPERT_MOVING_IN) return true;
-        }
-        return false;
-    };
-    auto has_replica_in_higher = [&](uint32_t L_u, uint32_t e) -> bool {
-        if (gidx >= group_tiers_.size()) return false;
-        for (uint32_t hp : group_tiers_[gidx]) {
-            if (hp == pool) break;
-            if (dir_->state(L_u, e, hp) == EXPERT_READY) return true;
-        }
-        return false;
-    };
-
-    const bool is_non_llc = (lower_tier_hint != UINT32_MAX);
     const double cap_pressure = policy_cfg_.adaptive_pressure ? group_capacity_pressure(gidx) : 0.0;
     const double eff_ram_rep_mult = policy_cfg_.adaptive_pressure
         ? (policy_cfg_.ram_replica_mult + (0.04 - policy_cfg_.ram_replica_mult) * cap_pressure)
         : policy_cfg_.ram_replica_mult;
     stats_.snapshot_lfu_scores(lfu_snap_);
     double victim_val = std::numeric_limits<double>::infinity();
+    const uint32_t b_eff = (b_eff_override > 0u) ? b_eff_override : std::max<uint32_t>(1u, last_pf_nt_);
+    const double sole_cost = sole_miss_cost();
     const int max_pass = (min_cand_val >= 0.0) ? 1 : 2;
     for (int pass = 0; pass < max_pass && victim < 0; ++pass) {
         const bool allow_fresh = (pass == 1);
@@ -1063,8 +1156,6 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
             uint32_t d_mod = (u_pos + n_g_layers - pos) % n_g_layers;
             if (d_mod == 0) d_mod = n_g_layers;
             const double dist_denom = std::pow(static_cast<double>(d_mod), 0.50);
-            const uint32_t b_eff = std::max<uint32_t>(1u, last_pf_nt_);
-            const double sole_cost = sole_miss_cost();
             for (uint32_t e = 0; e < topo_->n_expert; ++e) {
                 const uint32_t s = dir_->find(L_u, e, pool);   // READY in this pool only
                 if (s == SLOT_UNASSIGNED || !in_pool_sps(s)) continue;
@@ -1072,45 +1163,9 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
                 if (slot_word_state(w) != SLOT_READY || slot_word_refcount(w) != 0) continue;
                 const uint64_t last = dir_->last_used(L_u, e);
                 if (!allow_fresh && last == 0 && (s < prefetched_slot_.size() && prefetched_slot_[s])) continue;
-                double val = 0.0;
-                if (is_non_llc) {
-                    const size_t idx = static_cast<size_t>(L_u) * topo_->n_expert + e;
-                    const double lfu = (idx < lfu_snap_.size()) ? lfu_snap_[idx] : 0.0;
-                    const uint64_t recency = (cur > last) ? (cur - last) : 0;
-                    double base = lfu + 1e-6 / (1.0 + static_cast<double>(recency));
-                    if (policy_cfg_.vram_use_dmod) {
-                        const double d_den = std::pow(static_cast<double>(d_mod), policy_cfg_.vram_dmod_pow);
-                        base /= std::max(1.0, d_den);
-                    }
-                    const double rep_mult = has_replica_in_lower(L_u, e) ? (1.08 * policy_cfg_.vram_replica_mult) : 1.08;
-                    val = base * rep_mult;
-                } else if (has_replica_in_higher(L_u, e)) {
-                    const size_t idx = static_cast<size_t>(L_u) * topo_->n_expert + e;
-                    const double lfu = (idx < lfu_snap_.size()) ? lfu_snap_[idx] : 0.0;
-                    if (policy_cfg_.ram_replica_inv_lfu) {
-                        val = eff_ram_rep_mult / (1.0 + lfu);
-                    } else {
-                        const double p_stat = stats_.get_combined_prob(L_u, e);
-                        double p_hit = (p_stat > 0.0)
-                            ? ((b_eff == 1u) ? p_stat : (1.0 - std::pow(1.0 - std::min(p_stat, 0.999), static_cast<double>(b_eff))))
-                            : ((b_eff >= 16u) ? 0.5 : (1.0 / (1.0 + static_cast<double>((cur > last) ? (cur - last) : 0))));
-                        val = std::max(1e-9, (p_hit * sole_cost * eff_ram_rep_mult) / dist_denom);
-                    }
-                } else {
-                    const double p_stat = stats_.get_combined_prob(L_u, e);
-                    double p_hit = 0.0;
-                    if (p_stat > 0.0) {
-                        p_hit = (b_eff == 1u)
-                            ? p_stat
-                            : (1.0 - std::pow(1.0 - std::min(p_stat, 0.999), static_cast<double>(b_eff)));
-                    } else if (b_eff >= 16u) {
-                        p_hit = 0.5;
-                    } else {
-                        const uint64_t recency = (cur > last) ? (cur - last) : 0;
-                        p_hit = 1.0 / (1.0 + static_cast<double>(recency));
-                    }
-                    val = std::max(1e-6, (p_hit * sole_cost) / dist_denom);
-                }
+                const double val = eval_slot_evict_value(L_u, e, pool, gidx, cur, b_eff,
+                                                         dist_denom, d_mod, cap_pressure,
+                                                         eff_ram_rep_mult, sole_cost);
                 if (val < best_val) {
                     best_val = val;
                     victim = static_cast<int32_t>(s);
@@ -1158,7 +1213,7 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
         // NINE zero-cost overwrite: if any lower tier already holds a copy of
         // (v_layer, v_expert), drop the upper replica directly without paying
         // PCIe demote bandwidth or stalling for a move roundtrip.
-        if (has_replica_in_lower(v_layer, v_expert)) {
+        if (has_replica_in_lower_tier(gidx, pool, v_layer, v_expert)) {
             n_nine_zero_cost_evicts_.fetch_add(1, std::memory_order_relaxed);
             SCHED_DIAG("expert_scheduler: NINE zero-cost overwrite L" << v_layer << " E" << v_expert
                       << " in pool " << pool << " (lower replica exists)");
@@ -3258,21 +3313,25 @@ static size_t align_up_4k(size_t n) {
 bool expert_scheduler::borrow_device_regions(const char* dev_name,
                                              const size_t region_sizes[kBorrowRegionCount],
                                              uint32_t max_pct,
+                                             uint32_t next_n_tok,
                                              borrowed_region_grant_t out_grants[kBorrowRegionCount],
                                              borrow_summary_t* out_summary) {
     for (size_t i = 0; i < kBorrowRegionCount; ++i) out_grants[i] = borrowed_region_grant_t{};
     if (!dev_name || !*dev_name || max_pct == 0) return false;
+    const uint32_t eff_next_ntok = std::max<uint32_t>(1u, next_n_tok);
 
     if (!running_.load(std::memory_order_acquire)) {
         {
             std::lock_guard<std::mutex> lk(borrow_mtx_);
-            borrow_op_          = BORROW_OP_BORROW;
-            borrow_phase_       = BORROW_PHASE_IDLE;
-            borrow_dev_name_    = dev_name;
-            borrow_req_max_pct_ = max_pct;
+            borrow_op_            = BORROW_OP_BORROW;
+            borrow_phase_         = BORROW_PHASE_IDLE;
+            borrow_dev_name_      = dev_name;
+            borrow_req_max_pct_   = max_pct;
+            borrow_req_next_ntok_ = eff_next_ntok;
+            borrow_d2h_est_ns_    = 0.0;
             for (size_t i = 0; i < kBorrowRegionCount; ++i) borrow_req_sizes_[i] = region_sizes[i];
-            borrow_cmd_done_    = false;
-            borrow_res_ok_      = false;
+            borrow_cmd_done_      = false;
+            borrow_res_ok_        = false;
             borrow_pending_.store(true, std::memory_order_release);
         }
         while (!borrow_cmd_done_) {
@@ -3288,13 +3347,15 @@ bool expert_scheduler::borrow_device_regions(const char* dev_name,
     }
 
     std::unique_lock<std::mutex> lk(borrow_mtx_);
-    borrow_op_          = BORROW_OP_BORROW;
-    borrow_phase_       = BORROW_PHASE_IDLE;
-    borrow_dev_name_    = dev_name;
-    borrow_req_max_pct_ = max_pct;
+    borrow_op_            = BORROW_OP_BORROW;
+    borrow_phase_         = BORROW_PHASE_IDLE;
+    borrow_dev_name_      = dev_name;
+    borrow_req_max_pct_   = max_pct;
+    borrow_req_next_ntok_ = eff_next_ntok;
+    borrow_d2h_est_ns_    = 0.0;
     for (size_t i = 0; i < kBorrowRegionCount; ++i) borrow_req_sizes_[i] = region_sizes[i];
-    borrow_cmd_done_    = false;
-    borrow_res_ok_      = false;
+    borrow_cmd_done_      = false;
+    borrow_res_ok_        = false;
     borrow_pending_.store(true, std::memory_order_release);
     lk.unlock();
 
@@ -3319,12 +3380,14 @@ void expert_scheduler::release_device_regions(const char* dev_name) {
     if (!dev_name || !*dev_name) return;
 
     if (!running_.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lk(borrow_mtx_);
-        borrow_op_       = BORROW_OP_RELEASE;
-        borrow_phase_    = BORROW_PHASE_IDLE;
-        borrow_dev_name_ = dev_name;
-        borrow_cmd_done_ = false;
-        borrow_pending_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(borrow_mtx_);
+            borrow_op_       = BORROW_OP_RELEASE;
+            borrow_phase_    = BORROW_PHASE_IDLE;
+            borrow_dev_name_ = dev_name;
+            borrow_cmd_done_ = false;
+            borrow_pending_.store(true, std::memory_order_release);
+        }
         process_borrow_cmd();
         return;
     }
@@ -3396,16 +3459,21 @@ bool expert_scheduler::process_borrow_cmd() {
             }
         }
 
+        struct cand_col_t {
+            size_t off        = 0;
+            size_t stride     = 0;
+            size_t end_off    = 0;
+            size_t max_bytes  = 0;
+            size_t used_bytes = 0;
+        };
         struct cand_sp_t {
-            size_t   sp_idx = 0;
-            size_t   total_bytes = 0;
-            size_t   col_stride = 0;
-            uint32_t n_slots = 0;
-            uint32_t n_scratch = 0;
-            uint32_t max_evict = 0;
-            size_t   max_bytes = 0;
-            size_t   used_bytes = 0;
+            size_t   sp_idx      = 0;
+            uint32_t n_slots     = 0;
+            uint32_t n_scratch   = 0;
+            uint32_t max_evict   = 0;
             uint32_t evict_slots = 0;
+            bool     any_used    = false;
+            std::vector<cand_col_t> cols;
         };
 
         std::vector<cand_sp_t> cands;
@@ -3416,23 +3484,28 @@ bool expert_scheduler::process_borrow_cmd() {
             if (sp.pool != target_pool || sp.n_slots == 0) continue;
             total_pool_slots += sp.n_slots;
             if (!sp.dev_buf || !sp.base || sp.cols.empty()) continue;
-            const size_t stride = sp.last_col_stride();
-            if (stride == 0) continue;
             // Keep at least 1 full layer or 20% of slots in every subpool so no group starves.
             const uint32_t min_keep = std::min<uint32_t>(
                 sp.n_slots, std::max<uint32_t>(per_layer, sp.n_slots / 5u));
             const uint32_t max_evict = (sp.n_slots > min_keep) ? (sp.n_slots - min_keep) : 0u;
-            const size_t max_bytes = static_cast<size_t>(max_evict + sp.n_scratch) * stride;
-            if (max_bytes == 0) continue;
-            cand_sp_t c;
-            c.sp_idx      = i;
-            c.total_bytes = sp.total_bytes();
-            c.col_stride  = stride;
-            c.n_slots     = sp.n_slots;
-            c.n_scratch   = sp.n_scratch;
-            c.max_evict   = max_evict;
-            c.max_bytes   = max_bytes;
-            cands.push_back(c);
+            const size_t total_col_slots = static_cast<size_t>(sp.n_slots) + sp.n_scratch;
+            const size_t borrowable_slots = static_cast<size_t>(max_evict) + sp.n_scratch;
+            if (borrowable_slots == 0) continue;
+            cand_sp_t cand;
+            cand.sp_idx    = i;
+            cand.n_slots   = sp.n_slots;
+            cand.n_scratch = sp.n_scratch;
+            cand.max_evict = max_evict;
+            for (const auto& col : sp.cols) {
+                if (col.stride == 0) continue;
+                cand_col_t cc;
+                cc.off       = col.off;
+                cc.stride    = col.stride;
+                cc.end_off   = col.off + total_col_slots * col.stride;
+                cc.max_bytes = borrowable_slots * col.stride;
+                cand.cols.push_back(cc);
+            }
+            if (!cand.cols.empty()) cands.push_back(std::move(cand));
         }
 
         if (cands.empty() || total_pool_slots == 0) {
@@ -3443,7 +3516,8 @@ bool expert_scheduler::process_borrow_cmd() {
         const uint32_t max_total_evict = static_cast<uint32_t>(
             (static_cast<uint64_t>(total_pool_slots) * borrow_req_max_pct_) / 100ull);
 
-        // Sort non-empty regions largest-first and balance across subpools with largest remaining headroom.
+        // Sort non-empty regions largest-first and pack symmetrically across all SoA
+        // columns of all eligible subpools (Min-Delta-Evict, preferring free shadow tails).
         std::vector<size_t> order;
         for (size_t r = 0; r < kBorrowRegionCount; ++r) {
             borrow_res_grants_[r] = borrowed_region_grant_t{};
@@ -3458,82 +3532,373 @@ bool expert_scheduler::process_borrow_cmd() {
         for (size_t r : order) {
             const size_t sz = align_up_4k(borrow_req_sizes_[r]);
             int best_ci = -1;
-            size_t best_rem = 0;
+            int best_col = -1;
+            uint32_t best_delta = UINT32_MAX;
             uint32_t best_new_evict = 0;
+            double best_tie_score = -1.0;
+
             for (int ci = 0; ci < static_cast<int>(cands.size()); ++ci) {
-                const auto& c = cands[ci];
-                const size_t new_used = c.used_bytes + sz;
-                if (new_used > c.max_bytes) continue;
-                const uint32_t tail_slots = static_cast<uint32_t>((new_used + c.col_stride - 1) / c.col_stride);
-                const uint32_t new_evict = (tail_slots > c.n_scratch) ? (tail_slots - c.n_scratch) : 0u;
-                if (new_evict > c.max_evict) continue;
-                const uint32_t delta_evict = new_evict - c.evict_slots;
-                if (total_evict + delta_evict > max_total_evict) continue;
-                const size_t rem = c.max_bytes - new_used;
-                if (best_ci < 0 || rem > best_rem) {
-                    best_ci = ci;
-                    best_rem = rem;
-                    best_new_evict = new_evict;
+                const auto& cand = cands[ci];
+                for (int col_i = 0; col_i < static_cast<int>(cand.cols.size()); ++col_i) {
+                    const auto& cc = cand.cols[col_i];
+                    const size_t new_used = cc.used_bytes + sz;
+                    if (new_used > cc.max_bytes) continue;
+                    const uint32_t tail_slots = static_cast<uint32_t>((new_used + cc.stride - 1) / cc.stride);
+                    const uint32_t col_evict = (tail_slots > cand.n_scratch) ? (tail_slots - cand.n_scratch) : 0u;
+                    if (col_evict > cand.max_evict) continue;
+                    const uint32_t new_evict = std::max(cand.evict_slots, col_evict);
+                    const uint32_t delta_evict = new_evict - cand.evict_slots;
+                    if (total_evict + delta_evict > max_total_evict) continue;
+
+                    // Tie-break: when delta_evict == 0, prefer the column with the most
+                    // remaining shadow-tail headroom; when delta_evict > 0, balance evictions
+                    // across subpools by remaining evictable fraction.
+                    double tie_score = 0.0;
+                    if (delta_evict == 0) {
+                        const size_t shadow_cap = static_cast<size_t>(cand.evict_slots + cand.n_scratch) * cc.stride;
+                        tie_score = static_cast<double>(shadow_cap >= new_used ? (shadow_cap - new_used) : 0u);
+                    } else {
+                        tie_score = static_cast<double>(cand.max_evict - new_evict) /
+                                    static_cast<double>(std::max<uint32_t>(1u, cand.n_slots));
+                    }
+
+                    if (best_ci < 0 ||
+                        delta_evict < best_delta ||
+                        (delta_evict == best_delta && tie_score > best_tie_score)) {
+                        best_ci = ci;
+                        best_col = col_i;
+                        best_delta = delta_evict;
+                        best_new_evict = new_evict;
+                        best_tie_score = tie_score;
+                    }
                 }
             }
             if (best_ci < 0) {
                 finish_cmd(false);
                 return true;
             }
-            auto& c = cands[best_ci];
-            c.used_bytes += sz;
-            total_evict += (best_new_evict - c.evict_slots);
-            c.evict_slots = best_new_evict;
-            const size_t base_off = c.total_bytes - c.used_bytes;
-            const auto& sp = subpools_[c.sp_idx];
+            auto& cand = cands[best_ci];
+            auto& cc = cand.cols[best_col];
+            cc.used_bytes += sz;
+            cand.any_used = true;
+            total_evict += (best_new_evict - cand.evict_slots);
+            cand.evict_slots = best_new_evict;
+            const size_t base_off = cc.end_off - cc.used_bytes;
+            const auto& sp = subpools_[cand.sp_idx];
             borrow_res_grants_[r].dev_buf       = sp.dev_buf;
             borrow_res_grants_[r].base_ptr      = sp.base + base_off;
             borrow_res_grants_[r].base_off      = base_off;
             borrow_res_grants_[r].size          = sz;
-            borrow_res_grants_[r].subpool_index = static_cast<uint32_t>(c.sp_idx);
+            borrow_res_grants_[r].subpool_index = static_cast<uint32_t>(cand.sp_idx);
             total_granted_bytes += sz;
         }
 
-        // Commit active_slots clamp so no new alloc/prefetch/warmup enters borrowed tail.
+        // Commit active_slots clamp so no new alloc/prefetch/warmup enters borrowed tails.
         uint32_t sp_used = 0;
-        for (const auto& c : cands) {
-            if (c.used_bytes > 0) {
+        for (const auto& cand : cands) {
+            if (cand.any_used) {
                 ++sp_used;
-                auto& sp = subpools_[c.sp_idx];
-                sp.borrowed_slots = c.evict_slots;
-                sp.active_slots   = sp.n_slots - c.evict_slots;
+                auto& sp = subpools_[cand.sp_idx];
+                sp.borrowed_slots = cand.evict_slots;
+                sp.active_slots   = sp.n_slots - cand.evict_slots;
             }
         }
+        borrow_res_summary_                  = borrow_summary_t{};
         borrow_res_summary_.total_bytes      = total_granted_bytes;
         borrow_res_summary_.borrowed_slots   = total_evict;
         borrow_res_summary_.total_pool_slots = total_pool_slots;
         borrow_res_summary_.subpools_used    = sp_used;
+        borrow_d2h_est_ns_                   = 0.0;
         borrow_phase_ = BORROW_PHASE_DRAINING;
     }
 
-    // Phase 2: drain any in-flight IO/DMA/pins in the borrowed tails and zero-cost evict READY residents.
+    // Phase 2: drain any in-flight IO/DMA/pins in the borrowed tails, compact hot tail
+    // residents into reserved head slots via batched D2D, and evict remaining tail residents
+    // using the unified next_n_tok-aware eviction/demote logic.
+    const uint32_t next_ntok = std::max<uint32_t>(1u, borrow_req_next_ntok_);
+    const uint64_t cur_tok = token_.load(std::memory_order_relaxed);
+    const double sole_cost = sole_miss_cost();
+    const double est_d2h_ns = (dma_lat_ema_ns_.load(std::memory_order_relaxed) > 0.0)
+        ? dma_lat_ema_ns_.load(std::memory_order_relaxed) : 200'000.0;
+    constexpr double kBorrowD2HBudgetNs = 50'000'000.0; // 50 ms soft cap per borrow
+    stats_.snapshot_lfu_scores(lfu_snap_);
+
     bool all_quiescent = true;
     for (const auto& sp : subpools_) {
         if (sp.pool != borrow_target_pool_ || sp.borrowed_slots == 0) continue;
+        const uint32_t h_lo = sp.slot_begin;
         const uint32_t b_lo = sp.slot_begin + sp.active_slots;
         const uint32_t b_hi = sp.slot_begin + sp.n_slots;
+        const uint32_t lower_pool = next_tier_pool(sp.group, sp.pool);
+        const double cap_pressure = policy_cfg_.adaptive_pressure ? group_capacity_pressure(sp.group) : 0.0;
+        const double eff_ram_rep_mult = policy_cfg_.adaptive_pressure
+            ? (policy_cfg_.ram_replica_mult + (0.04 - policy_cfg_.ram_replica_mult) * cap_pressure)
+            : policy_cfg_.ram_replica_mult;
 
         if (topo_ && sp.group < topo_->groups.size()) {
             const auto& g_layers = topo_->groups[sp.group].layers;
             const uint32_t n_exp = topo_->n_expert;
+
+            struct resident_entry_t {
+                uint32_t layer = 0;
+                uint32_t expert = 0;
+                uint32_t slot = 0;
+                double   val = 0.0;
+                bool     is_empty = false;
+                bool     has_lower = false;
+            };
+
+            std::vector<resident_entry_t> tail_ready;
             for (uint32_t L : g_layers) {
                 for (uint32_t e = 0; e < n_exp; ++e) {
                     const uint32_t s = dir_->find(L, e, sp.pool);
                     if (s == SLOT_UNASSIGNED || s < b_lo || s >= b_hi) continue;
                     const uint64_t w = slots_[s].load();
                     if (slot_word_state(w) == SLOT_READY && slot_word_refcount(w) == 0) {
-                        if (slots_[s].begin_evict()) {
-                            dir_->clear(L, e, sp.pool);
-                            slots_[s].release_to_empty();
-                        } else {
-                            all_quiescent = false;
+                        resident_entry_t re;
+                        re.layer = L;
+                        re.expert = e;
+                        re.slot = s;
+                        re.has_lower = has_replica_in_lower_tier(sp.group, sp.pool, L, e);
+                        re.val = eval_slot_evict_value(L, e, sp.pool, sp.group, cur_tok, next_ntok,
+                                                       1.0, 1u, cap_pressure, eff_ram_rep_mult, sole_cost);
+                        tail_ready.push_back(re);
+                    }
+                }
+            }
+
+            // Sort tail residents hottest-first so D2D compaction and D2H budget preserve the hottest experts.
+            std::sort(tail_ready.begin(), tail_ready.end(), [](const resident_entry_t& a, const resident_entry_t& b) {
+                return a.val > b.val;
+            });
+
+            // Step 1: In-device batched D2D compaction of hot tail residents into empty or drop-eligible cold head slots.
+            const pool_dma_d2d_batch_fn d2d_fn = (sp.pool > 0 && sp.pool <= MAX_DEVICE_POOLS)
+                ? pool_dma_d2d_batch_[sp.pool - 1] : nullptr;
+            const bool can_d2d = !tail_ready.empty() && !sp.cols.empty() &&
+                                 ((d2d_fn && sp.dev_buf) || (sp.host_mapped && sp.base));
+
+            std::vector<bool> tail_compacted(tail_ready.size(), false);
+            if (can_d2d && sp.active_slots > 0) {
+                std::vector<resident_entry_t> head_cands;
+                for (uint32_t s = h_lo; s < b_lo; ++s) {
+                    if (slot_word_state(slots_[s].load()) == SLOT_EMPTY) {
+                        resident_entry_t hc;
+                        hc.slot = s;
+                        hc.val = 0.0;
+                        hc.is_empty = true;
+                        head_cands.push_back(hc);
+                    }
+                }
+                for (uint32_t L : g_layers) {
+                    for (uint32_t e = 0; e < n_exp; ++e) {
+                        const uint32_t s = dir_->find(L, e, sp.pool);
+                        if (s == SLOT_UNASSIGNED || s < h_lo || s >= b_lo) continue;
+                        const uint64_t w = slots_[s].load();
+                        if (slot_word_state(w) != SLOT_READY || slot_word_refcount(w) != 0) continue;
+                        const bool has_lower = has_replica_in_lower_tier(sp.group, sp.pool, L, e);
+                        // Only displace an occupied head slot if it is zero-cost drop or drop-eligible sole copy,
+                        // so D2D compaction never silently loses a sole copy that deserves D2H writeback.
+                        const bool safe_to_displace = (lower_pool == UINT32_MAX) || has_lower ||
+                            !should_demote_vram_sole(L, e, next_ntok, cap_pressure, sole_cost, nullptr);
+                        if (!safe_to_displace) continue;
+                        resident_entry_t hc;
+                        hc.layer = L;
+                        hc.expert = e;
+                        hc.slot = s;
+                        hc.is_empty = false;
+                        hc.has_lower = has_lower;
+                        hc.val = eval_slot_evict_value(L, e, sp.pool, sp.group, cur_tok, next_ntok,
+                                                       1.0, 1u, cap_pressure, eff_ram_rep_mult, sole_cost);
+                        head_cands.push_back(hc);
+                    }
+                }
+                std::sort(head_cands.begin(), head_cands.end(), [](const resident_entry_t& a, const resident_entry_t& b) {
+                    if (a.is_empty != b.is_empty) return a.is_empty > b.is_empty;
+                    return a.val < b.val;
+                });
+
+                struct d2d_move_pair_t {
+                    size_t           tail_idx = 0;
+                    resident_entry_t tail;
+                    resident_entry_t head;
+                };
+                std::vector<d2d_move_pair_t> pairs;
+                std::vector<pool_d2d_copy_t> batch_copies;
+                size_t hi_idx = 0;
+                for (size_t ti = 0; ti < tail_ready.size() && hi_idx < head_cands.size(); ++ti) {
+                    const auto& t = tail_ready[ti];
+                    const auto& h = head_cands[hi_idx];
+                    if (!h.is_empty && t.val <= h.val * 1.05) break;
+                    if (!slots_[t.slot].begin_evict()) {
+                        all_quiescent = false;
+                        continue;
+                    }
+                    if (h.is_empty) {
+                        if (slot_word_state(slots_[h.slot].load()) != SLOT_EMPTY) {
+                            slots_[t.slot].begin_reload();
+                            slots_[t.slot].mark_ready();
+                            ++hi_idx;
+                            continue;
+                        }
+                        slots_[h.slot].begin_reload();
+                    } else {
+                        if (!slots_[h.slot].begin_evict()) {
+                            slots_[t.slot].begin_reload();
+                            slots_[t.slot].mark_ready();
+                            ++hi_idx;
+                            continue;
+                        }
+                        dir_->clear(h.layer, h.expert, sp.pool);
+                        if (h.slot < prefetched_slot_.size()) prefetched_slot_[h.slot] = 0;
+                        slots_[h.slot].begin_reload();
+                        if (h.has_lower) {
+                            n_nine_zero_cost_evicts_.fetch_add(1, std::memory_order_relaxed);
+                        } else if (lower_pool != UINT32_MAX) {
+                            n_vram_direct_drops_.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        ++borrow_res_summary_.direct_dropped;
+                    }
+                    const uint32_t src_local = t.slot - sp.slot_begin;
+                    const uint32_t dst_local = h.slot - sp.slot_begin;
+                    for (const auto& col : sp.cols) {
+                        pool_d2d_copy_t cp;
+                        cp.dev_buf = sp.dev_buf;
+                        cp.src_off = col.off + static_cast<size_t>(src_local) * col.stride;
+                        cp.dst_off = col.off + static_cast<size_t>(dst_local) * col.stride;
+                        cp.bytes   = col.stride;
+                        batch_copies.push_back(cp);
+                    }
+                    pairs.push_back({ti, t, h});
+                    ++hi_idx;
+                }
+
+                if (!pairs.empty()) {
+                    bool d2d_ok = false;
+                    if (d2d_fn && sp.dev_buf) {
+                        d2d_ok = d2d_fn(batch_copies.data(), batch_copies.size());
+                    } else if (sp.host_mapped && sp.base) {
+                        for (const auto& cp : batch_copies) {
+                            std::memmove(sp.base + cp.dst_off, sp.base + cp.src_off, cp.bytes);
+                        }
+                        d2d_ok = true;
+                    }
+                    if (d2d_ok) {
+                        for (const auto& p : pairs) {
+                            if (p.tail.slot < prefetched_slot_.size()) prefetched_slot_[p.tail.slot] = 0;
+                            dir_->clear(p.tail.layer, p.tail.expert, sp.pool);
+                            slots_[p.head.slot].mark_ready();
+                            dir_->set(p.tail.layer, p.tail.expert, sp.pool, p.head.slot);
+                            slots_[p.tail.slot].release_to_empty();
+                            tail_compacted[p.tail_idx] = true;
+                            ++borrow_res_summary_.d2d_compacted;
+                        }
+                    } else {
+                        // Roll back failed D2D: free head targets and restore tail slots to READY
+                        // so Step 2 cleanly evicts/demotes them.
+                        for (const auto& p : pairs) {
+                            slots_[p.head.slot].release_to_empty();
+                            slots_[p.tail.slot].begin_reload();
+                            slots_[p.tail.slot].mark_ready();
                         }
                     }
+                }
+            }
+
+            // Step 2: Unified next_n_tok-driven eviction (D2H demote vs direct drop) for remaining tail residents.
+            for (size_t ti = 0; ti < tail_ready.size(); ++ti) {
+                if (tail_compacted[ti]) continue;
+                const auto& t = tail_ready[ti];
+                if (!slots_[t.slot].begin_evict()) {
+                    all_quiescent = false;
+                    continue;
+                }
+                if (t.slot < prefetched_slot_.size()) prefetched_slot_[t.slot] = 0;
+                dir_->clear(t.layer, t.expert, sp.pool);
+                while (slot_word_refcount(slots_[t.slot].load()) != 0) {
+                    std::this_thread::yield();
+                }
+
+                if (lower_pool == UINT32_MAX || has_replica_in_lower_tier(sp.group, sp.pool, t.layer, t.expert)) {
+                    if (lower_pool != UINT32_MAX) {
+                        n_nine_zero_cost_evicts_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    slots_[t.slot].release_to_empty();
+                    ++borrow_res_summary_.direct_dropped;
+                    continue;
+                }
+
+                // VRAM sole copy: evaluate writeback vs drop using incoming next_n_tok (ub)
+                // and unified RAM admission (alloc_or_evict with b_eff_override = next_ntok).
+                double cand_val = 0.0;
+                bool want_demote = should_demote_vram_sole(t.layer, t.expert, next_ntok,
+                                                           cap_pressure, sole_cost, &cand_val);
+                if (want_demote && (borrow_d2h_est_ns_ + est_d2h_ns > kBorrowD2HBudgetNs)) {
+                    want_demote = false;
+                }
+                bool demoted = false;
+                if (want_demote) {
+                    const int32_t dst = alloc_or_evict(t.layer, t.expert, lower_pool,
+                                                       UINT32_MAX, cand_val, 1.05, next_ntok);
+                    if (dst >= 0) {
+                        if (running_.load(std::memory_order_acquire)) {
+                            if (submit_move(t.layer, t.expert, sp.pool, t.slot,
+                                            lower_pool, static_cast<uint32_t>(dst),
+                                            /*keep_src=*/false, /*high_priority=*/true)) {
+                                dir_->transition(t.layer, t.expert, lower_pool, EXPERT_MOVING_IN,
+                                                 static_cast<uint32_t>(dst));
+                                borrow_d2h_est_ns_ += est_d2h_ns;
+                                ++borrow_res_summary_.d2h_demoted;
+                                demoted = true;
+                                all_quiescent = false; // wait for drain_moves() to release t.slot
+                            } else {
+                                dir_->transition(t.layer, t.expert, lower_pool, EXPERT_ABSENT, SLOT_UNASSIGNED);
+                                slots_[dst].release_to_empty();
+                            }
+                        } else {
+                            // Synchronous fallback when scheduler worker is not running (e.g. unit tests).
+                            const subpool_t* dsp = subpool_of_slot(dst);
+                            bool sync_ok = (dsp != nullptr && dsp->cols.size() == sp.cols.size());
+                            if (sync_ok) {
+                                const pool_dma_read_fn rfn = (sp.pool > 0 && sp.pool <= MAX_DEVICE_POOLS)
+                                    ? pool_dma_read_[sp.pool - 1] : nullptr;
+                                const pool_dma_wait_fn wfn = (sp.pool > 0 && sp.pool <= MAX_DEVICE_POOLS)
+                                    ? pool_dma_wait_[sp.pool - 1] : nullptr;
+                                for (size_t c = 0; c < sp.cols.size() && sync_ok; ++c) {
+                                    uint8_t* sptr = col_slice_ptr(sp, sp.cols[c], static_cast<int32_t>(t.slot));
+                                    uint8_t* dptr = col_slice_ptr(*dsp, dsp->cols[c], dst);
+                                    if (!sptr || !dptr || sp.cols[c].stride != dsp->cols[c].stride) {
+                                        sync_ok = false; break;
+                                    }
+                                    if (rfn && sp.dev_buf) {
+                                        pool_dma_token_t tok = rfn(sp.dev_buf, static_cast<size_t>(sptr - sp.base),
+                                                                   dptr, sp.cols[c].stride);
+                                        if (tok && wfn && !wfn(tok)) sync_ok = false;
+                                    } else if (sp.host_mapped) {
+                                        std::memcpy(dptr, sptr, sp.cols[c].stride);
+                                    } else {
+                                        sync_ok = false;
+                                    }
+                                }
+                            }
+                            if (sync_ok) {
+                                slots_[dst].mark_ready();
+                                dir_->set(t.layer, t.expert, lower_pool, static_cast<uint32_t>(dst));
+                                slots_[t.slot].release_to_empty();
+                                borrow_d2h_est_ns_ += est_d2h_ns;
+                                ++borrow_res_summary_.d2h_demoted;
+                                demoted = true;
+                            } else {
+                                dir_->transition(t.layer, t.expert, lower_pool, EXPERT_ABSENT, SLOT_UNASSIGNED);
+                                slots_[dst].release_to_empty();
+                            }
+                        }
+                    }
+                }
+                if (!demoted) {
+                    slots_[t.slot].release_to_empty();
+                    n_vram_direct_drops_.fetch_add(1, std::memory_order_relaxed);
+                    ++borrow_res_summary_.direct_dropped;
                 }
             }
         }

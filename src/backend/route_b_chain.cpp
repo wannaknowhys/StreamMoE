@@ -1161,24 +1161,29 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                     }
                     expert_scheduler::borrowed_region_grant_t grants[REG_COUNT]{};
                     expert_scheduler::borrow_summary_t summary{};
-                    if (bsched->borrow_device_regions(D.c_str(), reg_sizes, max_pct, grants, &summary)) {
+                    const uint32_t next_ub = static_cast<uint32_t>(std::max<int64_t>(1, n_tok));
+                    if (bsched->borrow_device_regions(D.c_str(), reg_sizes, max_pct, next_ub, grants, &summary)) {
                         ab.active      = true;
                         ab.sched       = bsched;
                         ab.total_bytes = summary.total_bytes;
                         for (size_t r = 0; r < REG_COUNT; ++r) ab.grants[r] = grants[r];
                         ++ab.gen;
                         borrowed_ok = true;
-                        if (summary.total_bytes > ab.logged_hwm_bytes) {
-                            ab.logged_hwm_bytes = summary.total_bytes;
+                        if (summary.total_bytes > ab.logged_hwm_bytes ||
+                            summary.d2d_compacted > 0 || summary.d2h_demoted > 0 || summary.direct_dropped > 0) {
+                            if (summary.total_bytes > ab.logged_hwm_bytes) {
+                                ab.logged_hwm_bytes = summary.total_bytes;
+                            }
                             const double mib = 1024.0 * 1024.0;
                             const double pct = summary.total_pool_slots
                                 ? (100.0 * summary.borrowed_slots / summary.total_pool_slots) : 0.0;
                             fprintf(stderr,
                                     "[stream_moe] prefill borrow on %s (n_tok=%lld): %.1f MiB across %u subpool(s) "
-                                    "(%u/%u slots, %.1f%%)\n",
+                                    "(%u/%u slots, %.1f%%, d2d=%u d2h=%u drop=%u)\n",
                                     D.c_str(), (long long) n_tok, summary.total_bytes / mib,
                                     summary.subpools_used, summary.borrowed_slots,
-                                    summary.total_pool_slots, pct);
+                                    summary.total_pool_slots, pct,
+                                    summary.d2d_compacted, summary.d2h_demoted, summary.direct_dropped);
                         }
                     } else {
                         release_device_borrow(D);
@@ -1761,7 +1766,8 @@ static void route_b_ensure_plan_bindings() {
             };
             expert_scheduler::borrowed_region_grant_t grants[REG_COUNT]{};
             expert_scheduler::borrow_summary_t summary{};
-            if (bsched && bsched->borrow_device_regions(D.c_str(), reg_sizes, prefill_borrow_max_pct(), grants, &summary)) {
+            const uint32_t next_ub = static_cast<uint32_t>(std::max<int64_t>(1, plan.plan_n_tok));
+            if (bsched && bsched->borrow_device_regions(D.c_str(), reg_sizes, prefill_borrow_max_pct(), next_ub, grants, &summary)) {
                 ab.active      = true;
                 ab.sched       = bsched;
                 ab.total_bytes = summary.total_bytes;
@@ -1781,6 +1787,22 @@ static void route_b_ensure_plan_bindings() {
                     } else {
                         plan.regions[r] = region_slice_t{};
                     }
+                }
+                if (summary.total_bytes > ab.logged_hwm_bytes ||
+                    summary.d2d_compacted > 0 || summary.d2h_demoted > 0 || summary.direct_dropped > 0) {
+                    if (summary.total_bytes > ab.logged_hwm_bytes) {
+                        ab.logged_hwm_bytes = summary.total_bytes;
+                    }
+                    const double mib = 1024.0 * 1024.0;
+                    const double pct = summary.total_pool_slots
+                        ? (100.0 * summary.borrowed_slots / summary.total_pool_slots) : 0.0;
+                    fprintf(stderr,
+                            "[stream_moe] prefill borrow on %s (n_tok=%lld, reacquire): %.1f MiB across %u subpool(s) "
+                            "(%u/%u slots, %.1f%%, d2d=%u d2h=%u drop=%u)\n",
+                            D.c_str(), (long long) plan.plan_n_tok, summary.total_bytes / mib,
+                            summary.subpools_used, summary.borrowed_slots,
+                            summary.total_pool_slots, pct,
+                            summary.d2d_compacted, summary.d2h_demoted, summary.direct_dropped);
                 }
                 any_rebound = true;
             }

@@ -378,6 +378,17 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
             if (dma_write) pool->sched->set_pool_dma_write(pid, dma_write);
             if (dma_wait) pool->sched->set_pool_dma_wait(pid, dma_wait);
             if (dma_poll) pool->sched->set_pool_dma_poll(pid, dma_poll);
+            pool->sched->set_pool_dma_d2d_batch(pid, [](const expert_scheduler::pool_d2d_copy_t* copies, size_t n) -> bool {
+                if (!copies || n == 0) return true;
+                std::vector<stmoe_dev_d2d_copy_t> dev_copies(n);
+                for (size_t i = 0; i < n; ++i) {
+                    dev_copies[i].dev_buf = copies[i].dev_buf;
+                    dev_copies[i].src_off = copies[i].src_off;
+                    dev_copies[i].dst_off = copies[i].dst_off;
+                    dev_copies[i].bytes   = copies[i].bytes;
+                }
+                return stmoe_dev_dma_d2d_batch(dev_copies.data(), dev_copies.size());
+            });
             if (!dma_read && !host_mapped) {
                 std::fprintf(stderr, "route B: no DMA reader for non-host-mapped device pool '%s' (pool %u) - v2r has no fallback\n",
                              seg.dev.c_str(), pid);

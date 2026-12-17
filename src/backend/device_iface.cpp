@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace stream_moe {
 
@@ -148,6 +149,44 @@ bool stmoe_dev_dma_available(stmoe_dev_kind kind) {
     if (kind == STMOE_DEV_CPU) return true;
     const stmoe_backend_ext_t * ext = query_ext_for_kind(kind);
     return ext && ext->dma_read_async && ext->dma_write_async && ext->dma_wait && ext->dma_poll;
+}
+
+bool stmoe_dev_dma_d2d_batch(const stmoe_dev_d2d_copy_t * copies, size_t n) {
+    if (!copies || n == 0) return true;
+    std::vector<ggml_tensor> srcs(n);
+    std::vector<ggml_tensor> dsts(n);
+    std::vector<const ggml_tensor *> src_ptrs;
+    std::vector<ggml_tensor *> dst_ptrs;
+    src_ptrs.reserve(n);
+    dst_ptrs.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto & c = copies[i];
+        if (c.bytes == 0 || c.src_off == c.dst_off) continue;
+        auto buf = static_cast<ggml_backend_buffer_t>(c.dev_buf);
+        if (!buf) return false;
+        void * base = ggml_backend_buffer_get_base(buf);
+        if (!base) return false;
+        ggml_tensor & s = srcs[i];
+        ggml_tensor & d = dsts[i];
+        std::memset(&s, 0, sizeof(s));
+        std::memset(&d, 0, sizeof(d));
+        s.type = GGML_TYPE_I8;
+        d.type = GGML_TYPE_I8;
+        s.ne[0] = static_cast<int64_t>(c.bytes); s.ne[1] = 1; s.ne[2] = 1; s.ne[3] = 1;
+        d.ne[0] = static_cast<int64_t>(c.bytes); d.ne[1] = 1; d.ne[2] = 1; d.ne[3] = 1;
+        s.nb[0] = 1; s.nb[1] = c.bytes; s.nb[2] = c.bytes; s.nb[3] = c.bytes;
+        d.nb[0] = 1; d.nb[1] = c.bytes; d.nb[2] = c.bytes; d.nb[3] = c.bytes;
+        s.buffer = buf;
+        d.buffer = buf;
+        s.data = static_cast<uint8_t *>(base) + c.src_off;
+        d.data = static_cast<uint8_t *>(base) + c.dst_off;
+        src_ptrs.push_back(&s);
+        dst_ptrs.push_back(&d);
+    }
+    if (!src_ptrs.empty()) {
+        ggml_backend_tensor_copy_n(src_ptrs.data(), dst_ptrs.data(), src_ptrs.size());
+    }
+    return true;
 }
 
 } // namespace stream_moe

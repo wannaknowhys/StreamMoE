@@ -99,4 +99,16 @@ stmoe_dev_dma_poll_fn_t  stmoe_dev_dma_poller(stmoe_dev_kind kind);
 // True when the kind has a real device copy path in this build.
 bool stmoe_dev_dma_available(stmoe_dev_kind kind);
 
+// Descriptor for a single non-overlapping device-to-device slice copy.
+struct stmoe_dev_d2d_copy_t {
+    void * dev_buf = nullptr;
+    size_t src_off = 0;
+    size_t dst_off = 0;
+    size_t bytes   = 0;
+};
+
+// Execute a batch of device-to-device copies via the backend's native batched
+// tensor copy path (single stream sync on CUDA). Returns false on invalid input.
+bool stmoe_dev_dma_d2d_batch(const stmoe_dev_d2d_copy_t * copies, size_t n);
+
 } // namespace stream_moe

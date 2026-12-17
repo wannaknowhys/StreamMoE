@@ -273,10 +273,14 @@ public:
         uint32_t borrowed_slots   = 0;
         uint32_t total_pool_slots = 0;
         uint32_t subpools_used    = 0;
+        uint32_t d2d_compacted    = 0;
+        uint32_t d2h_demoted      = 0;
+        uint32_t direct_dropped   = 0;
     };
     bool borrow_device_regions(const char* dev_name,
                                const size_t region_sizes[kBorrowRegionCount],
                                uint32_t max_pct,
+                               uint32_t next_n_tok,
                                borrowed_region_grant_t out_grants[kBorrowRegionCount],
                                borrow_summary_t* out_summary = nullptr);
     void release_device_regions(const char* dev_name);
@@ -313,6 +317,13 @@ public:
     using pool_dma_write_fn = pool_dma_token_t (*)(void* dev_buf, size_t off, const void* src, size_t bytes);
     using pool_dma_wait_fn  = bool (*)(pool_dma_token_t token);
     using pool_dma_poll_fn  = bool (*)(pool_dma_token_t token);
+    struct pool_d2d_copy_t {
+        void*  dev_buf = nullptr;
+        size_t src_off = 0;
+        size_t dst_off = 0;
+        size_t bytes   = 0;
+    };
+    using pool_dma_d2d_batch_fn = bool (*)(const pool_d2d_copy_t* copies, size_t n);
     void set_pool_dma_read(uint32_t pool, pool_dma_read_fn fn) {
         if (pool > 0 && pool <= MAX_DEVICE_POOLS) pool_dma_read_[pool - 1] = fn;
     }
@@ -324,6 +335,9 @@ public:
     }
     void set_pool_dma_poll(uint32_t pool, pool_dma_poll_fn fn) {
         if (pool > 0 && pool <= MAX_DEVICE_POOLS) pool_dma_poll_[pool - 1] = fn;
+    }
+    void set_pool_dma_d2d_batch(uint32_t pool, pool_dma_d2d_batch_fn fn) {
+        if (pool > 0 && pool <= MAX_DEVICE_POOLS) pool_dma_d2d_batch_[pool - 1] = fn;
     }
 
     // Bitmap helpers (bit e of a layer's expert bitmap).
@@ -531,10 +545,20 @@ private:
     void     init_warmup_queue();
     uint32_t pool_slot_count(uint32_t gidx, uint32_t pool) const;
     double   group_expert_mb(uint32_t gidx) const;
+    bool   has_replica_in_lower_tier(uint32_t gidx, uint32_t pool, uint32_t layer, uint32_t expert) const;
+    bool   has_replica_in_higher_tier(uint32_t gidx, uint32_t pool, uint32_t layer, uint32_t expert) const;
+    double eval_slot_evict_value(uint32_t layer, uint32_t expert, uint32_t pool, uint32_t gidx,
+                                 uint64_t cur_tok, uint32_t b_eff, double dist_denom,
+                                 uint32_t d_mod, double cap_pressure,
+                                 double eff_ram_rep_mult, double sole_cost) const;
+    bool   should_demote_vram_sole(uint32_t layer, uint32_t expert, uint32_t b_eff,
+                                   double cap_pressure, double sole_cost,
+                                   double* out_cand_val = nullptr) const;
     int32_t alloc_or_evict(uint32_t layer, uint32_t expert, uint32_t pool,
                            uint32_t protect_layer = UINT32_MAX,
                            double min_cand_val = -1.0,
-                           double admit_margin = 1.15);
+                           double admit_margin = 1.15,
+                           uint32_t b_eff_override = 0);
     // NINE background promotion (scheduler thread only): copy a READY lower-tier
     // replica into `dst_pool` with keep_src=true without blocking demand work.
     bool promote_expert_nine(uint32_t layer, uint32_t expert, uint32_t dst_pool,
@@ -642,8 +666,9 @@ private:
     static constexpr uint32_t MAX_DEVICE_POOLS = 8;
     pool_dma_read_fn  pool_dma_read_[MAX_DEVICE_POOLS] = {};
     pool_dma_write_fn pool_dma_write_[MAX_DEVICE_POOLS] = {};
-    pool_dma_wait_fn  pool_dma_wait_[MAX_DEVICE_POOLS] = {};
-    pool_dma_poll_fn  pool_dma_poll_[MAX_DEVICE_POOLS] = {};
+    pool_dma_wait_fn      pool_dma_wait_[MAX_DEVICE_POOLS] = {};
+    pool_dma_poll_fn      pool_dma_poll_[MAX_DEVICE_POOLS] = {};
+    pool_dma_d2d_batch_fn pool_dma_d2d_batch_[MAX_DEVICE_POOLS] = {};
 
     // Async-load ringbuffer pool: preallocated contiguous aligned block, element
     // stride = 4K-aligned header + 4K-aligned staging size. max_in_flight = pool
@@ -813,6 +838,8 @@ private:
     std::string             borrow_dev_name_;
     size_t                  borrow_req_sizes_[kBorrowRegionCount]{};
     uint32_t                borrow_req_max_pct_ = 50;
+    uint32_t                borrow_req_next_ntok_ = 1;
+    double                  borrow_d2h_est_ns_ = 0.0;
     borrowed_region_grant_t borrow_res_grants_[kBorrowRegionCount]{};
     borrow_summary_t        borrow_res_summary_{};
     bool                    borrow_res_ok_ = false;

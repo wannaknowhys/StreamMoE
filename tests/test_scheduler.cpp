@@ -700,6 +700,324 @@ static bool test_scheduler_decode_scratch_slots() {
     return true;
 }
 
+static bool test_scheduler_prefill_borrow_multicolumn_and_evict() {
+    constexpr uint32_t M_LAYERS   = 16;
+    constexpr uint32_t M_EXPERTS  = 4;
+    constexpr size_t   COL_STRIDE = 4096;
+    constexpr size_t   EXP_BYTES  = 3 * COL_STRIDE; // 3 SoA columns: gate, up, down
+
+    const std::string path = "temp/test_sched_borrow_mcol.bin";
+    {
+        std::error_code ec;
+        std::filesystem::create_directories("temp", ec);
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        TEST_ASSERT(ofs.is_open(), "create temp bin for borrow test");
+        std::vector<uint8_t> buf(M_LAYERS * M_EXPERTS * EXP_BYTES, 0);
+        for (uint32_t l = 0; l < M_LAYERS; ++l) {
+            for (uint32_t e = 0; e < M_EXPERTS; ++e) {
+                for (uint32_t c = 0; c < 3; ++c) {
+                    const size_t off = (static_cast<size_t>(l) * M_EXPERTS + e) * EXP_BYTES + c * COL_STRIDE;
+                    const uint8_t pat = static_cast<uint8_t>(0x20 + (((l * M_EXPERTS + e) * 3 + c) % 200));
+                    std::memset(buf.data() + off, pat, COL_STRIDE);
+                }
+            }
+        }
+        ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+
+    auto dio = async_dio_engine::create(64);
+    TEST_ASSERT(dio != nullptr, "create dio for borrow test");
+    dio_file_t* f = dio->open_file(path);
+    TEST_ASSERT(f != nullptr, "open temp bin for borrow test");
+
+    moe_model_topology_t topo{};
+    topo.n_layer          = M_LAYERS;
+    topo.n_expert         = M_EXPERTS;
+    topo.n_expert_used    = 1;
+    topo.embedding_length = 16;
+    topo.expert_slot_size = EXP_BYTES;
+
+    moe_model_topology_t::expert_group_t g{};
+    g.idx = 0;
+    for (uint32_t l = 0; l < M_LAYERS; ++l) g.layers.push_back(l);
+    g.expert_size = EXP_BYTES;
+    g.total_bytes = static_cast<uint64_t>(M_LAYERS) * M_EXPERTS * EXP_BYTES;
+    const char* tags[3] = { "gate", "up", "down" };
+    for (uint32_t c = 0; c < 3; ++c) {
+        moe_model_topology_t::expert_group_t::column_t col{};
+        col.col_index  = c;
+        col.name       = std::string("blk.0.ffn_") + tags[c] + "_exps.weight";
+        col.tag        = tags[c];
+        col.ggml_type  = 0;
+        col.ne[0]      = 16; col.ne[1] = 16; col.ne[2] = 1; col.ne[3] = 1;
+        col.per_expert = COL_STRIDE;
+        g.columns.push_back(col);
+    }
+    topo.groups.push_back(g);
+
+    topo.experts.resize(static_cast<size_t>(M_LAYERS) * M_EXPERTS);
+    for (uint32_t l = 0; l < M_LAYERS; ++l) {
+        for (uint32_t e = 0; e < M_EXPERTS; ++e) {
+            auto& info = topo.experts[static_cast<size_t>(l) * M_EXPERTS + e];
+            info.layer_idx  = static_cast<int32_t>(l);
+            info.expert_idx = static_cast<int32_t>(e);
+            info.total_expert_bytes = EXP_BYTES;
+            sub_tensor_req_t reqs[3]{};
+            for (uint32_t c = 0; c < 3; ++c) {
+                const uint64_t foff = (static_cast<uint64_t>(l) * M_EXPERTS + e) * EXP_BYTES + c * COL_STRIDE;
+                sub_tensor_info_t st{};
+                st.name            = std::string("ffn_") + tags[c] + "_exps.weight";
+                st.shard_idx       = 0;
+                st.abs_file_offset = foff;
+                st.byte_size       = COL_STRIDE;
+                st.slot_offset     = c * COL_STRIDE;
+                info.sub_tensors.push_back(st);
+
+                reqs[c].shard_idx   = 0;
+                reqs[c].file_offset = foff;
+                reqs[c].byte_size   = COL_STRIDE;
+                reqs[c].column      = c;
+                reqs[c].col_off     = 0;
+            }
+            info.read_plan = build_expert_read_plan(reqs, 3);
+        }
+    }
+    topo.expert_dio_staging_size = topo.experts[0].read_plan.total_staging_size;
+
+    // 1. 3-column symmetrical tail borrowing: 40 VRAM slots, 3 regions of 10*4096 bytes each.
+    // Single-column borrow would need 30 slots (75%, failing max_pct=50); 3-col needs <= 10 slots (25%).
+    {
+        std::vector<uint8_t> vram_buf(40 * EXP_BYTES, 0);
+        int dummy_dev_buf = 1;
+        vram_region_t r1{ 1, 0, vram_buf.data(), true, 40, &dummy_dev_buf, "TEST_BORROW_GPU" };
+        expert_scheduler sched;
+        TEST_ASSERT(sched.init(topo, *dio, {f}, 8 * EXP_BYTES, {r1}), "init 3-col borrow sched");
+        const auto* vsp = sched.vram_subpool(0);
+        TEST_ASSERT(vsp != nullptr && vsp->cols.size() == 3u, "3 SoA columns present");
+
+        size_t req[expert_scheduler::kBorrowRegionCount] = { 10 * COL_STRIDE, 10 * COL_STRIDE, 10 * COL_STRIDE, 0, 0, 0 };
+        expert_scheduler::borrowed_region_grant_t grants[expert_scheduler::kBorrowRegionCount]{};
+        expert_scheduler::borrow_summary_t summary{};
+        TEST_ASSERT(sched.borrow_device_regions("TEST_BORROW_GPU", req, 50, 2048, grants, &summary),
+                    "3-col symmetrical borrow succeeds within 50% cap");
+        TEST_ASSERT(summary.borrowed_slots <= 10u, "3-col symmetrical borrow uses <= 10 slots");
+        TEST_ASSERT(summary.total_bytes == 30 * COL_STRIDE, "granted exact total bytes");
+
+        for (size_t i = 0; i < 3; ++i) {
+            TEST_ASSERT(grants[i].size == 10 * COL_STRIDE, "grant i size matches");
+            bool in_valid_col = false;
+            for (const auto& col : vsp->cols) {
+                const size_t col_lo = col.off + static_cast<size_t>(vsp->active_slots) * col.stride;
+                const size_t col_hi = col.off + static_cast<size_t>(vsp->n_slots + vsp->n_scratch) * col.stride;
+                if (grants[i].base_off >= col_lo && grants[i].base_off + grants[i].size <= col_hi) {
+                    in_valid_col = true;
+                    break;
+                }
+            }
+            TEST_ASSERT(in_valid_col, "grant lies strictly within borrowed tail of a column");
+            for (size_t j = i + 1; j < 3; ++j) {
+                const bool disjoint = (grants[i].base_off + grants[i].size <= grants[j].base_off) ||
+                                      (grants[j].base_off + grants[j].size <= grants[i].base_off);
+                TEST_ASSERT(disjoint, "granted regions are strictly non-overlapping");
+            }
+        }
+        sched.release_device_regions("TEST_BORROW_GPU");
+        TEST_ASSERT(vsp->borrowed_slots == 0u && vsp->active_slots == vsp->n_slots, "release restores active_slots");
+    }
+
+    // 2. Pre-borrow D2D hot-expert compaction (byte-exact) from tail into cold head slot.
+    {
+        std::vector<uint8_t> vram_buf(40 * EXP_BYTES, 0);
+        int dummy_dev_buf = 1;
+        vram_region_t r1{ 1, 0, vram_buf.data(), true, 40, &dummy_dev_buf, "TEST_D2D_GPU" };
+        expert_scheduler sched;
+        TEST_ASSERT(sched.init(topo, *dio, {f}, 8 * EXP_BYTES, {r1}), "init D2D compaction sched");
+        sched.set_prefetch_enabled(false);
+        sched.start();
+
+        const auto* vsp = sched.vram_subpool(0);
+        TEST_ASSERT(vsp != nullptr && vsp->n_slots >= 20u, "D2D subpool ready");
+
+        auto pin_one = [&](uint32_t l, uint32_t e) -> bool {
+            uint64_t need[BITMAP_WORDS] = { 0 };
+            expert_scheduler::bit_set(need, e);
+            batch_await_t aw;
+            expert_handle_t h{};
+            const int32_t np = sched.pin_layer(l, need, aw, &h, 1);
+            if (np != 1 || !h.pinned) return false;
+            sched.unpin(h);
+            return true;
+        };
+
+        // Fill all resident VRAM slots so tail slots are occupied.
+        uint32_t loaded = 0;
+        uint32_t hot_l = 0, hot_e = 0;
+        int32_t  hot_tail_slot = -1;
+        for (uint32_t l = 0; l < M_LAYERS && loaded < vsp->n_slots; ++l) {
+            for (uint32_t e = 0; e < M_EXPERTS && loaded < vsp->n_slots; ++e) {
+                TEST_ASSERT(pin_one(l, e), "fill VRAM slot for D2D test");
+                ++loaded;
+                const int32_t sl = sched.slot_in_pool(l, e, 1);
+                if (sl >= static_cast<int32_t>(vsp->slot_begin + vsp->n_slots - 4)) {
+                    hot_l = l; hot_e = e; hot_tail_slot = sl;
+                }
+            }
+        }
+        TEST_ASSERT(hot_tail_slot >= 0, "found expert resident in VRAM tail");
+
+        // Warm the tail expert via telemetry so its LFU >> cold head experts.
+        const uint16_t ex_arr[1] = { static_cast<uint16_t>(hot_e) };
+        const uint16_t ones[1]   = { 1 };
+        const uint64_t ev_before = sched.telemetry_events();
+        for (uint32_t seq = 1; seq <= 20; ++seq) {
+            sched.publish_layer_ids(hot_l, seq, 1, 1000 + seq, ex_arr, ones, 1);
+        }
+        for (int i = 0; i < 300 && sched.telemetry_events() < ev_before + 20; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        size_t req[expert_scheduler::kBorrowRegionCount] = { 10 * COL_STRIDE, 10 * COL_STRIDE, 10 * COL_STRIDE, 0, 0, 0 };
+        expert_scheduler::borrowed_region_grant_t grants[expert_scheduler::kBorrowRegionCount]{};
+        expert_scheduler::borrow_summary_t summary{};
+        TEST_ASSERT(sched.borrow_device_regions("TEST_D2D_GPU", req, 50, 2048, grants, &summary), "D2D borrow succeeds");
+        TEST_ASSERT(summary.d2d_compacted >= 1u, "hot tail resident compacted via D2D");
+
+        const int32_t new_slot = sched.slot_in_pool(hot_l, hot_e, 1);
+        TEST_ASSERT(new_slot >= static_cast<int32_t>(vsp->slot_begin) &&
+                    new_slot < static_cast<int32_t>(vsp->slot_begin + vsp->active_slots),
+                    "compacted hot expert moved into reserved head range");
+        const size_t local_idx = static_cast<size_t>(new_slot - static_cast<int32_t>(vsp->slot_begin));
+        for (size_t c = 0; c < 3; ++c) {
+            const uint8_t* ptr = vram_buf.data() + vsp->cols[c].off + local_idx * vsp->cols[c].stride;
+            const uint8_t expected = static_cast<uint8_t>(0x20 + (((hot_l * M_EXPERTS + hot_e) * 3 + c) % 200));
+            TEST_ASSERT(ptr[0] == expected && ptr[COL_STRIDE - 1] == expected,
+                        "D2D compacted column data is byte-exact");
+        }
+        sched.release_device_regions("TEST_D2D_GPU");
+        sched.stop();
+    }
+
+    // 3. Unified next_n_tok eviction: sole copy under small ub=16 -> D2H to RAM; under large ub=2048 -> direct drop.
+    {
+        std::vector<uint8_t> vram_buf(40 * EXP_BYTES, 0);
+        mock_dev_buf dev_ctx{ &vram_buf, 0, 0 };
+        vram_region_t r1{ 1, 0, vram_buf.data(), true, 40, &dev_ctx, "TEST_D2H_GPU" };
+        expert_scheduler sched;
+        sched.set_pool_dma_read(1, mock_dma_read);
+        sched.set_pool_dma_write(1, mock_dma_write);
+        sched.set_pool_dma_wait(1, mock_dma_wait);
+        sched.set_pool_dma_poll(1, mock_dma_poll);
+        TEST_ASSERT(sched.init(topo, *dio, {f}, 8 * EXP_BYTES, {r1}), "init D2H/drop sched");
+        sched.set_prefetch_enabled(false);
+        sched.start();
+
+        const auto* vsp = sched.vram_subpool(0);
+        TEST_ASSERT(vsp != nullptr && vsp->n_slots >= 20u, "D2H subpool ready");
+
+        // Fill all resident VRAM slots, keeping head slots pinned so D2D cannot relocate tail residents.
+        std::vector<expert_handle_t> pinned_heads;
+        uint32_t tail_l = 0, tail_e = 0;
+        bool have_tail = false;
+        uint32_t loaded = 0;
+        for (uint32_t l = 0; l < M_LAYERS && loaded < vsp->n_slots; ++l) {
+            for (uint32_t e = 0; e < M_EXPERTS && loaded < vsp->n_slots; ++e) {
+                uint64_t need[BITMAP_WORDS] = { 0 };
+                expert_scheduler::bit_set(need, e);
+                batch_await_t aw;
+                expert_handle_t h{};
+                const int32_t np = sched.pin_layer(l, need, aw, &h, 1);
+                TEST_ASSERT(np == 1 && h.pinned, "pin VRAM slot for D2H test");
+                ++loaded;
+                const int32_t sl = sched.slot_in_pool(l, e, 1);
+                if (sl < static_cast<int32_t>(vsp->slot_begin + vsp->n_slots - 4)) {
+                    pinned_heads.push_back(h); // keep head slot pinned
+                } else {
+                    sched.unpin(h);
+                    tail_l = l; tail_e = e; have_tail = true;
+                }
+            }
+        }
+        TEST_ASSERT(have_tail, "found unpinned sole expert in tail");
+
+        // Subcase 3a: small next_n_tok=16 -> sole tail copies demote via D2H to RAM.
+        size_t req[expert_scheduler::kBorrowRegionCount] = { 4 * COL_STRIDE, 4 * COL_STRIDE, 4 * COL_STRIDE, 0, 0, 0 };
+        expert_scheduler::borrowed_region_grant_t grants[expert_scheduler::kBorrowRegionCount]{};
+        expert_scheduler::borrow_summary_t summary{};
+        TEST_ASSERT(sched.borrow_device_regions("TEST_D2H_GPU", req, 50, 16, grants, &summary), "borrow ub=16 succeeds");
+        TEST_ASSERT(summary.d2h_demoted >= 1u, "sole copy under ub=16 demoted via D2H to RAM");
+        for (int i = 0; i < 300 && sched.slot_in_pool(tail_l, tail_e, 0) < 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        TEST_ASSERT(sched.slot_in_pool(tail_l, tail_e, 0) >= 0, "demoted tail expert is now READY in RAM");
+        sched.release_device_regions("TEST_D2H_GPU");
+
+        for (auto& h : pinned_heads) sched.unpin(h);
+        sched.stop();
+    }
+
+    // 3b. Unified next_n_tok eviction under large ub=2048 (fresh scheduler so sole_miss_cost uses deterministic default 4.0):
+    // sole tail copies direct-drop instead of blocking on D2H.
+    {
+        std::vector<uint8_t> vram_buf(40 * EXP_BYTES, 0);
+        mock_dev_buf dev_ctx{ &vram_buf, 0, 0 };
+        vram_region_t r1{ 1, 0, vram_buf.data(), true, 40, &dev_ctx, "TEST_DROP_GPU" };
+        expert_scheduler sched;
+        sched.set_pool_dma_read(1, mock_dma_read);
+        sched.set_pool_dma_write(1, mock_dma_write);
+        sched.set_pool_dma_wait(1, mock_dma_wait);
+        sched.set_pool_dma_poll(1, mock_dma_poll);
+        TEST_ASSERT(sched.init(topo, *dio, {f}, 8 * EXP_BYTES, {r1}), "init drop sched");
+        sched.set_prefetch_enabled(false);
+        sched.start();
+
+        const auto* vsp = sched.vram_subpool(0);
+        TEST_ASSERT(vsp != nullptr && vsp->n_slots >= 20u, "drop subpool ready");
+
+        std::vector<expert_handle_t> pinned_heads;
+        uint32_t tail_l = 0, tail_e = 0;
+        bool have_tail = false;
+        uint32_t loaded = 0;
+        for (uint32_t l = 0; l < M_LAYERS && loaded < vsp->n_slots; ++l) {
+            for (uint32_t e = 0; e < M_EXPERTS && loaded < vsp->n_slots; ++e) {
+                uint64_t need[BITMAP_WORDS] = { 0 };
+                expert_scheduler::bit_set(need, e);
+                batch_await_t aw;
+                expert_handle_t h{};
+                const int32_t np = sched.pin_layer(l, need, aw, &h, 1);
+                TEST_ASSERT(np == 1 && h.pinned, "pin VRAM slot for drop test");
+                ++loaded;
+                const int32_t sl = sched.slot_in_pool(l, e, 1);
+                if (sl < static_cast<int32_t>(vsp->slot_begin + vsp->n_slots - 4)) {
+                    pinned_heads.push_back(h);
+                } else {
+                    sched.unpin(h);
+                    tail_l = l; tail_e = e; have_tail = true;
+                }
+            }
+        }
+        TEST_ASSERT(have_tail, "found unpinned sole expert in tail for drop test");
+
+        size_t req[expert_scheduler::kBorrowRegionCount] = { 4 * COL_STRIDE, 4 * COL_STRIDE, 4 * COL_STRIDE, 0, 0, 0 };
+        expert_scheduler::borrowed_region_grant_t grants[expert_scheduler::kBorrowRegionCount]{};
+        expert_scheduler::borrow_summary_t summary{};
+        TEST_ASSERT(sched.borrow_device_regions("TEST_DROP_GPU", req, 50, 2048, grants, &summary), "borrow ub=2048 succeeds");
+        TEST_ASSERT(summary.d2h_demoted == 0u && summary.direct_dropped >= 1u,
+                    "cold sole copy under ub=2048 direct-dropped");
+        TEST_ASSERT(sched.slot_in_pool(tail_l, tail_e, 0) < 0,
+                    "direct-dropped expert not written to RAM");
+        sched.release_device_regions("TEST_DROP_GPU");
+
+        for (auto& h : pinned_heads) sched.unpin(h);
+        sched.stop();
+    }
+
+    dio->close_file(f);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::printf("[+] test_scheduler_prefill_borrow_multicolumn_and_evict PASSED\n"); std::fflush(stdout);
+    return true;
+}
+
 int main() {
     std::filesystem::remove("temp/test_sched_hw_profile.json");
 #ifdef _WIN32
@@ -717,6 +1035,7 @@ int main() {
     ok = test_scheduler_nine_markov_prefetch() && ok;
     ok = test_scheduler_llc_evicts_replica_before_sole() && ok;
     ok = test_scheduler_decode_scratch_slots() && ok;
+    ok = test_scheduler_prefill_borrow_multicolumn_and_evict() && ok;
     if (ok) { std::printf("ALL SCHEDULER TESTS PASSED\n"); return 0; }
     std::printf("SOME SCHEDULER TESTS FAILED\n");
     return 1;
