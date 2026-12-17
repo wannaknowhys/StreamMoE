@@ -3387,8 +3387,9 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
 #endif
     struct scratch_wave_h2d_t {
         ggml_tensor     dst_slice;
-        const uint8_t * src_ptr = nullptr;
-        size_t          nbytes  = 0;
+        const uint8_t * src_ptr   = nullptr;
+        uint8_t *       stage_dst = nullptr;
+        size_t          nbytes    = 0;
     };
     struct scratch_extra_wave_t {
         uint32_t                        bucket_id = 0;
@@ -3580,18 +3581,23 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                                 dst_slice.nb[3]  = dst_col.stride;
                                 dst_slice.buffer = dst_buf;
                                 dst_slice.data   = stmoe_buffer_offset(dst_buf, dst_off);
-                                const uint8_t * dma_src = src_ptr;
+                                uint8_t * stage_dst = nullptr;
                                 if (p_scratch_stage != nullptr) {
-                                    uint8_t * stage_dst = p_scratch_stage + stage_off;
-                                    std::memcpy(stage_dst, src_ptr, dst_col.stride);
-                                    dma_src = stage_dst;
+                                    stage_dst = p_scratch_stage + stage_off;
                                     stage_off += dst_col.stride;
                                 }
                                 if (wave_idx == 0u) {
+                                    const uint8_t * dma_src = src_ptr;
+                                    if (stage_dst != nullptr) {
+                                        std::memcpy(stage_dst, src_ptr, dst_col.stride);
+                                        dma_src = stage_dst;
+                                    }
                                     ggml_backend_tensor_set_async(target_dv->be, &dst_slice, dma_src, 0, dst_col.stride);
                                 } else {
+                                    // Defer host staging memcpy until after Wave 0 GPU compute is submitted
+                                    // so Waves 1..N staging overlaps with Wave 0 execution instead of stalling launch.
                                     tl_extra_waves[static_cast<size_t>(wave_idx - 1u)].h2d_ops.push_back(
-                                        { dst_slice, dma_src, dst_col.stride });
+                                        { dst_slice, src_ptr, stage_dst, dst_col.stride });
                                 }
                             }
                         }
@@ -4929,7 +4935,14 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     fix_view_buffers(ew.gf);
                     seed_fusion_use_counts(ew.gf);
                     for (auto & op : ew.h2d_ops) {
-                        ggml_backend_tensor_set_async(t.be, &op.dst_slice, op.src_ptr, 0, op.nbytes);
+                        const uint8_t * dma_src = op.src_ptr;
+                        if (op.stage_dst != nullptr) {
+                            if (si == 0) {
+                                std::memcpy(op.stage_dst, op.src_ptr, op.nbytes);
+                            }
+                            dma_src = op.stage_dst;
+                        }
+                        ggml_backend_tensor_set_async(t.be, &op.dst_slice, dma_src, 0, op.nbytes);
                     }
                     if (ggml_backend_graph_compute_async(t.be, ew.gf) != GGML_STATUS_SUCCESS) {
                         LOG_ERROR("stream_moe: scratch wave graph submit failed pool " << t.pool);
