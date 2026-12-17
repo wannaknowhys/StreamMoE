@@ -1191,6 +1191,152 @@ static bool is_segment_on_device(const std::vector<ggml_tensor*> & nodes, const 
 // just-flushed segment.  This guarantees copies run AFTER the producer is
 // computed and BEFORE the consumer reads the copy — ordering correct by
 // construction.  Replaces run_layer_xfers + run_dense_by_device.
+// Optional router-probability dump (SMRT v1) for flexible-expert analysis.
+// Enabled solely via STREAM_MOE_DUMP_ROUTER=<path>; zero overhead when unset.
+static bool router_dump_enabled() {
+    static const char * s_env = std::getenv("STREAM_MOE_DUMP_ROUTER");
+    return s_env && s_env[0] != '\0';
+}
+
+struct smrt_file_header_t {
+    char     magic[4];
+    uint32_t version;
+    uint32_t n_layer;
+    uint32_t n_expert;
+    uint32_t k_dump;
+};
+struct smrt_chunk_header_t {
+    uint32_t layer;
+    uint32_t n_tokens;
+    uint32_t batch_seq;
+    uint8_t  phase;      // 0 = prefill (n_tokens > 8), 1 = decode (n_tokens <= 8)
+    uint8_t  reserved[3];
+};
+struct smrt_tok_rec_t {
+    uint16_t top16_ids[16];
+    uint16_t top16_probs[16]; // IEEE fp16
+    float    H;               // full Shannon entropy (nats)
+    float    M_32;            // cumulative probability of top-32 experts
+};
+static_assert(sizeof(smrt_file_header_t) == 20, "smrt_file_header_t size");
+static_assert(sizeof(smrt_chunk_header_t) == 16, "smrt_chunk_header_t size");
+static_assert(sizeof(smrt_tok_rec_t) == 72, "smrt_tok_rec_t size");
+
+static void dump_router_probs_tensor(int32_t layer, const ggml_tensor * probs) {
+    static const char * s_env = std::getenv("STREAM_MOE_DUMP_ROUTER");
+    if (!s_env || !s_env[0] || layer < 0 || !probs || !probs->data) return;
+    if (probs->type != GGML_TYPE_F32) return;
+    const int64_t n_exp = probs->ne[0];
+    const int64_t n_tok = probs->ne[1];
+    if (n_exp <= 0 || n_tok <= 0) return;
+    if (probs->nb[0] != sizeof(float) || probs->nb[1] != (size_t) n_exp * sizeof(float)) return;
+
+    static std::mutex s_mu;
+    static FILE *     s_fp = nullptr;
+    static bool       s_open_failed = false;
+    static uint32_t   s_n_layer = 0;
+    static uint32_t   s_n_expert = 0;
+    static uint32_t   s_batch_seq = 0;
+    static int32_t    s_prev_layer = -1;
+    static std::vector<float>          s_host;
+    static std::vector<uint32_t>       s_idx;
+    static std::vector<smrt_tok_rec_t> s_recs;
+
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (s_open_failed) return;
+    if (!s_fp) {
+        s_fp = std::fopen(s_env, "wb");
+        if (!s_fp) {
+            s_open_failed = true;
+            LOG_ERROR("stream_moe: failed to open STREAM_MOE_DUMP_ROUTER=" << s_env);
+            return;
+        }
+        s_n_expert = (uint32_t) n_exp;
+        s_n_layer  = (uint32_t) (layer + 1);
+        smrt_file_header_t fh = { {'S', 'M', 'R', 'T'}, 1u, s_n_layer, s_n_expert, 16u };
+        std::fwrite(&fh, sizeof(fh), 1, s_fp);
+        std::fflush(s_fp);
+        std::atexit([]() {
+            std::lock_guard<std::mutex> lk2(s_mu);
+            if (s_fp) {
+                std::fflush(s_fp);
+                std::fclose(s_fp);
+                s_fp = nullptr;
+            }
+        });
+        LOG_INFO("stream_moe: SMRT v1 router dump enabled -> " << s_env
+                 << " (n_expert=" << s_n_expert << ")");
+    }
+
+    if ((uint32_t)(layer + 1) > s_n_layer) {
+        s_n_layer = (uint32_t)(layer + 1);
+        const long cur_pos = std::ftell(s_fp);
+        if (cur_pos >= (long) sizeof(smrt_file_header_t)) {
+            smrt_file_header_t fh = { {'S', 'M', 'R', 'T'}, 1u, s_n_layer, s_n_expert, 16u };
+            std::fseek(s_fp, 0, SEEK_SET);
+            std::fwrite(&fh, sizeof(fh), 1, s_fp);
+            std::fseek(s_fp, cur_pos, SEEK_SET);
+        }
+    }
+
+    if (s_prev_layer >= 0 && layer <= s_prev_layer) {
+        ++s_batch_seq;
+    }
+    s_prev_layer = layer;
+
+    const size_t total_elems = (size_t) n_exp * (size_t) n_tok;
+    s_host.resize(total_elems);
+    tensor_read_host(probs, s_host.data(), 0, total_elems * sizeof(float));
+
+    s_idx.resize((size_t) n_exp);
+    s_recs.resize((size_t) n_tok);
+
+    const size_t k16 = std::min<size_t>(16, (size_t) n_exp);
+    const size_t k32 = std::min<size_t>(32, (size_t) n_exp);
+
+    for (int64_t t = 0; t < n_tok; ++t) {
+        const float * row = s_host.data() + (size_t) t * (size_t) n_exp;
+        double H = 0.0;
+        for (int64_t e = 0; e < n_exp; ++e) {
+            const float pr = row[e];
+            if (pr > 0.0f) {
+                H -= (double) pr * std::log((double) pr);
+            }
+            s_idx[(size_t) e] = (uint32_t) e;
+        }
+        std::partial_sort(s_idx.begin(), s_idx.begin() + (ptrdiff_t) k32, s_idx.end(),
+                          [row](uint32_t a, uint32_t b) {
+                              if (row[a] != row[b]) return row[a] > row[b];
+                              return a < b;
+                          });
+        smrt_tok_rec_t & rec = s_recs[(size_t) t];
+        std::memset(&rec, 0, sizeof(rec));
+        for (size_t i = 0; i < k16; ++i) {
+            rec.top16_ids[i]   = (uint16_t) s_idx[i];
+            rec.top16_probs[i] = ggml_fp32_to_fp16(row[s_idx[i]]);
+        }
+        double m32 = 0.0;
+        for (size_t i = 0; i < k32; ++i) {
+            m32 += (double) row[s_idx[i]];
+        }
+        rec.H    = (float) H;
+        rec.M_32 = (float) m32;
+    }
+
+    smrt_chunk_header_t ch = {
+        (uint32_t) layer,
+        (uint32_t) n_tok,
+        s_batch_seq,
+        (uint8_t) (n_tok <= 8 ? 1u : 0u),
+        { 0u, 0u, 0u }
+    };
+    std::fwrite(&ch, sizeof(ch), 1, s_fp);
+    std::fwrite(s_recs.data(), sizeof(smrt_tok_rec_t), (size_t) n_tok, s_fp);
+    if (ch.phase == 0u || layer == 0) {
+        std::fflush(s_fp);
+    }
+}
+
 static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t cpu,
                                              const std::vector<ggml_tensor*> & list,
                                              int32_t layer, const char * stage,
@@ -1244,6 +1390,33 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
                         if (pst != GGML_STATUS_SUCCESS) return pst;
                     } else {
                         sub.push_back(nd);
+                    }
+                }
+                return sub.empty() ? GGML_STATUS_SUCCESS : run_dense_subgraph(ctx, be, sub, layer, stage);
+            }
+        }
+        if (router_dump_enabled()) {
+            auto is_moe_probs_softmax = [](const ggml_tensor * t) {
+                return t && t->op == GGML_OP_SOFT_MAX && std::strncmp(t->name, "ffn_moe_probs-", 14) == 0;
+            };
+            bool has_probs = false;
+            for (const ggml_tensor * nd : seg) {
+                if (is_moe_probs_softmax(nd)) {
+                    has_probs = true;
+                    break;
+                }
+            }
+            if (has_probs) {
+                std::vector<ggml_tensor*> sub;
+                sub.reserve(seg.size());
+                for (ggml_tensor * nd : seg) {
+                    sub.push_back(nd);
+                    if (is_moe_probs_softmax(nd)) {
+                        enum ggml_status st = run_dense_subgraph(ctx, be, sub, layer, stage);
+                        if (st != GGML_STATUS_SUCCESS) return st;
+                        const int32_t pl = std::atoi(nd->name + 14);
+                        dump_router_probs_tensor(pl, nd);
+                        sub.clear();
                     }
                 }
                 return sub.empty() ? GGML_STATUS_SUCCESS : run_dense_subgraph(ctx, be, sub, layer, stage);
@@ -3122,7 +3295,7 @@ static tier2_fusion_check_t check_tier2_fusion(
 #ifdef STREAM_MOE_TEMP
         if (std::getenv("STREAM_MOE_TMP_NO_HEAD_FUSE")) ok = false;
 #endif
-        res.can_fuse_head = ok;
+        res.can_fuse_head = ok && !router_dump_enabled();
     }
     return res;
 }
@@ -5906,157 +6079,6 @@ static void dump_all_layer_nodes_debug(int32_t layer) {
 }
 #endif
 
-// Optional router-probability dump (SMRT v1) for flexible-expert analysis.
-// Enabled solely via STREAM_MOE_DUMP_ROUTER=<path>; zero overhead when unset.
-struct smrt_file_header_t {
-    char     magic[4];
-    uint32_t version;
-    uint32_t n_layer;
-    uint32_t n_expert;
-    uint32_t k_dump;
-};
-struct smrt_chunk_header_t {
-    uint32_t layer;
-    uint32_t n_tokens;
-    uint32_t batch_seq;
-    uint8_t  phase;      // 0 = prefill (n_tokens > 8), 1 = decode (n_tokens <= 8)
-    uint8_t  reserved[3];
-};
-struct smrt_tok_rec_t {
-    uint16_t top16_ids[16];
-    uint16_t top16_probs[16]; // IEEE fp16
-    float    H;               // full Shannon entropy (nats)
-    float    M_32;            // cumulative probability of top-32 experts
-};
-static_assert(sizeof(smrt_file_header_t) == 20, "smrt_file_header_t size");
-static_assert(sizeof(smrt_chunk_header_t) == 16, "smrt_chunk_header_t size");
-static_assert(sizeof(smrt_tok_rec_t) == 72, "smrt_tok_rec_t size");
-
-static void dump_router_probs_if_enabled(int32_t layer,
-                                         const std::vector<ggml_tensor*> & dense_head) {
-    static const char * s_env = std::getenv("STREAM_MOE_DUMP_ROUTER");
-    if (!s_env || !s_env[0] || layer < 0) return;
-
-    const ggml_tensor * probs = nullptr;
-    for (const ggml_tensor * nd : dense_head) {
-        if (!nd || !nd->name || !nd->data) continue;
-        if (std::strstr(nd->name, "ffn_moe_probs") != nullptr) {
-            probs = nd;
-            break;
-        }
-    }
-    if (!probs || probs->type != GGML_TYPE_F32) return;
-    const int64_t n_exp = probs->ne[0];
-    const int64_t n_tok = probs->ne[1];
-    if (n_exp <= 0 || n_tok <= 0) return;
-    if (probs->nb[0] != sizeof(float) || probs->nb[1] != (size_t) n_exp * sizeof(float)) return;
-
-    static std::mutex s_mu;
-    static FILE *     s_fp = nullptr;
-    static bool       s_open_failed = false;
-    static uint32_t   s_n_layer = 0;
-    static uint32_t   s_n_expert = 0;
-    static uint32_t   s_batch_seq = 0;
-    static int32_t    s_prev_layer = -1;
-    static std::vector<float>          s_host;
-    static std::vector<uint32_t>       s_idx;
-    static std::vector<smrt_tok_rec_t> s_recs;
-
-    std::lock_guard<std::mutex> lk(s_mu);
-    if (s_open_failed) return;
-    if (!s_fp) {
-        s_fp = std::fopen(s_env, "wb");
-        if (!s_fp) {
-            s_open_failed = true;
-            LOG_ERROR("stream_moe: failed to open STREAM_MOE_DUMP_ROUTER=" << s_env);
-            return;
-        }
-        s_n_expert = (uint32_t) n_exp;
-        s_n_layer  = (uint32_t) (layer + 1);
-        smrt_file_header_t fh = { {'S', 'M', 'R', 'T'}, 1u, s_n_layer, s_n_expert, 16u };
-        std::fwrite(&fh, sizeof(fh), 1, s_fp);
-        std::fflush(s_fp);
-        std::atexit([]() {
-            std::lock_guard<std::mutex> lk2(s_mu);
-            if (s_fp) {
-                std::fflush(s_fp);
-                std::fclose(s_fp);
-                s_fp = nullptr;
-            }
-        });
-        LOG_INFO("stream_moe: SMRT v1 router dump enabled -> " << s_env
-                 << " (n_expert=" << s_n_expert << ")");
-    }
-
-    if ((uint32_t)(layer + 1) > s_n_layer || (uint32_t) n_exp != s_n_expert) {
-        if ((uint32_t)(layer + 1) > s_n_layer) s_n_layer = (uint32_t)(layer + 1);
-        const long cur_pos = std::ftell(s_fp);
-        if (cur_pos >= (long) sizeof(smrt_file_header_t)) {
-            smrt_file_header_t fh = { {'S', 'M', 'R', 'T'}, 1u, s_n_layer, s_n_expert, 16u };
-            std::fseek(s_fp, 0, SEEK_SET);
-            std::fwrite(&fh, sizeof(fh), 1, s_fp);
-            std::fseek(s_fp, cur_pos, SEEK_SET);
-        }
-    }
-
-    if (s_prev_layer >= 0 && layer <= s_prev_layer) {
-        ++s_batch_seq;
-    }
-    s_prev_layer = layer;
-
-    const size_t total_elems = (size_t) n_exp * (size_t) n_tok;
-    s_host.resize(total_elems);
-    tensor_read_host(probs, s_host.data(), 0, total_elems * sizeof(float));
-
-    s_idx.resize((size_t) n_exp);
-    s_recs.resize((size_t) n_tok);
-
-    const size_t k16 = std::min<size_t>(16, (size_t) n_exp);
-    const size_t k32 = std::min<size_t>(32, (size_t) n_exp);
-
-    for (int64_t t = 0; t < n_tok; ++t) {
-        const float * row = s_host.data() + (size_t) t * (size_t) n_exp;
-        double H = 0.0;
-        for (int64_t e = 0; e < n_exp; ++e) {
-            const float p = row[e];
-            if (p > 0.0f) {
-                H -= (double) p * std::log((double) p);
-            }
-            s_idx[(size_t) e] = (uint32_t) e;
-        }
-        std::partial_sort(s_idx.begin(), s_idx.begin() + (ptrdiff_t) k32, s_idx.end(),
-                          [row](uint32_t a, uint32_t b) {
-                              if (row[a] != row[b]) return row[a] > row[b];
-                              return a < b;
-                          });
-        smrt_tok_rec_t & rec = s_recs[(size_t) t];
-        std::memset(&rec, 0, sizeof(rec));
-        for (size_t i = 0; i < k16; ++i) {
-            rec.top16_ids[i]   = (uint16_t) s_idx[i];
-            rec.top16_probs[i] = ggml_fp32_to_fp16(row[s_idx[i]]);
-        }
-        double m32 = 0.0;
-        for (size_t i = 0; i < k32; ++i) {
-            m32 += (double) row[s_idx[i]];
-        }
-        rec.H    = (float) H;
-        rec.M_32 = (float) m32;
-    }
-
-    smrt_chunk_header_t ch = {
-        (uint32_t) layer,
-        (uint32_t) n_tok,
-        s_batch_seq,
-        (uint8_t) (n_tok <= 8 ? 1u : 0u),
-        { 0u, 0u, 0u }
-    };
-    std::fwrite(&ch, sizeof(ch), 1, s_fp);
-    std::fwrite(s_recs.data(), sizeof(smrt_tok_rec_t), (size_t) n_tok, s_fp);
-    if (ch.phase == 0u || layer == 0) {
-        std::fflush(s_fp);
-    }
-}
-
 // Execute the dense head of a layer (attention, pre/post norms, router).
 static enum ggml_status exec_dense_head(int32_t layer, ggml_context * ctx,
                                         ggml_backend_t cpu,
@@ -6097,7 +6119,6 @@ static enum ggml_status exec_dense_head(int32_t layer, ggml_context * ctx,
         LOG_ERROR("stream_moe: dense head failed L" << layer);
         return hst;
     }
-    dump_router_probs_if_enabled(layer, dense_head);
 #ifdef STREAM_MOE_TEMP
     dbg_leaf6("head-done", layer);
 #endif
@@ -6776,9 +6797,6 @@ enum ggml_status moe_exec_mul_mat_id(
 
         if (fused_tail && fused_head_next) {
             // Both Tail(L_cur) and Head(L_next) fused into the single GPU queue of MoE(L_cur)
-            if (const moe_layer_plan_t * pnext = moe_chain_layer_plan(L_next)) {
-                dump_router_probs_if_enabled(L_next, pnext->head);
-            }
             continue;
         } else if (fused_tail && !fused_head_next) {
             // Tail(L_cur) was fused into MoE, but Head(L_next) was not
@@ -6788,9 +6806,6 @@ enum ggml_status moe_exec_mul_mat_id(
             // Tail(L_cur) was not fused with MoE: fall back to fused Tail(L_cur) + Head(L_next)
             st = exec_fused_tail_and_head(L_cur, L_next, ctx, cpu_backend, executed_relays);
             if (st != GGML_STATUS_SUCCESS) return st;
-            if (const moe_layer_plan_t * pnext = moe_chain_layer_plan(L_next)) {
-                dump_router_probs_if_enabled(L_next, pnext->head);
-            }
         }
     }
 
