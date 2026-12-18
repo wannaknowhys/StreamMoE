@@ -3302,6 +3302,11 @@ struct p3a_graph_cache_t {
     std::mutex mu;
     std::unordered_map<p3a_slot_id_t, p3a_moe_entry_t,  p3a_slot_hash_t> moe_entries;
     std::unordered_map<p3a_slot_id_t, p3a_fold_entry_t, p3a_slot_hash_t> fold_entries;
+    // Persistent backing buffers per slot so rebuilding pctx across build_id changes
+    // preserves cgraph->nodes[0] (ggml-cuda's CUDA graph cache key), allowing
+    // cudaGraphExecUpdate (~13 us) instead of cudaGraphInstantiate (~260 us).
+    std::unordered_map<p3a_slot_id_t, std::shared_ptr<std::vector<uint8_t>>, p3a_slot_hash_t> moe_backing;
+    std::unordered_map<p3a_slot_id_t, std::shared_ptr<std::vector<uint8_t>>, p3a_slot_hash_t> fold_backing;
     std::unordered_map<p3a_closure_slot_id_t, std::shared_ptr<const p3a_closure_meta_t>, p3a_closure_slot_hash_t> closure_metas;
     std::unordered_map<p3a_tier2_slot_id_t, std::shared_ptr<const p3a_tier2_meta_t>, p3a_tier2_slot_hash_t> tier2_metas;
 
@@ -3319,6 +3324,8 @@ struct p3a_graph_cache_t {
             if (kv.second.pctx) ggml_free(kv.second.pctx);
         }
         fold_entries.clear();
+        moe_backing.clear();
+        fold_backing.clear();
         closure_metas.clear();
         tier2_metas.clear();
     }
@@ -3341,6 +3348,14 @@ struct p3a_graph_cache_t {
                 ++it;
             }
         }
+        for (auto it = moe_backing.begin(); it != moe_backing.end();) {
+            if (it->first.chain_key == chain_key) it = moe_backing.erase(it);
+            else ++it;
+        }
+        for (auto it = fold_backing.begin(); it != fold_backing.end();) {
+            if (it->first.chain_key == chain_key) it = fold_backing.erase(it);
+            else ++it;
+        }
         for (auto it = closure_metas.begin(); it != closure_metas.end();) {
             if (it->first.chain_key == chain_key) it = closure_metas.erase(it);
             else ++it;
@@ -3349,6 +3364,48 @@ struct p3a_graph_cache_t {
             if (it->first.chain_key == chain_key) it = tier2_metas.erase(it);
             else ++it;
         }
+    }
+
+    std::shared_ptr<std::vector<uint8_t>> prepare_moe_backing(const p3a_slot_id_t & id, size_t min_bytes) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto eit = moe_entries.find(id);
+        if (eit != moe_entries.end()) {
+            if (eit->second.pctx) {
+                ggml_free(eit->second.pctx);
+                eit->second.pctx = nullptr;
+                eit->second.gf = nullptr;
+            }
+            moe_entries.erase(eit);
+        }
+        auto & buf = moe_backing[id];
+        if (!buf) {
+            buf = std::make_shared<std::vector<uint8_t>>(min_bytes, 0);
+        } else {
+            if (buf->size() < min_bytes) buf->resize(min_bytes);
+            std::memset(buf->data(), 0, buf->size());
+        }
+        return buf;
+    }
+
+    std::shared_ptr<std::vector<uint8_t>> prepare_fold_backing(const p3a_slot_id_t & id, size_t min_bytes) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto eit = fold_entries.find(id);
+        if (eit != fold_entries.end()) {
+            if (eit->second.pctx) {
+                ggml_free(eit->second.pctx);
+                eit->second.pctx = nullptr;
+                eit->second.gf = nullptr;
+            }
+            fold_entries.erase(eit);
+        }
+        auto & buf = fold_backing[id];
+        if (!buf) {
+            buf = std::make_shared<std::vector<uint8_t>>(min_bytes, 0);
+        } else {
+            if (buf->size() < min_bytes) buf->resize(min_bytes);
+            std::memset(buf->data(), 0, buf->size());
+        }
+        return buf;
     }
 
     bool find_moe(const p3a_slot_id_t & id, const p3a_moe_key_t & key, p3a_moe_entry_t & out) {
@@ -4179,10 +4236,12 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     } _owned_guard{ c };
     struct p3a_temp_ctx_guard_t {
         std::vector<ggml_context *> ctxs;
+        std::vector<std::shared_ptr<std::vector<uint8_t>>> mems;
         ~p3a_temp_ctx_guard_t() {
             for (ggml_context * pc : ctxs) {
                 if (pc) ggml_free(pc);
             }
+            mems.clear();
         }
     } p3a_temp_ctxs;
 
@@ -5008,7 +5067,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             const size_t gf_cap = std::max<size_t>(512u, 256u + tier2.tail_need + tier2.head_need);
             const size_t pctx_bytes = std::max<size_t>(
                 512u * 1024u, ggml_graph_overhead_custom(gf_cap, false) + 256u * ggml_tensor_overhead());
-            ggml_context * pctx = ggml_init({ pctx_bytes, nullptr, true });
+            auto moe_mem = g_p3a_cache.prepare_moe_backing(slot_id, pctx_bytes);
+            ggml_context * pctx = ggml_init({ moe_mem->size(), moe_mem->data(), true });
             if (!pctx) {
                 LOG_ERROR("stream_moe: p3a ggml_init failed L" << layer);
                 return GGML_STATUS_ALLOC_FAILED;
@@ -5107,6 +5167,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 g_p3a_cache.store_moe(slot_id, std::move(entry));
             } else {
                 p3a_temp_ctxs.ctxs.push_back(pctx);
+                p3a_temp_ctxs.mems.push_back(std::move(moe_mem));
             }
             t.gf = pgf;
             t_gf_views_fixed = true;
@@ -5732,7 +5793,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                         const size_t gf_cap = std::max<size_t>(256u, 64u + ftier2.tail_need + ftier2.head_need);
                         const size_t pctx_bytes = std::max<size_t>(
                             256u * 1024u, ggml_graph_overhead_custom(gf_cap, false) + 64u * ggml_tensor_overhead());
-                        ggml_context * pctx = ggml_init({ pctx_bytes, nullptr, true });
+                        auto fold_mem = g_p3a_cache.prepare_fold_backing(fslot_id, pctx_bytes);
+                        ggml_context * pctx = ggml_init({ fold_mem->size(), fold_mem->data(), true });
                         if (!pctx) {
                             LOG_ERROR("stream_moe: p3a fold ggml_init failed L" << layer);
                             return GGML_STATUS_ALLOC_FAILED;
