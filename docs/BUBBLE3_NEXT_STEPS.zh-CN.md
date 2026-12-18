@@ -31,3 +31,50 @@
   - `ctx_dft` 在 `n_tokens=4` 与 `n_tokens=1` 间每步交替触发约 2 次 `ggml_backend_sched` 图重置与重分配（`perf_review_brief.md`），叠加 `common/speculative.cpp` 中的同步 `llama_set/get_embeddings_nextn_rows()` 与逐步 CPU 采样同步。
 - **下一步**：
   - 落地上述第 1、2 项 `src/` 侧优化后，对新版 Release 进行**冷启动（Step 1）与热稳态（Step 2+）**双轮 `nsys` 剖析，量化剩余 `s13 -> s16` 占比再决定是否对上游 `third_party/llama.cpp` 打补丁。
+
+## 4. HEAD（`4dc87e7`）热态 `dsh5` `nsys` 剖析与 Decode GPU 空泡解剖
+
+采样配置：`Qwen4-35B-A3B-UD-Q4_K_XL`（`CUDA0:11520,RAM:24576`，`--spec-type draft-mtp`，`temp/prefill_p3b_dsh5_warm.sqlite`，Ryzen 9 5950X + 128 GB DDR4-3600 + RTX 5070 Ti 16 GB）。
+
+### 4.1 整体耗时拆分
+- **Prefill Step 1（冷态 13.9K，墙钟 `41,197.8 ms`）**：Kernel 并集 `60.0%`（`24,723.7 ms`），Memcpy 并集 `8.2%`（`3,394.7 ms`，H2D `30.54 GB @ 12.6 GB/s`，D2H `12.81 GB @ 12.9 GB/s`），GPU 活跃 `66.1%`，空闲 `33.9%`（`13,948.6 ms`）。
+- **Prefill Steps 2–5（热态 8.0K，墙钟 `19,523.0 ms`）**：Kernel 并集 `87.5%`（`17,078.2 ms`），Memcpy 并集 `4.1%`（`793.3 ms`），GPU 活跃 `89.9%`，空闲 `10.1%`（`1,962.9 ms`）。
+- **Decode Steps 1–5（5×64 tok，墙钟 `8,555.0 ms`）**：Kernel 并集 `64.7%`（`5,536.3 ms`），Memcpy 并集 `17.3%`（`1,477.0 ms`，H2D `13.79 GB / 1,192.7 ms @ 11.6 GB/s`，D2H `3.38 GB / 280.2 ms @ 12.1 GB/s`），GPU 活跃 `73.6%`，**空闲 `26.4%`（`2,256.6 ms`，366,789 个空隙）**。
+- **`-1` 哨兵开销验证**：已核实 `third_party/llama.cpp/ggml/src/ggml-cuda/{mmid.cu, mmvq.cu, mmq.cu}` 对 `-1` 零 GEMM/GEMV 浪费；外围辅助算子（`mm_ids_helper` `0.9%`、`quantize_mmq_q8_1` `0.3%`）合计 `< 1–2%` 墙钟。
+
+### 4.2 Decode GPU 空泡分类（总计 `2,256.6 ms`；`>= 20 us` 占 `1,957.1 ms`，其中 `78.0%` / `1,527.4 ms` 为 CUDA Runtime API 之外的纯 CPU C++ 逻辑）
+1. **`> 25 ms` 巨型停顿（15 次，`536.4 ms`，占空闲 `23.8%` / 墙钟 `6.3%`）**：
+   - **A 类（9 次，`268.1 ms`，单次 `26–39 ms`）**：`n_tokens` 切换时的 CPU 侧图/布局重建（D1–D5 开头的 `1 -> 4` 与 D1–D4 尾部的 `4 -> 2/3`）。
+   - **B 类（6 次，`268.3 ms`，单次 `29–72 ms`）**：`llama-server` 回合末的 Gated DeltaNet 循环状态 checkpoint（D1/D3/D4 末段 ~150 ms），触发 `third_party/llama.cpp/ggml/src/ggml-cuda/batch-copy.cu:58,79`（`cudaHostRegister ~2.7 ms` / `cudaHostUnregister ~1.1 ms`）+ `D2D(704K/840K)`。
+2. **逐层路由往返（`< 1 ms`，`~550 ms`）**：`D2H->H2D < 1 ms` `309.0 ms`（4,749 次，均 `65.1 us`）、`H2D_SMALL->quantize_q8_1/k_bin_bcast` `215.1 ms`（3,741 次）、`scale_f32->D2H_SMALL` `80.2 ms`（4,075 次）。
+3. **`1–10 ms` 中型停顿（193 次，`350.3 ms`）**：`D2H(32K)->H2D(4B)` `121.6 ms`（64 次，均 `1.9 ms`）、`topk_moe_cuda->H2D(32K)` `68.5 ms`（31 次，均 `2.2 ms`）。
+4. **专家间 H2D DMA 空隙（`~275 ms`）**：`H2D_EXPERT(>=256K)->H2D_EXPERT` `182.0 ms`（5,183 次，均 `35.1 us`）+ 大小 H2D 交替空隙 `93.6 ms`。
+5. **`< 20 us` 发射底噪 + CUDA Graph 重建（`~510 ms`）**：`< 20 us` 空隙 `299.4 ms`（353,380 次）；`>= 20 us` 空隙内的 `cudaGraphLaunch` `108.4 ms`、`cudaGraphInstantiate` `93.2 ms`、`cudaGraphExecDestroy`/`Destroy` `19.6 ms`。
+
+### 4.3 空泡 #1（`H2D_EXPERT -> H2D_EXPERT`，`182.0 ms`）深挖与根因确认
+- **流与线程归因（`temp/analyze_h2d_expert_gaps2.py`）**：
+  - **`s15 -> s15`（`tid=15784`，`expert_scheduler::move_worker_main()`）**：占 **`170.0 ms`**（占 `182.0 ms` 的 **`93.4%`**，3,675 次，均 `46.3 us`，p50 `21.4 us`，p90 `133.0 us`，覆盖 `16,557` 次专家列 H2D）。
+  - **`s14 -> s14`（`tid=29584`，主线程 scratch-slot DMA）**：仅 **`5.4 ms`**（803 次，p50 `1.3 us`）。
+- **关键路径验证（`temp/analyze_h2d_enclosing.py`）**：
+  - `171.85 ms` 的 `s15 -> s15` 空隙 **100%** 落在 `< 10 ms` 的主计算流（`s14`）停顿窗口内（`< 0.5 ms` 占 `70.1 ms`、`0.5–2 ms` 占 `94.0 ms`、`2–10 ms` 占 `7.8 ms`，外包 `s14` 停顿总计 `~490 ms`，主要为 `s14:ck8_32768 -> s14:ck1_4/2048` 与 `s14:ck1_384 -> quantize_q8_1`），确认 `s15` RAM->VRAM 晋升饥饿**直接位于 Decode 关键路径上**。
+- **精确根因（`patches/route-b/common/stmoe_routeb_cuda_dma.frag:253, 349-355`）**：
+  - RAM 专家池（`RAM:24576`）为可分页内存（未 pin），`stmoe_cuda_host_ptr_is_pinned(host_ptr)` 返回 `false`，导致每次 `s15` H2D 列搬运都走 64 MiB 锁页 bounce ring，并在 `line 353` 执行**单线程 `std::memcpy(bounce_ptr, host_ptr, bytes)`**。
+  - 实测生产者 vs 消费者速率（`temp/analyze_memcpy_vs_pcie.py`）：
+    - `589,824 B`：CPU `memcpy` p50 `49.1 us`（`12.0 GB/s`，均 `60.7 us`，p90 `112.4 us`）vs PCIe H2D p50 `46.8 us`（`12.6 GB/s`，均 `49.9 us`）。
+    - `720,896 B`：CPU `memcpy` p50 `63.6 us`（`11.3 GB/s`，均 `75.6 us`，p90 `122.4 us`）vs PCIe H2D p50 `56.7 us`（`12.7 GB/s`，均 `59.2 us`）。
+    - `860,160 B`：CPU `memcpy` p50 `74.1 us`（`11.6 GB/s`，均 `85.3 us`，p90 `132.5 us`）vs PCIe H2D p50 `67.4 us`（`12.8 GB/s`，均 `70.1 us`）。
+  - 由于单线程 `std::memcpy`（`11.3–12.0 GB/s`）叠加逐列 CUDA API 开销（`cudaPointerGetAttributes` ×2、冗余双重 `stmoe_cuda_advance_bounce_head_locked` 触发的 `cudaEventQuery`、逐列 `cudaEventRecord`）**慢于 PCIe DMA（`12.7 GB/s`）**，bounce ring 管线无法将 CPU 拷贝掩盖在 PCIe 传输背后，反而每列让 PCIe DMA 引擎空等 `31–41 us`（5 轮 Decode 累计 `~170 ms` 纯 GPU 空泡），且在 DDR4-3600 上把内存流量放大了 3 倍（读 RAM + 写 bounce + PCIe 读 bounce）。
+
+### 4.4 空泡 #1 解决与方案 A / B 实测对比（`optA_dsh5.sqlite`、`optB_dsh5.sqlite`）
+- **方案 A（3 线程并行 bounce `memcpy` — 实测回退；仅保留 API 清理提交 `9580f58`）**：
+  - 为 `>= 256 KiB` 未锁页 H2D 加入 2 个自旋拷贝线程后，`720,896 B` 的 CPU 拷贝耗时**并未缩短**（`p50 63.6 us -> 65.4 us`），反而导致 `s15` H2D 带宽下降（`12.13 -> 11.11 GB/s`）、Prefill（`41.2s -> 42.2s`）与 Decode（`9.05s -> 9.13s`）均出现倒退。
+  - **硬件原因**：双通道 DDR4-3600（实测上限 ~45–48 GB/s）在 bounce ring 的 3–4× 内存流量放大下（读 RAM + RFO 读 bounce + 写 bounce + PCIe 读 bounce），单核 + PCIe DMA 已跑满内存控制器；多线程只会加剧通道争用。因此回退多线程拷贝，仅保留零副作用的 CUDA API 清理（单卡缓存 `device == 0` 省去 `cudaPointerGetAttributes`、去除重复的 `stmoe_cuda_advance_bounce_head_locked`、D2H `memcpy` 释放 `pool.mtx`）并提交 `9580f58`。
+- **方案 B（RAM 专家池启动时 `cudaHostRegister` 锁页直传 — 已落地）**：
+  - 在 `src/backend/scheduler.h` 暴露 `ram_pool_mem()` / `ram_pool_size()`，并在 `src/server/route_b_inject.cpp` 中于 CUDA 池启用且满足安全物理内存预算（`<= 50%` 物理内存且剩余可用内存 `> rsz + 4 GiB`，支持 `STREAM_MOE_PIN_RAM_POOL=0/1` 覆盖）时自动一次性锁页，失败静默回退 bounce ring，退出时由 `~model_pool_t()` 按序 `stmoe_dev_host_unregister`。
+  - **实测结果（`Qwen4-35B-A3B-UD-Q4_K_XL`，`CUDA0:11520,RAM:24576`，128 GB Windows 11）**：
+    - 启动注册：`20,928.0 MiB` 一次性锁页仅耗时 **`737 ms`**。
+    - `nsys` 对比（`optB_dsh5.sqlite` vs `prefill_p3b_dsh5_warm.sqlite`）：
+      - `s15 -> s15` GPU 空泡：**`171.85 ms` -> `15.83 ms`（`-90.8%`）**，均值 **`46.7 us` -> `1.8 us`**。
+      - `720,896 B` CPU 间隔：p50 **`63.6 us` -> `1.4 us`**，p90 **`122.4 us` -> `2.6 us`**；GPU 空隙 p50 **`19.2 us` -> `1.4 us`**。
+      - `s15` H2D 带宽：`12.13 -> 12.54 GB/s`；Decode 总 GPU 空闲：**`2,719.4 ms` -> `2,422.5 ms`（`-296.9 ms`，`30.1% -> 27.1%`）**。
+    - 无 `nsys` 裸跑 `dsh5`（`bench_p2_dsh5.py base8`）：热态 Decode Steps 2–5 从 `49.9 / 38.2 / 43.3 / 41.2`（均 `43.15 t/s`）提升至 **`52.3 / 42.9 / 46.3 / 47.3`（均 `47.20 t/s`，`+9.4%`）**；热态 Prefill Steps 2–5 从 `371.9` 提升至 **`378.5 t/s`（`+1.8%`）**。
