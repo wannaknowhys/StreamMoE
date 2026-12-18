@@ -75,6 +75,18 @@ stmoe_cuda_dma_pool_state & stmoe_cuda_dma_pool() {
     return *s;
 }
 
+int stmoe_cuda_cached_device_count() {
+    static int cached = []() {
+        int cnt = 0;
+        if (cudaGetDeviceCount(&cnt) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        return cnt;
+    }();
+    return cached;
+}
+
 int stmoe_cuda_device_of_ptr(const void * ptr) {
     cudaPointerAttributes attr;
     if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
@@ -228,7 +240,7 @@ void * stmoe_cuda_dma_enqueue(void * buffer, size_t off, void * host_ptr, size_t
         return &g_stmoe_cuda_dma_failed_sentinel;
     }
     void * dev_ptr = static_cast<uint8_t *>(base) + off;
-    const int device = stmoe_cuda_device_of_ptr(dev_ptr);
+    const int device = (stmoe_cuda_cached_device_count() == 1) ? 0 : stmoe_cuda_device_of_ptr(dev_ptr);
     if (device < 0) {
         std::fprintf(stderr, "[stream_moe/cuda] DMA: cannot resolve device for %p\n", dev_ptr);
         return &g_stmoe_cuda_dma_failed_sentinel;
@@ -305,12 +317,7 @@ void * stmoe_cuda_dma_enqueue(void * buffer, size_t off, void * host_ptr, size_t
     }
 
     size_t bounce_off = 0, bounce_alloc_bytes = 0;
-    size_t prev_head = 0, prev_tail = 0, prev_used = 0;
     for (;;) {
-        stmoe_cuda_advance_bounce_head_locked(pool);
-        prev_head = pool.ring_head;
-        prev_tail = pool.ring_tail;
-        prev_used = pool.ring_used;
         if (stmoe_cuda_try_alloc_bounce_locked(pool, aligned_len, bounce_off, bounce_alloc_bytes)) {
             break;
         }
@@ -426,10 +433,13 @@ bool stmoe_cuda_dma_wait(void * token) {
     const cudaError_t err = cudaEventSynchronize(tok->event);
 
     stmoe_cuda_dma_pool_state & pool = stmoe_cuda_dma_pool();
-    std::lock_guard<std::mutex> lk(pool.mtx);
+    // bounce_base is immutable once allocated and tok->bounce_freed is still false
+    // (with dtoh_dst != nullptr), so advance_bounce_head_locked will not reclaim
+    // this slice before we acquire pool.mtx below.
     if (err == cudaSuccess && tok->uses_bounce && tok->dtoh_dst != nullptr && pool.bounce_base) {
         std::memcpy(tok->dtoh_dst, pool.bounce_base + tok->bounce_off, tok->copy_bytes);
     }
+    std::lock_guard<std::mutex> lk(pool.mtx);
     tok->bounce_freed = true;
     tok->in_use = false;
     if (tok->uses_bounce) {
