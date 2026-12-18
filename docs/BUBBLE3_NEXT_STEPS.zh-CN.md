@@ -112,3 +112,18 @@
   - Step 1（`719e32a`）：`wall_s = 78.6s`，Decode Steps 3–5 `40.6 / 42.5 / 43.6 t/s`。
   - Step 2A+2B（`49d76ce`）：`wall_s = 77.0–77.8s`，Decode Steps 3–5 `40.2 / 46.0 / 41.4` 与 `37.4 / 44.0 / 47.2 t/s`。
   - Step 2C（`d2feee2`）：**`wall_s = 76.4–76.8s`**，Decode Steps 3–5 `38.4 / 47.2 / 44.9` 与 **`40.2 / 45.2 / 50.5 t/s`**。
+
+### 4.6 下一阶段排查（#1a、#1b、#3）与 Step 3B 待办记录
+- **#1b（`s36:D2D(720896)`，4× `30–42 ms = 138.1 ms`）— 已结案（不在 Decode 热路径）**：
+  - `step2c_dsh5.sqlite` 中 4 次出现的时间戳（`50.3414s / 55.9651s / 63.3089s / 69.5096s`）均位于 D2–D5 最后一次 `mul_mat_vec_q`（`50.256s / 55.894s / 63.226s / 69.428s`）**之后**，归属 `create_checkpoint`（`server-context.cpp:2725`），不影响 Decode `t/s`。
+- **#3（`draft-mtp` 交接与采样同步，`~280 ms`）— `-bs` 受 Grammar 限制**：
+  - 其中 `176.86 ms` 为 4× FP32 logits（`3,973,120 B` D2H）后的 CPU `common_sampler_sample`，`~105 ms` 为上游 `ctx_dft` 逐 token 调度。
+  - 在 `d2feee2` 上裸测 `LLAMA_ARG_BACKEND_SAMPLING=1`（`-bs`）：`wall_s = 77.1s`，Decode 1–5 为 `47.9 / 50.4 / 43.2 / 44.1 / 42.5 t/s`；5 步日志均输出 `W common_sampler_init: backend sampling is not compatible with grammar, disabling`（`common/sampling.cpp:430`）。含 tool-calling/grammar 场景无参数级捷径。
+- **#1a（`n_tokens` 切换停顿，D2–D6 14× `23.88–36.23 ms`，合计 `~421 ms`）— 根因确认在 `src/backend/route_b_chain.cpp`**：
+  - `base8` 开启 `STREAM_MOE_CHAIN_TIME=1` 实测：常规 Main Decode 重建（`n_nodes=6864`）耗时 **`18–28 ms`**（`verify 1.0–2.0 ms` + `assign 16.8–26.0 ms`，其中 `collect 0.8–1.1 ms`、`mid 6.4–11.5 ms`、`layout 9.1–15.4 ms`、`post 0.05–0.20 ms`）。
+  - **Step 3A（已落地）**：在 `route_b_chain.cpp` 引入开放寻址扁平表 `flat_ptr_map_t<V>`、统一 `0..N-1` Dense Node ID、位掩码、`uint8_t` 设备 ID、带 epoch 戳的复用数组、共享 CSR 邻接表、零分配 `name_layer_suffix`、`std::move(plans)`，以及 `verify`/`assign` 复用同一次 `collect_chain`。
+    - 实测对比（`base8` + `STREAM_MOE_CHAIN_TIME=1`，常规 Main `n_nodes=6864` Decode 重建）：**`18–28 ms` -> `~6.18 ms`（p50，约 `3.7×` 提速）**，其中 `verify` `1.0–2.0 -> 0.642 ms`、`collect` `0.8–1.1 -> 0.001 ms`、`mid` `6.4–11.5 -> 2.458 ms`、`layout` `9.1–15.4 -> 3.024 ms`、`post` `0.05–0.20 -> 0.003 ms`；常规 Draft `n_nodes=170/171` 从 `~0.52` 降至 **`0.206 ms`**。
+    - 全量日志同时暴露 5 步内的 borrow 尖峰次数：Main 15 次（`layout p50 = 19.10 ms`，最高 `57.2 ms`）、Draft 9 次（`layout p50 = 22.66 ms`，最高 `41.2 ms`）。
+  - **Step 3B（待办记录 — Borrow 释放同步尖峰，`42–70 ms`）**：
+    - `layout_arena`（`src/backend/route_b_chain.cpp:1258–1260`）在任意 `!want_borrow` 建图路径（包含正常 `layout` 仅 `0.31 ms` 的 171 节点 Draft MTP 图）都会直接调用 `release_device_borrow(D)` -> `ggml_backend_synchronize(be)`（`L135`），导致 CPU 建图被前序 GPU prefill 队列死卡 **`41.8–52.6 ms`**（Draft）与 **`45.2–70.0 ms`**（Main）。
+    - 鉴于 `ensure_arena`（`L1856`）在真正执行 resident 计划前已负责释放 borrow，后续需评估将 `release_device_borrow(D)` 移出建图阶段 `layout_arena`（或仅在执行交接时同步释放），避免建图阶段阻塞 CPU/GPU 重叠与 Draft MTP 建图。

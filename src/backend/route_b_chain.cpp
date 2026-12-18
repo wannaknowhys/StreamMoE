@@ -144,6 +144,153 @@ static void release_device_borrow(const std::string & D) {
     ++ab.gen;
 }
 
+// Flat open-addressing pointer hash map (zero per-entry heap allocations).
+template <typename V>
+struct flat_ptr_map_t {
+    std::vector<const ggml_tensor *> keys;
+    std::vector<V> vals;
+    size_t mask = 0;
+    size_t count = 0;
+
+    static inline size_t hash_ptr(const ggml_tensor * p) {
+        uint64_t x = reinterpret_cast<uintptr_t>(p);
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        return static_cast<size_t>(x);
+    }
+
+    void reset(size_t expected) {
+        size_t cap = 64;
+        const size_t min_cap = expected > 0 ? expected * 2 : 64;
+        while (cap < min_cap) cap <<= 1;
+        if (keys.size() < cap) {
+            keys.assign(cap, nullptr);
+            vals.resize(cap);
+            mask = cap - 1;
+        } else if (count > 0) {
+            std::fill(keys.begin(), keys.end(), nullptr);
+        }
+        count = 0;
+    }
+
+    void clear() {
+        if (count > 0 && !keys.empty()) {
+            std::fill(keys.begin(), keys.end(), nullptr);
+        }
+        count = 0;
+    }
+
+    size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+
+    void rehash(size_t new_cap) {
+        std::vector<const ggml_tensor *> old_k = std::move(keys);
+        std::vector<V> old_v = std::move(vals);
+        keys.assign(new_cap, nullptr);
+        vals.resize(new_cap);
+        mask = new_cap - 1;
+        count = 0;
+        for (size_t i = 0; i < old_k.size(); ++i) {
+            if (old_k[i]) set(old_k[i], old_v[i]);
+        }
+    }
+
+    inline void set(const ggml_tensor * k, const V & v) {
+        if (!k) return;
+        if (keys.empty() || (count + 1) * 2 >= keys.size()) {
+            rehash(keys.empty() ? 64 : keys.size() * 2);
+        }
+        size_t i = hash_ptr(k) & mask;
+        while (keys[i] && keys[i] != k) i = (i + 1) & mask;
+        if (!keys[i]) {
+            keys[i] = k;
+            ++count;
+        }
+        vals[i] = v;
+    }
+
+    inline const V * find_ptr(const ggml_tensor * k) const {
+        if (!k || keys.empty()) return nullptr;
+        size_t i = hash_ptr(k) & mask;
+        while (keys[i]) {
+            if (keys[i] == k) return &vals[i];
+            i = (i + 1) & mask;
+        }
+        return nullptr;
+    }
+
+    inline bool contains(const ggml_tensor * k) const {
+        return find_ptr(k) != nullptr;
+    }
+
+    template <typename Fn>
+    void for_each(Fn && fn) const {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (keys[i]) fn(keys[i], vals[i]);
+        }
+    }
+};
+
+struct chain_csr_scratch_t {
+    flat_ptr_map_t<int> node_idx;
+    std::vector<int> deg;
+    std::vector<int> off;
+    std::vector<int> cur;
+    std::vector<int> edges;
+    std::vector<int> q;
+    std::vector<char> inq;
+    const ggml_cgraph * cached_gf = nullptr;
+    int cached_n = -1;
+    bool verify_fresh = false;
+    std::vector<char> cached_chain;
+    std::vector<int> cached_layer;
+    int cached_n_anchors = 0;
+};
+
+static chain_csr_scratch_t & chain_csr_scratch() {
+    static thread_local chain_csr_scratch_t tl;
+    return tl;
+}
+
+static void build_graph_csr(const ggml_cgraph * gf, chain_csr_scratch_t & sc) {
+    const int N = gf ? gf->n_nodes : 0;
+    sc.node_idx.reset((size_t) N);
+    for (int i = 0; i < N; ++i) {
+        sc.node_idx.set(gf->nodes[i], i);
+    }
+    sc.deg.assign(N, 0);
+    int total_edges = 0;
+    for (int j = 0; j < N; ++j) {
+        const ggml_tensor * nj = gf->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = nj->src[s];
+            if (!src) continue;
+            if (const int * si = sc.node_idx.find_ptr(src)) {
+                sc.deg[*si]++;
+                total_edges++;
+            }
+        }
+    }
+    sc.off.resize(N + 1);
+    sc.off[0] = 0;
+    for (int i = 0; i < N; ++i) sc.off[i + 1] = sc.off[i] + sc.deg[i];
+    sc.cur.assign(sc.off.begin(), sc.off.begin() + N);
+    sc.edges.resize(total_edges);
+    for (int j = 0; j < N; ++j) {
+        const ggml_tensor * nj = gf->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = nj->src[s];
+            if (!src) continue;
+            if (const int * si = sc.node_idx.find_ptr(src)) {
+                sc.edges[sc.cur[*si]++] = j;
+            }
+        }
+    }
+    sc.cached_gf = gf;
+    sc.cached_n = N;
+}
+
 struct region_plan_t {
     std::string dev;
     ggml_backend_buffer_t buf = nullptr;
@@ -157,8 +304,8 @@ struct region_plan_t {
     size_t off_carryN = 0, off_sync = 0, off_scratch = 0, off_xfer = 0;
     size_t carry1_size = 0, carryN_size = 0, sync_size = 0, scratch_size = 0, xfer_size = 0, moe_exec_size = 0, moe_bump_size = 0;
     size_t need = 0;
-    std::unordered_map<const ggml_tensor*, size_t> carry1_off, carryN_off, sync_off, scratch_off, xfer_off;
-    std::set<const ggml_tensor*> cross_device;   // carry a remote consumer reads
+    flat_ptr_map_t<size_t> carry1_off, carryN_off, sync_off, scratch_off, xfer_off;
+    std::vector<const ggml_tensor*> cross_device;   // carry a remote consumer reads
 };
 
 struct route_b_chain_state_t {
@@ -172,8 +319,9 @@ struct route_b_chain_state_t {
     int    build_id = 0;
     std::map<std::string, region_plan_t> plans;
     std::map<std::string, ggml_backend_t> dev_backends;
-    std::unordered_map<const ggml_tensor*, std::string> node_dev;
-    std::unordered_map<const ggml_tensor*, ggml_backend_dev_t> node_physical;
+    std::vector<std::string> dev_names = { "" };
+    flat_ptr_map_t<uint8_t> node_dev;
+    flat_ptr_map_t<ggml_backend_dev_t> node_physical;
     std::vector<route_b_relay_t> relays;
     std::unordered_map<int32_t, std::vector<const route_b_relay_t *>> relays_by_layer;
     bool relays_index_dirty = true;
@@ -187,8 +335,8 @@ struct route_b_chain_state_t {
     std::unordered_map<const ggml_tensor*, int32_t> node_to_layer;
     bool node_to_layer_dirty = true;
     std::map<int, std::vector<ggml_tensor*>> layer_nodes_all;
-    std::unordered_map<const ggml_tensor*, int> official_layer;
-    std::unordered_map<const ggml_tensor*, int32_t> use_count;
+    flat_ptr_map_t<int> official_layer;
+    flat_ptr_map_t<int32_t> use_count;
     std::map<int, moe_layer_plan_t> layer_plan;
 };
 
@@ -236,8 +384,18 @@ constexpr size_t kResidentLeafMaxBytes = 1u << 20;   // 1 MiB
 // list + the MoE closure. Same split rule as the old runtime code in
 // exec_layer_burst: tail = forward closure of ffn_moe_out inside the layer;
 // head = the rest (minus the MoE closure itself).
-void build_layer_plans() {
+void build_layer_plans(const std::vector<uint8_t> * in_closure_nodes = nullptr) {
     g_layer_plan.clear();
+    const auto & sc = chain_csr_scratch();
+    const int N = sc.cached_n > 0 ? sc.cached_n : 0;
+    static thread_local std::vector<int> tl_in_layer_ep;
+    static thread_local std::vector<int> tl_down_ep;
+    static thread_local int tl_ep = 0;
+    if ((int) tl_in_layer_ep.size() < N) {
+        tl_in_layer_ep.assign(N, 0);
+        tl_down_ep.assign(N, 0);
+    }
+
     for (auto & kv : g_layer_nodes) {
         const int L = kv.first;
         const std::vector<ggml_tensor*> & lns = kv.second;
@@ -248,11 +406,25 @@ void build_layer_plans() {
         const moe_layer_exec_t * ex = (ex_it != g_layer_exec.end()) ? &ex_it->second : nullptr;
         plan.moe = ex;
 
-        std::unordered_map<const ggml_tensor*, size_t> lidx;
-        lidx.reserve(lns.size() * 2);
-        for (size_t i = 0; i < lns.size(); ++i) lidx[lns[i]] = i;
-        auto in_closure = [&](const ggml_tensor * t) {
+        if (++tl_ep == 0) {
+            std::fill(tl_in_layer_ep.begin(), tl_in_layer_ep.end(), 0);
+            std::fill(tl_down_ep.begin(), tl_down_ep.end(), 0);
+            tl_ep = 1;
+        }
+        const int ep = tl_ep;
+
+        std::vector<int> lnode_ids(lns.size(), -1);
+        for (size_t i = 0; i < lns.size(); ++i) {
+            if (const int * pid = sc.node_idx.find_ptr(lns[i])) {
+                lnode_ids[i] = *pid;
+                tl_in_layer_ep[*pid] = ep;
+            }
+        }
+        auto in_closure = [&](size_t i, const ggml_tensor * t) {
             if (!ex) return false;
+            if (in_closure_nodes && lnode_ids[i] >= 0 && lnode_ids[i] < (int) in_closure_nodes->size()) {
+                return (*in_closure_nodes)[lnode_ids[i]] != 0;
+            }
             for (const auto * cn : ex->compute) if (cn == t) return true;
             return false;
         };
@@ -263,29 +435,48 @@ void build_layer_plans() {
         plan.moe_out = const_cast<ggml_tensor*>(out);
 
         std::vector<char> down(lns.size(), 0);
-        auto seed = out ? lidx.find(out) : lidx.end();
-        if (seed != lidx.end()) down[seed->second] = 1;
+        if (out) {
+            if (const int * oid = sc.node_idx.find_ptr(out)) {
+                if (tl_in_layer_ep[*oid] == ep) {
+                    tl_down_ep[*oid] = ep;
+                    for (size_t i = 0; i < lns.size(); ++i) {
+                        if (lnode_ids[i] == *oid) { down[i] = 1; break; }
+                    }
+                }
+            }
+        }
         bool changed = true;
         while (changed) {
             changed = false;
             for (size_t i = 0; i < lns.size(); ++i) {
                 if (down[i]) continue;
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                    auto pit = lidx.find(lns[i]->src[s]);
-                    if (pit != lidx.end() && down[pit->second]) { down[i] = 1; changed = true; break; }
+                    const ggml_tensor * src = lns[i]->src[s];
+                    if (!src) continue;
+                    const int * pid = sc.node_idx.find_ptr(src);
+                    if (pid && tl_down_ep[*pid] == ep) {
+                        down[i] = 1;
+                        if (lnode_ids[i] >= 0) tl_down_ep[lnode_ids[i]] = ep;
+                        changed = true;
+                        break;
+                    }
                 }
             }
         }
+        plan.head.reserve(lns.size());
+        plan.tail.reserve(lns.size() / 4 + 8);
         for (size_t i = 0; i < lns.size(); ++i) {
-            if (in_closure(lns[i])) continue;
+            if (in_closure(i, lns[i])) continue;
             if (down[i]) plan.tail.push_back(lns[i]);
             else         plan.head.push_back(lns[i]);
         }
 #ifdef STREAM_MOE_TEMP
         if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG")) {
             size_t outside = 0;
-            for (const auto * cn : (ex ? ex->compute : std::vector<ggml_tensor*>{}))
-                if (!lidx.count(cn)) ++outside;
+            for (const auto * cn : (ex ? ex->compute : std::vector<ggml_tensor*>{})) {
+                const int * pid = sc.node_idx.find_ptr(cn);
+                if (!pid || tl_in_layer_ep[*pid] != ep) ++outside;
+            }
             if (outside)
                 fprintf(stderr, "[route_b_verify] L%d closure has %zu node(s) outside layer list (lns=%zu)\n",
                         L, outside, lns.size());
@@ -348,23 +539,29 @@ void verify_layer_consumers(const ggml_cgraph * gf) {
 void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     if (g_layer_nodes.empty()) return;
     ++g_build_id;
+    const int N = gf->n_nodes;
+
+    auto & sc = chain_csr_scratch();
+    if (sc.cached_gf != gf || sc.cached_n != N || sc.node_idx.empty()) {
+        build_graph_csr(gf, sc);
+    }
+    const auto & node_idx = sc.node_idx;
 
     // Record official whole-graph consumer counts so Route-B subgraphs can seed
     // visited_hash_set / use_counts for backend fusion passes safely.
-    st().use_count.clear();
-    st().use_count.reserve(static_cast<size_t>(gf->n_nodes) * 2);
-    for (int i = 0; i < gf->n_nodes; ++i) {
+    st().use_count.reset(static_cast<size_t>(N));
+    for (int i = 0; i < N; ++i) {
         const ggml_tensor * nd = gf->nodes[i];
         if (!nd) continue;
         const size_t h = ggml_hash_find(&gf->visited_hash_set, nd);
         if (h != GGML_HASHSET_FULL && ggml_bitset_get(gf->visited_hash_set.used, h)) {
-            st().use_count[nd] = gf->use_counts[h];
+            st().use_count.set(nd, gf->use_counts[h]);
         }
     }
 
     // Token count of this build (ids ne[1], fallback to inp_tokens/inp_pos ne[0] for dense/draft graphs).
     int64_t n_tok = -1;
-    for (int i = 0; i < gf->n_nodes; ++i) {
+    for (int i = 0; i < N; ++i) {
         const ggml_tensor * nd = gf->nodes[i];
         if (nd->op == GGML_OP_MUL_MAT_ID && nd->src[2]) { n_tok = nd->src[2]->ne[1]; break; }
     }
@@ -379,171 +576,201 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         }
     }
 
-    std::unordered_map<const ggml_tensor*, int> nlayer;
-    nlayer.reserve((size_t) gf->n_nodes * 2);
-    for (auto & kv : g_layer_nodes_all)
-        for (auto * nd : kv.second) nlayer[nd] = kv.first;
-
-    // Per-device plan (docs/PER_DEVICE_ARENA.md 3): node -> device. The device
-    // owns the node's weight (dense layers -> their --dense-placement device,
-    // experts -> their pool device, via the weight buffer's device); weightless
-    // nodes inherit from a producer. The CPU device collapses to the host plan
-    // (route B's arena lives on our_backend). Computed here; the per-device
-    // buffers/regions land with the device executor.
-    ggml_backend_dev_t our_dev = ggml_backend_get_device(our_backend);
-    auto dev_key = [our_dev](ggml_backend_dev_t d) -> std::string {
-        if (!d) return "";
-        // The host plan is our own backend's device plus the CPU device; both are
-        // host memory. Only a real (non-host) device is a separate plan.
-        if (d == our_dev || ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) return "";
-        const char * n = ggml_backend_dev_name(d);
-        return (n && *n) ? std::string(n) : std::string();
+    // Intern device names to small integer IDs (0 = host "", 1..K = non-host devices).
+    std::vector<std::string> & dev_names = st().dev_names;
+    dev_names.clear();
+    dev_names.push_back("");
+    auto intern_dev_name = [&](const char * name) -> uint8_t {
+        if (!name || !name[0]) return 0;
+        for (size_t i = 1; i < dev_names.size(); ++i) {
+            if (dev_names[i] == name) return static_cast<uint8_t>(i);
+        }
+        dev_names.emplace_back(name);
+        return static_cast<uint8_t>(dev_names.size() - 1);
     };
-    std::unordered_map<const ggml_tensor*, std::string> dev_of;
-    dev_of.reserve((size_t) gf->n_nodes * 2);
-    for (int i = 0; i < gf->n_nodes; ++i) {
+
+    ggml_backend_dev_t our_dev = ggml_backend_get_device(our_backend);
+    // Tiny pointer cache for ggml_backend_dev_t -> dev_id (at most 2-4 physical devices).
+    ggml_backend_dev_t dev_ptr_keys[8]{};
+    uint8_t dev_ptr_ids[8]{};
+    int dev_ptr_n = 0;
+    auto dev_id_of = [&](ggml_backend_dev_t d) -> uint8_t {
+        if (!d) return 0;
+        for (int k = 0; k < dev_ptr_n; ++k) {
+            if (dev_ptr_keys[k] == d) return dev_ptr_ids[k];
+        }
+        uint8_t id = 0;
+        if (d != our_dev && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            id = intern_dev_name(ggml_backend_dev_name(d));
+        }
+        if (dev_ptr_n < 8) {
+            dev_ptr_keys[dev_ptr_n] = d;
+            dev_ptr_ids[dev_ptr_n] = id;
+            ++dev_ptr_n;
+        }
+        return id;
+    };
+
+    constexpr uint8_t kDevUnset = 255;
+    constexpr uint8_t F_CLOSURE     = 1u << 0;
+    constexpr uint8_t F_CARRY       = 1u << 1;
+    constexpr uint8_t F_SYNC        = 1u << 2;
+    constexpr uint8_t F_CROSS_UNIT  = 1u << 3;
+    constexpr uint8_t F_OUTPUT_ROOT = 1u << 4;
+
+    static thread_local std::vector<int>     tl_nlayer;
+    static thread_local std::vector<uint8_t> tl_dev_of;
+    static thread_local std::vector<uint8_t> tl_flags;
+    static thread_local std::vector<int>     tl_max_cons;
+    static thread_local std::vector<uint8_t> tl_cons_dev;
+    static thread_local std::vector<int>     tl_unit_of;
+    static thread_local std::vector<uint8_t> tl_stage_of;
+
+    tl_nlayer.assign(N, -1);
+    tl_dev_of.assign(N, kDevUnset);
+    tl_flags.assign(N, 0);
+    tl_max_cons.assign(N, -1);
+    tl_cons_dev.assign(N, kDevUnset);
+    tl_unit_of.assign(N, -1);
+    tl_stage_of.assign(N, ROUTE_B_XFER_LAYER_FRONT);
+
+    for (auto & kv : g_layer_nodes_all) {
+        const int L = kv.first;
+        for (auto * nd : kv.second) {
+            if (const int * id = node_idx.find_ptr(nd)) tl_nlayer[*id] = L;
+        }
+    }
+
+    for (int i = 0; i < N; ++i) {
+        if (tl_nlayer[i] < 0) continue;
         const ggml_tensor * nd = gf->nodes[i];
-        if (nlayer.find(nd) == nlayer.end()) continue;
         auto * physical = route_b_op_physical(nd);
         if (!physical || physical == our_dev) {
             GGML_ABORT("RouteB: unknown physical placement for '%s'", nd->name);
         }
-        dev_of[nd] = dev_key(physical);
+        tl_dev_of[i] = dev_id_of(physical);
     }
-    // The MoE closure runs where its experts live, not where the gating came
-    // from: the expert weights are not in a normal buffer, so dev_of could not
-    // resolve them from a weight operand. Place every closure node on the pool's
-    // device (host when there is no single pool device). Done before the carry
-    // analysis so a closure consumer reports the pool device.
-    const std::string closure_dev = route_b_closure_device();
-    std::set<const ggml_tensor*> closure_set;
+
+    const uint8_t closure_dev_id = intern_dev_name(route_b_closure_device());
     for (auto & kv : g_layer_exec) {
         for (const ggml_tensor * cn : kv.second.compute) {
-            dev_of[const_cast<ggml_tensor*>(cn)] = closure_dev;
-            closure_set.insert(cn);
+            if (const int * id = node_idx.find_ptr(cn)) {
+                tl_dev_of[*id] = closure_dev_id;
+                tl_flags[*id] |= F_CLOSURE;
+                tl_stage_of[*id] = ROUTE_B_XFER_CLOSURE;
+            }
         }
     }
-    // Propagate closure_dev to pure alias/view nodes whose root is in the MoE closure
-    // (e.g. ffn_moe_gate, ffn_moe_up, ffn_moe_weighted (view)), so they never appear
-    // on the dense C1 device or trigger bogus cross-device relays.
-    for (int i = 0; i < gf->n_nodes; ++i) {
+    for (auto & kv : g_layer_plan) {
+        for (const ggml_tensor * t : kv.second.tail) {
+            if (const int * id = node_idx.find_ptr(t)) {
+                if (tl_stage_of[*id] == ROUTE_B_XFER_LAYER_FRONT) {
+                    tl_stage_of[*id] = ROUTE_B_XFER_TAIL;
+                }
+            }
+        }
+    }
+
+    // Propagate closure_dev to pure alias/view nodes whose root is in the MoE closure.
+    for (int i = 0; i < N; ++i) {
         const ggml_tensor * nd = gf->nodes[i];
         if (!nd || !chain_is_alias_op(nd) || !nd->view_src) continue;
         const ggml_tensor * root = nd;
         while (root && root->view_src) root = root->view_src;
-        if (root && closure_set.count(root)) {
-            dev_of[nd] = closure_dev;
-            closure_set.insert(nd);
-        }
-    }
-
-    // carry: captured node consumed in a different layer
-    std::set<const ggml_tensor*> carry;
-    for (int i = 0; i < gf->n_nodes; ++i) {
-        const ggml_tensor * nd = gf->nodes[i];
-        auto it = nlayer.find(nd);
-        if (it == nlayer.end()) continue;
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            const ggml_tensor * src = nd->src[s];
-            if (!src) continue;
-            auto sit = nlayer.find(src);
-            if (sit != nlayer.end() && sit->second != it->second) carry.insert(src);
-        }
-    }
-
-    // Carry distance analysis: for each cross-layer tensor, the max consumer
-    // layer minus its own layer. distance 1 = pipeline (reusable across layers);
-    // distance > 1 = must be retained (cross-N). Also record the max consumer's
-    // DEVICE: a carry tensor read by a consumer on another device must be relayed
-    // (docs/PER_DEVICE_ARENA.md 3). DEBUG: report the split.
-    std::unordered_map<const ggml_tensor*, int> max_consumer;
-    std::unordered_map<const ggml_tensor*, std::string> consumer_dev;
-    for (int i = 0; i < gf->n_nodes; ++i) {
-        const ggml_tensor * nd = gf->nodes[i];
-        auto it = nlayer.find(nd);
-        if (it == nlayer.end()) continue;
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            const ggml_tensor * src = nd->src[s];
-            if (!src) continue;
-            auto sit = nlayer.find(src);
-            if (sit == nlayer.end() || sit->second == it->second) continue;
-            auto & m = max_consumer[src];
-            if (m < it->second) {
-                m = it->second;
-                auto dit = dev_of.find(nd);
-                consumer_dev[src] = dit != dev_of.end() ? dit->second : std::string();
+        if (const int * rid = node_idx.find_ptr(root)) {
+            if (tl_flags[*rid] & F_CLOSURE) {
+                tl_dev_of[i] = closure_dev_id;
+                tl_flags[i] |= F_CLOSURE;
             }
         }
     }
+
+    // Single pass: carry detection + carry distance & max consumer device.
+    std::vector<int> carry_ids;
+    carry_ids.reserve(256);
+    for (int i = 0; i < N; ++i) {
+        const int nl = tl_nlayer[i];
+        if (nl < 0) continue;
+        const ggml_tensor * nd = gf->nodes[i];
+        const uint8_t nd_dev = (tl_dev_of[i] != kDevUnset) ? tl_dev_of[i] : 0;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = nd->src[s];
+            if (!src) continue;
+            const int * sidp = node_idx.find_ptr(src);
+            if (!sidp) continue;
+            const int sid = *sidp;
+            const int sl = tl_nlayer[sid];
+            if (sl < 0 || sl == nl) continue;
+            if (!(tl_flags[sid] & F_CARRY)) {
+                tl_flags[sid] |= F_CARRY;
+                carry_ids.push_back(sid);
+            }
+            if (tl_max_cons[sid] < nl) {
+                tl_max_cons[sid] = nl;
+                tl_cons_dev[sid] = nd_dev;
+            }
+        }
+    }
+
     if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG")) {
         size_t c1_b = 0, cN_b = 0, c1_max = 0;
         int c1_n = 0, cN_n = 0;
-        for (const ggml_tensor * nd : carry) {
-            if (nd->view_src) continue;
-            auto cit = nlayer.find(nd);
-            auto mit = max_consumer.find(nd);
-            if (cit == nlayer.end() || mit == max_consumer.end()) continue;
+        for (int sid : carry_ids) {
+            const ggml_tensor * nd = gf->nodes[sid];
+            if (nd->view_src || tl_nlayer[sid] < 0 || tl_max_cons[sid] < 0) continue;
             const size_t nb = ggml_nbytes(nd);
-            if (mit->second - cit->second <= 1) { ++c1_n; c1_b += nb; if (nb > c1_max) c1_max = nb; }
-            else                                  { ++cN_n; cN_b += nb; }
+            if (tl_max_cons[sid] - tl_nlayer[sid] <= 1) { ++c1_n; c1_b += nb; if (nb > c1_max) c1_max = nb; }
+            else                                        { ++cN_n; cN_b += nb; }
         }
         fprintf(stderr, "[route_b_verify] carry: cross-1 n=%d bytes=%zu (max=%zu) | cross-N n=%d bytes=%zu\n",
                 c1_n, c1_b, c1_max, cN_n, cN_b);
-        for (const ggml_tensor * nd : carry) {
-            if (nd->view_src) continue;
-            auto cit = nlayer.find(nd);
-            auto mit = max_consumer.find(nd);
-            if (cit == nlayer.end() || mit == max_consumer.end()) continue;
-            if (mit->second - cit->second > 1)
+        for (int sid : carry_ids) {
+            const ggml_tensor * nd = gf->nodes[sid];
+            if (nd->view_src || tl_nlayer[sid] < 0 || tl_max_cons[sid] < 0) continue;
+            if (tl_max_cons[sid] - tl_nlayer[sid] > 1)
                 fprintf(stderr, "[route_b_verify]   cross-N '%s' L%d -> L%d sz=%zu\n",
-                        nd->name ? nd->name : "?", cit->second, mit->second, ggml_nbytes(nd));
+                        nd->name ? nd->name : "?", tl_nlayer[sid], tl_max_cons[sid], ggml_nbytes(nd));
         }
     }
 
     // ---- carry split: cross-1 (double-buffered pipeline) + cross-N (retained)
-    // cross-1 = layer L's output consumed by L+1. Buffers indexed by L%2 so O_L
-    // and O_{L+1} coexist at L+1's tail (residual read + next output write).
-    // Only nodes that OWN a fresh output buffer may be pre-allocated; a view
-    // (view_src != NULL) aliases another tensor, so its data must follow it.
-    std::vector<ggml_tensor*> c1, cN;
-    for (const ggml_tensor * nd : carry) {
-        if (nd->view_src) continue;
-        auto cit = nlayer.find(nd);
-        auto mit = max_consumer.find(nd);
-        if (cit == nlayer.end() || mit == max_consumer.end()) continue;
-        if (mit->second - cit->second <= 1) c1.push_back(const_cast<ggml_tensor*>(nd));
-        else                                cN.push_back(const_cast<ggml_tensor*>(nd));
+    std::vector<int> c1_ids, cN_ids;
+    c1_ids.reserve(carry_ids.size());
+    for (int sid : carry_ids) {
+        const ggml_tensor * nd = gf->nodes[sid];
+        if (nd->view_src || tl_nlayer[sid] < 0 || tl_max_cons[sid] < 0) continue;
+        if (tl_max_cons[sid] - tl_nlayer[sid] <= 1) c1_ids.push_back(sid);
+        else                                        cN_ids.push_back(sid);
     }
 #if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
-    // Prefill-export observed tensors must stay live until the export reads them
-    // (after the split): pull them out of carry1 (double-buffered) and the compact
-    // reuse pool into the retained carryN region. Only captured layer nodes get a
-    // slot; a tensor the sched owns directly is already read at the right time.
     for (const ggml_tensor * t : g_export_retained) {
-        if (nlayer.find(t) == nlayer.end()) continue;
-        carry.insert(t);
-        c1.erase(std::remove(c1.begin(), c1.end(), t), c1.end());
-        if (std::find(cN.begin(), cN.end(), t) == cN.end()) cN.push_back(const_cast<ggml_tensor*>(t));
+        const int * idp = node_idx.find_ptr(t);
+        if (!idp || tl_nlayer[*idp] < 0) continue;
+        const int id = *idp;
+        if (!(tl_flags[id] & F_CARRY)) {
+            tl_flags[id] |= F_CARRY;
+            carry_ids.push_back(id);
+        }
+        c1_ids.erase(std::remove(c1_ids.begin(), c1_ids.end(), id), c1_ids.end());
+        if (std::find(cN_ids.begin(), cN_ids.end(), id) == cN_ids.end()) cN_ids.push_back(id);
     }
 #endif
+
     // ---- submission units + sync-boundary set (docs/DEVICE_FOLD_HEAD_FUSION.md B0b)
-    // Unit = [closure(L) + tail(L) + head(L+1)]; U0 = [head(L0)];
-    // U_last = [closure(L_last) + tail(L_last)]. Each unit ends at the ids
-    // readback, so its scratch window can be reused by the next unit.
-    // Tensors that cross a unit boundary WITHIN one layer (produced by head(L),
-    // read by closure/tail(L): ffn_norm/ids/weights/residual) are not `carry`
-    // today; they are pinned in the `sync` region, otherwise the next unit's
-    // window would overwrite them.
     struct unit_t { std::vector<ggml_tensor*> nodes; int closure_layer = -1; };
     std::vector<unit_t> units;
-    std::map<const ggml_tensor*, int> unit_of;
+    units.reserve(g_layer_nodes.size() + 2);
     {
         std::vector<int> lys;
+        lys.reserve(g_layer_nodes.size());
         for (auto & kv : g_layer_nodes) lys.push_back(kv.first);
         const int nL = (int) lys.size();
         std::vector<char> head_taken((size_t) nL, 0);
         auto add_unit = [&](unit_t && u) {
-            for (auto * nd : u.nodes) if (nd) unit_of[nd] = (int) units.size();
+            const int uid = (int) units.size();
+            for (auto * nd : u.nodes) {
+                if (const int * idp = node_idx.find_ptr(nd)) tl_unit_of[*idp] = uid;
+            }
             units.push_back(std::move(u));
         };
         for (int i = 0; i < nL; ++i) {
@@ -556,65 +783,80 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             }
             unit_t u;
             u.closure_layer = lys[(size_t) i];
+            size_t est = (ex ? ex->compute.size() : 0) + (lp ? lp->tail.size() : 0);
+            const moe_layer_plan_t * lpn = (i + 1 < nL && !head_taken[(size_t) i + 1])
+                ? moe_chain_layer_plan(lys[(size_t) i + 1]) : nullptr;
+            if (lpn && !lpn->head.empty()) est += lpn->head.size();
+            u.nodes.reserve(est);
             if (ex) u.nodes.insert(u.nodes.end(), ex->compute.begin(), ex->compute.end());
             if (lp) u.nodes.insert(u.nodes.end(), lp->tail.begin(), lp->tail.end());
-            if (i + 1 < nL && !head_taken[(size_t) i + 1]) {
-                if (const moe_layer_plan_t * lpn = moe_chain_layer_plan(lys[(size_t) i + 1])) {
-                    if (!lpn->head.empty()) {
-                        u.nodes.insert(u.nodes.end(), lpn->head.begin(), lpn->head.end());
-                        head_taken[(size_t) i + 1] = 1;
-                    }
-                }
+            if (lpn && !lpn->head.empty()) {
+                u.nodes.insert(u.nodes.end(), lpn->head.begin(), lpn->head.end());
+                head_taken[(size_t) i + 1] = 1;
             }
             add_unit(std::move(u));
         }
         // Defensive: every captured node still belongs to exactly one unit.
-        for (auto & kv : g_layer_nodes) {
-            int ui = -1;
-            for (int k = 0; k < (int) units.size(); ++k) {
-                if (units[(size_t) k].closure_layer == kv.first) { ui = k; break; }
+        std::vector<int> layer_to_unit;
+        for (int k = 0; k < (int) units.size(); ++k) {
+            const int cl = units[(size_t) k].closure_layer;
+            if (cl >= 0) {
+                if (cl >= (int) layer_to_unit.size()) layer_to_unit.resize((size_t) cl + 1, -1);
+                layer_to_unit[(size_t) cl] = k;
             }
+        }
+        for (auto & kv : g_layer_nodes) {
+            const int ui = (kv.first >= 0 && kv.first < (int) layer_to_unit.size()) ? layer_to_unit[(size_t) kv.first] : -1;
             if (ui < 0) continue;
-            for (auto * nd : kv.second) if (nd && !unit_of.count(nd)) unit_of[nd] = ui;
+            for (auto * nd : kv.second) {
+                if (const int * idp = node_idx.find_ptr(nd)) {
+                    if (tl_unit_of[*idp] < 0) tl_unit_of[*idp] = ui;
+                }
+            }
         }
     }
-    // base producer (views unwrapped) -> units that read it. Skip alias
-    // consumers (view_src != NULL): their data is the producer's, they do not
-    // execute, and build_layer_plans can attribute them to the head list of the
-    // same layer (a different unit) - following them would falsely mark closure
-    // outputs (ffn_moe_weighted) as crossing the unit boundary. The real
-    // consumer (e.g. ffn_moe_out) reads the view and is counted below.
-    std::map<const ggml_tensor*, std::set<int>> cons_units;
-    for (int i = 0; i < gf->n_nodes; ++i) {
+
+    // Mark cross-unit consumers in O(E) with zero heap allocations (replaces map<tensor*, set<int>>).
+    for (int i = 0; i < N; ++i) {
         const ggml_tensor * nd = gf->nodes[i];
         if (nd->view_src) continue;
-        auto cu = unit_of.find(nd);
-        if (cu == unit_of.end()) continue;
+        const int cu = tl_unit_of[i];
+        if (cu < 0) continue;
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             const ggml_tensor * src = nd->src[s];
             if (!src) continue;
             while (src && chain_is_view_op(src)) src = src->src[0];
             if (!src) continue;
-            if (unit_of.count(src)) cons_units[src].insert(cu->second);
+            if (const int * sidp = node_idx.find_ptr(src)) {
+                const int su = tl_unit_of[*sidp];
+                if (su >= 0 && su != cu) tl_flags[*sidp] |= F_CROSS_UNIT;
+            }
         }
     }
-    std::set<const ggml_tensor*> sync;
-    for (auto & kv : unit_of) {
-        const ggml_tensor * nd = kv.first;
-        if (!nd || nd->view_src || carry.count(nd)) continue;
-        auto it = cons_units.find(nd);
-        if (it == cons_units.end()) continue;
-        for (int cu : it->second) if (cu != kv.second) { sync.insert(nd); break; }
+    std::vector<int> sync_ids;
+    sync_ids.reserve(256);
+    for (int i = 0; i < N; ++i) {
+        if (tl_unit_of[i] < 0) continue;
+        const ggml_tensor * nd = gf->nodes[i];
+        if (!nd || nd->view_src || (tl_flags[i] & F_CARRY)) continue;
+        if (tl_flags[i] & F_CROSS_UNIT) {
+            tl_flags[i] |= F_SYNC;
+            sync_ids.push_back(i);
+        }
+    }
+
+    // Mark graph output roots once (hoisted out of per-device loop).
+    for (int gi = 0; gi < N; ++gi) {
+        const ggml_tensor * gnd = gf->nodes[gi];
+        if (!gnd || !(gnd->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
+        const ggml_tensor * root = gnd;
+        while (root && root->view_src) root = root->view_src;
+        if (const int * ridp = node_idx.find_ptr(root)) {
+            tl_flags[*ridp] |= F_OUTPUT_ROOT;
+        }
     }
 
     // ---- generic cross-device transfers (docs/PER_DEVICE_ARENA.md 3/SS8.3) ----
-    // Every captured edge whose producer and consumer devices differ gets a
-    // consumer-side copy (shell) in the consumer device's `xfer` region, and the
-    // consumer's src is rewired to it. The executor copies src -> dst once at the
-    // tagged stage, so a producer written many times inside a layer copies once,
-    // not per write. CPU-only has no cross-device edge -> nothing is rewired
-    // (numerics unchanged). Covers cross-layer carry, `cur` (before the closure)
-    // and `moe_out` (before the tail) uniformly.
     g_relays.clear();
     st().relays_by_layer.clear();
     st().relays_index_dirty = true;
@@ -624,14 +866,15 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         ggml_init_params ip = { 2u * 1024u * 1024u, nullptr, /*no_alloc=*/true };
         g_relay_ctx = ggml_init(ip);
     }
-    struct shell_key_t { const ggml_tensor * p; std::string dev; int stage; };
+    struct shell_key_t { const ggml_tensor * p; uint8_t dev_id; int stage; };
     std::vector<shell_key_t> shell_keys;
     std::vector<ggml_tensor*> shell_dsts;
     std::vector<int>          shell_layers;
-    auto shell_for = [&](const ggml_tensor * p, const std::string & dev, int stage,
+    flat_ptr_map_t<uint8_t>   extra_dev;
+    auto shell_for = [&](const ggml_tensor * p, uint8_t dev_id, int stage,
                          int layer, bool & is_new) -> ggml_tensor * {
         for (size_t i = 0; i < shell_keys.size(); ++i)
-            if (shell_keys[i].p == p && shell_keys[i].dev == dev && shell_keys[i].stage == stage &&
+            if (shell_keys[i].p == p && shell_keys[i].dev_id == dev_id && shell_keys[i].stage == stage &&
                 shell_layers[i] == layer) {
                 is_new = false;
                 return shell_dsts[i];
@@ -644,40 +887,24 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             return nullptr;
         }
         is_new = true;
-        shell_keys.push_back({ p, dev, stage });
+        shell_keys.push_back({ p, dev_id, stage });
         shell_dsts.push_back(dst);
         shell_layers.push_back(layer);
-        nlayer[dst] = layer;
-        dev_of[dst] = dev;
+        extra_dev.set(dst, dev_id);
         return dst;
-    };
-    auto consumer_stage = [&](int L, const ggml_tensor * c) -> int {
-        if (const moe_layer_exec_t * ex = moe_chain_layer_exec(L))
-            for (const auto * cn : ex->compute) if (cn == c) return ROUTE_B_XFER_CLOSURE;
-        if (const moe_layer_plan_t * lp = moe_chain_layer_plan(L))
-            for (const auto * t : lp->tail) if (t == c) return ROUTE_B_XFER_TAIL;
-        return ROUTE_B_XFER_LAYER_FRONT;
     };
     for (auto & kv : g_layer_nodes) {
         const int L = kv.first;
         for (ggml_tensor * c : kv.second) {
-            if (!c || chain_is_alias_op(c)) continue;       // pure alias views follow their root; never rewire src
-            // The MoE closure is executed by the bucket engine, which stages its
-            // own leaves (cur / ids / routing weights) and writes moe_out itself -
-            // do NOT insert xfer shells for closure nodes. (moe_out's cross-device
-            // move is still handled: it is the tail node's src, and the tail is a
-            // dense node processed here.)
-            if (closure_set.count(c)) continue;
-            auto cit = dev_of.find(c);
-            const std::string cdev = cit != dev_of.end() ? cit->second : std::string();
+            if (!c || chain_is_alias_op(c)) continue;
+            const int * cidp = node_idx.find_ptr(c);
+            const int cid = cidp ? *cidp : -1;
+            if (cid >= 0 && (tl_flags[cid] & F_CLOSURE)) continue;
+            const uint8_t cdev_id = (cid >= 0 && tl_dev_of[cid] != kDevUnset) ? tl_dev_of[cid] : 0;
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
                 ggml_tensor * p = c->src[s];
                 if (!p) continue;
-                // src[0] of a routed mm is the expert weight table: it lives in
-                // the pool shell, never transferred.
                 if (c->op == GGML_OP_MUL_MAT_ID && s == 0) continue;
-                // Walk view_src chain so cross-device views/reshapes/permutes
-                // relay their root tensor onto the consumer device and re-alias it.
                 ggml_tensor * root = p;
                 int64_t view_off = 0;
                 while (root && root->view_src) {
@@ -685,20 +912,19 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                     root = root->view_src;
                 }
                 if (!root) continue;
-                std::string pdev;
-                auto pit = dev_of.find(root);
-                if (pit != dev_of.end()) pdev = pit->second;            // captured node
-                else if (root->buffer && root->buffer->buft) {
+                uint8_t pdev_id = 0;
+                if (const int * ridp = node_idx.find_ptr(root)) {
+                    if (tl_dev_of[*ridp] != kDevUnset) pdev_id = tl_dev_of[*ridp];
+                } else if (const uint8_t * ed = extra_dev.find_ptr(root)) {
+                    pdev_id = *ed;
+                } else if (root->buffer && root->buffer->buft) {
                     ggml_backend_dev_t d = ggml_backend_buft_get_device(root->buffer->buft);
-                    if (d) pdev = dev_key(d);                           // leaf with a buffer
-                }                                                       // else: bufferless -> host
-                if (pdev == cdev) continue;                             // same device: no copy
-                // Tag every relay by the consumer stage (head vs tail vs closure) so
-                // weight/input leaves and cross-layer carries consumed by tail nodes
-                // dispatch before the tail even when the head has no segment on cdev.
-                const int stage = consumer_stage(L, c);
+                    if (d) pdev_id = dev_id_of(d);
+                }
+                if (pdev_id == cdev_id) continue;
+                const int stage = (cid >= 0) ? (int) tl_stage_of[cid] : ROUTE_B_XFER_LAYER_FRONT;
                 bool is_new = false;
-                ggml_tensor * dst = shell_for(root, cdev, stage, L, is_new);
+                ggml_tensor * dst = shell_for(root, cdev_id, stage, L, is_new);
                 if (!dst) continue;
                 if (is_new) {
                     g_relays.push_back({ root, dst, L, stage });
@@ -716,7 +942,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                     std::memcpy(v->op_params, p->op_params, sizeof(v->op_params));
                     v->view_src = dst;
                     v->view_offs = view_off;
-                    dev_of[v] = cdev;
+                    extra_dev.set(v, cdev_id);
                     g_relay_views.push_back(v);
                     c->src[s] = v;
                 }
@@ -725,15 +951,18 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     }
 
     // ---- per-device plans (docs/PER_DEVICE_ARENA.md 3) --------------------
-    // One region_plan_t per device, each with its own grow-only buffer. Regions
-    // by liveness: carry (cross-layer pipeline; logically one, physically per
-    // device, relayed at a device boundary) + scratch (within-layer temporaries:
-    // dense head/tail MERGED with the MoE closure, one pool per device).
+    std::vector<uint8_t> dev_present(dev_names.size(), 0);
+    for (int i = 0; i < N; ++i) {
+        if (tl_dev_of[i] != kDevUnset) dev_present[tl_dev_of[i]] = 1;
+    }
+    extra_dev.for_each([&](const ggml_tensor *, uint8_t did) {
+        if (did < dev_present.size()) dev_present[did] = 1;
+    });
+
     std::map<std::string, region_plan_t> plans;
-    for (auto & kv : dev_of) plans[kv.second];   // one plan per device with a node
-    // Carry over persistent grow-only buffers from g_plans so layout_arena()
-    // reuses them across graph builds instead of leaking a fresh device buffer
-    // on every build when g_plans = plans overwrites the previous pointers.
+    for (size_t di = 0; di < dev_names.size(); ++di) {
+        if (dev_present[di]) plans[dev_names[di]];
+    }
     for (auto & pkv : plans) {
         auto git = g_plans.find(pkv.first);
         if (git != g_plans.end()) {
@@ -753,8 +982,37 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         }
     }
 
+    // Hoist relay_dst_to_src outside per-device loop.
+    flat_ptr_map_t<const ggml_tensor*> relay_dst_to_src;
+    if (!g_relays.empty()) {
+        relay_dst_to_src.reset(g_relays.size());
+        for (const route_b_relay_t & r : g_relays) {
+            if (r.dst && r.src) relay_dst_to_src.set(r.dst, r.src);
+        }
+    }
+
+    // Hoist epoch-stamped etime / last_etime flat arrays (zero per-unit hash allocations).
+    static thread_local std::vector<int> tl_etime_val, tl_etime_ep;
+    static thread_local std::vector<int> tl_last_val,  tl_last_ep;
+    static thread_local int tl_u_epoch = 0;
+    if ((int) tl_etime_val.size() < N) {
+        tl_etime_val.assign(N, 0);
+        tl_etime_ep.assign(N, 0);
+        tl_last_val.assign(N, 0);
+        tl_last_ep.assign(N, 0);
+    }
+    const char * cp_env = std::getenv("STREAM_MOE_TMP_COMPACT_PACK");
+    const bool use_compact_pack = !(cp_env && cp_env[0] == '0');
+#ifdef STREAM_MOE_TEMP
+    const bool compact_debug = std::getenv("STREAM_MOE_TMP_COMPACT_DEBUG") != nullptr;
+#endif
+    std::vector<ggml_tensor*> cns;
+    std::vector<int> cstart, cend, unit_node_ids;
+    std::vector<int64_t> pack_offs;
+
     for (auto & pkv : plans) {
         const std::string & D = pkv.first;
+        const uint8_t D_id = intern_dev_name(D.c_str());
         region_plan_t & plan = pkv.second;
         plan.dev = D;
 
@@ -774,141 +1032,141 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             return align_up(raw);
         };
 
-        // --- carry1: cross-1 boundary tensors produced on D, parity
-        // double-buffered (O_L and O_{L+1} coexist at L+1's tail).
+        // --- carry1: cross-1 boundary tensors produced on D
         {
             std::map<int, size_t> layer_bytes;
-            for (ggml_tensor * nd : c1)
-                if (dev_of[nd] == D) layer_bytes[nlayer[nd]] += alloc_sz(nd);
+            size_t c1_cnt = 0;
+            for (int sid : c1_ids) {
+                if (tl_dev_of[sid] == D_id) {
+                    layer_bytes[tl_nlayer[sid]] += alloc_sz(gf->nodes[sid]);
+                    ++c1_cnt;
+                }
+            }
             size_t buf = 0;
             for (auto & kv : layer_bytes) buf = std::max(buf, kv.second);
             buf = align_up(buf);
             plan.carry1_size = 2 * buf;
+            plan.carry1_off.reset(c1_cnt);
             std::map<int, size_t> cur;
-            for (ggml_tensor * nd : c1) {
-                if (dev_of[nd] != D) continue;
-                const int L = nlayer[nd];
+            for (int sid : c1_ids) {
+                if (tl_dev_of[sid] != D_id) continue;
+                const int L = tl_nlayer[sid];
                 size_t & off = cur[L];
                 off = align_up(off);
-                plan.carry1_off[nd] = (L % 2 ? buf : 0) + off;
-                off += alloc_sz(nd);
+                plan.carry1_off.set(gf->nodes[sid], (L % 2 ? buf : 0) + off);
+                off += alloc_sz(gf->nodes[sid]);
             }
         }
 
-        // --- carryN: retained (live across the span; relayed at boundaries)
+        // --- carryN: retained
         {
             std::vector<ggml_tensor*> cn;
-            for (ggml_tensor * nd : cN) if (dev_of[nd] == D) cn.push_back(nd);
+            for (int sid : cN_ids) if (tl_dev_of[sid] == D_id) cn.push_back(gf->nodes[sid]);
             if (!cn.empty()) {
                 std::vector<int> s(cn.size()), e(cn.size());
                 for (size_t i = 0; i < cn.size(); ++i) { s[i] = (int) i; e[i] = (int) cn.size(); }
                 std::vector<int64_t> o;
                 plan.carryN_size = align_up(pack_interval(cn, s, e, o, align, plan_buft));
-                for (size_t i = 0; i < cn.size(); ++i) plan.carryN_off[cn[i]] = (size_t) o[i];
+                plan.carryN_off.reset(cn.size());
+                for (size_t i = 0; i < cn.size(); ++i) plan.carryN_off.set(cn[i], (size_t) o[i]);
             }
         }
 
-        // --- cross_device: a carry tensor produced on D but read by a consumer
-        // on another device. The executor relays it (ggml_backend_tensor_copy,
-        // M2_DEVICE_EXECUTOR SS7.8 transport) before the consumer's first read;
-        // carry1 and carryN move together at every boundary (docs/PER_DEVICE_ARENA.md 3).
-        for (const ggml_tensor * nd : carry) {
-            if (dev_of[nd] != D) continue;
-            auto cd = consumer_dev.find(nd);
-            if (cd != consumer_dev.end() && cd->second != D) plan.cross_device.insert(nd);
+        // --- cross_device: carry tensor produced on D, read by another device
+        for (int sid : carry_ids) {
+            if (tl_dev_of[sid] != D_id) continue;
+            if (tl_cons_dev[sid] != kDevUnset && tl_cons_dev[sid] != D_id) {
+                plan.cross_device.push_back(gf->nodes[sid]);
+            }
         }
 
-        // --- sync: same-layer tensors crossing a unit boundary (pinned). Unit k+1
-        // writes its own set only after unit k's consumers ran (unit boundary =
-        // ids readback), so one slot is reused across units.
+        // --- sync: same-layer tensors crossing a unit boundary
         {
-            std::map<int, size_t> unit_bytes;
-            for (const ggml_tensor * nd : sync) {
-                auto dit = dev_of.find(nd);
-                if (nd->view_src || dit == dev_of.end() || dit->second != D) continue;
-                unit_bytes[unit_of[nd]] += alloc_sz(nd);
+            std::vector<size_t> unit_bytes(units.size(), 0);
+            size_t sync_cnt = 0;
+            for (int sid : sync_ids) {
+                if (tl_dev_of[sid] != D_id) continue;
+                const int u = tl_unit_of[sid];
+                if (u >= 0 && u < (int) unit_bytes.size()) {
+                    unit_bytes[(size_t) u] += alloc_sz(gf->nodes[sid]);
+                    ++sync_cnt;
+                }
             }
             size_t m = 0;
-            for (auto & kv : unit_bytes) m = std::max(m, kv.second);
+            for (size_t b : unit_bytes) m = std::max(m, b);
             plan.sync_size = align_up(m);
-            std::map<int, size_t> cur;
-            for (const ggml_tensor * nd : sync) {
-                auto dit = dev_of.find(nd);
-                if (nd->view_src || dit == dev_of.end() || dit->second != D) continue;
-                size_t & off = cur[unit_of[nd]];
+            plan.sync_off.reset(sync_cnt);
+            std::vector<size_t> cur(units.size(), 0);
+            for (int sid : sync_ids) {
+                if (tl_dev_of[sid] != D_id) continue;
+                const int u = tl_unit_of[sid];
+                if (u < 0 || u >= (int) cur.size()) continue;
+                size_t & off = cur[(size_t) u];
                 off = align_up(off);
-                plan.sync_off[nd] = off;
-                off += alloc_sz(nd);
+                plan.sync_off.set(gf->nodes[sid], off);
+                off += alloc_sz(gf->nodes[sid]);
             }
         }
 
-        // Graph outputs (e.g. t_logits, backend sampler top_k/top_k_rows,
-        // t_h_nextn) are read by llama_decode after graph execution finishes.
-        // Even if an output tensor also has an in-graph consumer (like top_k
-        // feeding top_k_rows), its backing storage must stay live until T.
-        std::set<const ggml_tensor*> output_roots;
-        for (int gi = 0; gi < gf->n_nodes; ++gi) {
-            const ggml_tensor * gnd = gf->nodes[gi];
-            if (!gnd || !(gnd->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
-            const ggml_tensor * root = gnd;
-            while (root && root->view_src) root = root->view_src;
-            if (root) output_roots.insert(root);
-        }
-        std::unordered_map<const ggml_tensor*, const ggml_tensor*> relay_dst_to_src;
-        for (const route_b_relay_t & r : g_relays) {
-            if (r.dst && r.src) relay_dst_to_src[r.dst] = r.src;
-        }
+        // Pre-size scratch_off once for this device.
+        plan.scratch_off.reset(static_cast<size_t>(N));
 
         // --- scratch: one window per submission unit, reused across units.
-        // Time axis = unit exec order (closure -> tail -> head(next)); last_use =
-        // latest consumer inside the unit (cross-unit tensors are carry/sync).
         for (const unit_t & unit : units) {
             const moe_layer_exec_t * ex = (unit.closure_layer >= 0) ? moe_chain_layer_exec(unit.closure_layer) : nullptr;
-            std::unordered_map<const ggml_tensor*, int> etime;
+            if (++tl_u_epoch == 0) {
+                std::fill(tl_etime_ep.begin(), tl_etime_ep.end(), 0);
+                std::fill(tl_last_ep.begin(), tl_last_ep.end(), 0);
+                tl_u_epoch = 1;
+            }
+            const int ep = tl_u_epoch;
+
+            const size_t n_un = unit.nodes.size();
+            unit_node_ids.resize(n_un);
             int T = 0;
-            for (ggml_tensor * nd : unit.nodes) { if (nd && !etime.count(nd)) etime[nd] = T++; }
-            std::unordered_map<const ggml_tensor*, int> last_etime;
-            for (auto & ep : etime) {
-                const ggml_tensor * node = ep.first;
+            for (size_t ui = 0; ui < n_un; ++ui) {
+                ggml_tensor * nd = unit.nodes[ui];
+                const int * idp = nd ? node_idx.find_ptr(nd) : nullptr;
+                const int id = idp ? *idp : -1;
+                unit_node_ids[ui] = id;
+                if (id >= 0 && tl_etime_ep[id] != ep) {
+                    tl_etime_ep[id] = ep;
+                    tl_etime_val[id] = T++;
+                }
+            }
+
+            auto record_last_use = [&](const ggml_tensor * node, int end_t) {
+                if (!node) return;
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
                     const ggml_tensor * src = node->src[s];
                     if (!src) continue;
-                    // Unwrap view/in-place chains and cross-device relay shells so
-                    // the original producer stays live until all consumers read it.
                     while (src && src->view_src) src = src->view_src;
-                    auto rit = src ? relay_dst_to_src.find(src) : relay_dst_to_src.end();
-                    if (rit != relay_dst_to_src.end()) {
-                        src = rit->second;
-                        while (src && src->view_src) src = src->view_src;
-                    }
-                    if (!src) continue;
-                    auto it = last_etime.find(src);
-                    if (it == last_etime.end()) last_etime[src] = ep.second;
-                    else if (it->second < ep.second) it->second = ep.second;
-                }
-            }
-            // Extend input lifetimes across fusible op chains (analogous to upstream
-            // ggml_cuda_fusion_add_alloc_deps) so pack_interval never aliases a
-            // fusion's live input with its fused output (e.g. ssm_conv + silu,
-            // rms_norm + mul [+ add/rope], unary + mul, topk_moe).
-            {
-                auto bump_src_lifetime = [&](const ggml_tensor * node, int end_t) {
-                    if (!node) return;
-                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                        const ggml_tensor * src = node->src[s];
-                        if (!src) continue;
-                        while (src && src->view_src) src = src->view_src;
-                        auto rit = src ? relay_dst_to_src.find(src) : relay_dst_to_src.end();
-                        if (rit != relay_dst_to_src.end()) {
-                            src = rit->second;
+                    if (!relay_dst_to_src.empty() && src) {
+                        if (const ggml_tensor * const * orig = relay_dst_to_src.find_ptr(src)) {
+                            src = *orig;
                             while (src && src->view_src) src = src->view_src;
                         }
-                        if (!src) continue;
-                        auto it = last_etime.find(src);
-                        if (it == last_etime.end() || it->second < end_t) last_etime[src] = end_t;
                     }
-                };
-                const size_t n_un = unit.nodes.size();
+                    if (!src) continue;
+                    if (const int * sidp = node_idx.find_ptr(src)) {
+                        const int sid = *sidp;
+                        if (tl_last_ep[sid] != ep || tl_last_val[sid] < end_t) {
+                            tl_last_ep[sid] = ep;
+                            tl_last_val[sid] = end_t;
+                        }
+                    }
+                }
+            };
+
+            for (size_t ui = 0; ui < n_un; ++ui) {
+                const int id = unit_node_ids[ui];
+                if (id >= 0 && tl_etime_ep[id] == ep) {
+                    record_last_use(unit.nodes[ui], tl_etime_val[id]);
+                }
+            }
+
+            // Extend input lifetimes across fusible op chains.
+            {
                 auto op_at = [&](size_t idx) -> enum ggml_op {
                     return (idx < n_un && unit.nodes[idx]) ? unit.nodes[idx]->op : GGML_OP_NONE;
                 };
@@ -994,92 +1252,78 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                             break;
                     }
                     if (fuse_end > ui) {
-                        auto eit = etime.find(unit.nodes[fuse_end]);
-                        if (eit != etime.end()) {
-                            const int end_t = eit->second;
+                        const int fid = unit_node_ids[fuse_end];
+                        if (fid >= 0 && tl_etime_ep[fid] == ep) {
+                            const int end_t = tl_etime_val[fid];
                             for (size_t k = ui; k < fuse_end; ++k) {
-                                bump_src_lifetime(unit.nodes[k], end_t);
+                                record_last_use(unit.nodes[k], end_t);
                             }
                         }
                     }
                 }
             }
-            std::vector<ggml_tensor*> cns;
-            std::vector<int> cstart;
-            for (ggml_tensor * nd : unit.nodes) {
-                if (nd->view_src || carry.count(nd) || sync.count(nd)) continue;
-                if (dev_of[nd] != D) continue;
-                auto et = etime.find(nd);
-                if (et == etime.end()) continue;
+
+            cns.clear();
+            cstart.clear();
+            cend.clear();
+            for (size_t ui = 0; ui < n_un; ++ui) {
+                ggml_tensor * nd = unit.nodes[ui];
+                const int id = unit_node_ids[ui];
+                if (id < 0 || nd->view_src || (tl_flags[id] & (F_CARRY | F_SYNC))) continue;
+                if (tl_dev_of[id] != D_id) continue;
+                if (tl_etime_ep[id] != ep) continue;
+                const int st_t = tl_etime_val[id];
                 cns.push_back(nd);
-                cstart.push_back(et->second);
-            }
-            if (cns.empty()) continue;
-            std::vector<int> cend(cns.size());
-            for (size_t k = 0; k < cns.size(); ++k) {
-                if (output_roots.count(cns[k])) {
-                    cend[k] = T;
+                cstart.push_back(st_t);
+                if (tl_flags[id] & F_OUTPUT_ROOT) {
+                    cend.push_back(T);
+                } else if (tl_last_ep[id] == ep) {
+                    cend.push_back(std::max(tl_last_val[id], st_t));
                 } else {
-                    auto it = last_etime.find(cns[k]);
-                    cend[k] = it != last_etime.end() ? std::max(it->second, cstart[k]) : T;
+                    cend.push_back(T);
                 }
             }
-            std::vector<int64_t> o;
+            if (cns.empty()) continue;
+
             size_t lb;
-            // Scratch packing is the production layout now (the earlier gemma
-            // "divergence" was the prefill-export capture reading a reused slot,
-            // fixed). STREAM_MOE_TMP_COMPACT_PACK=0 forces the byte-sum layout
-            // for A/B debugging only.
-            const char * cp = std::getenv("STREAM_MOE_TMP_COMPACT_PACK");
-            if (!(cp && cp[0] == '0')) {
-                lb = align_up(pack_interval(cns, cstart, cend, o, align, plan_buft));
+            if (use_compact_pack) {
+                lb = align_up(pack_interval(cns, cstart, cend, pack_offs, align, plan_buft));
             } else {
                 size_t off = 0;
-                o.resize(cns.size());
-                for (size_t k = 0; k < cns.size(); ++k) { off = align_up(off); o[k] = (int64_t) off; off += alloc_sz(cns[k]); }
+                pack_offs.resize(cns.size());
+                for (size_t k = 0; k < cns.size(); ++k) { off = align_up(off); pack_offs[k] = (int64_t) off; off += alloc_sz(cns[k]); }
                 lb = align_up(off);
             }
             plan.scratch_size = std::max(plan.scratch_size, lb);
-            for (size_t k = 0; k < cns.size(); ++k) plan.scratch_off[cns[k]] = (size_t) o[k];
-            // The closure's own layout now indexes the merged scratch, so the
-            // executor (moe_chain_fullalloc_buffer base + out_off) lands in the
-            // same pool as the dense head/tail.
-            if (ex && !ex->compute.empty() && D == closure_dev) {
+            for (size_t k = 0; k < cns.size(); ++k) plan.scratch_off.set(cns[k], (size_t) pack_offs[k]);
+            if (ex && !ex->compute.empty() && D_id == closure_dev_id) {
                 moe_layer_exec_t * mut = const_cast<moe_layer_exec_t*>(ex);
                 for (size_t i = 0; i < ex->compute.size(); ++i) {
-                    auto oit = plan.scratch_off.find(ex->compute[i]);
-                    if (oit != plan.scratch_off.end()) mut->out_off[i] = (int64_t) oit->second;
+                    if (const size_t * oit = plan.scratch_off.find_ptr(ex->compute[i])) {
+                        mut->out_off[i] = (int64_t) *oit;
+                    }
                 }
                 mut->result_bytes = lb;
                 mut->layout_ok = true;
             }
 #ifdef STREAM_MOE_TEMP
-            if (std::getenv("STREAM_MOE_TMP_COMPACT_DEBUG") && unit.closure_layer == 0) {
+            if (compact_debug && unit.closure_layer == 0) {
                 for (size_t k = 0; k < cns.size(); ++k)
                     fprintf(stderr, "[cpack] b%d L0 %-24s start=%d end=%d off=%lld sz=%zu ptr=%p\n",
-                            g_build_id, cns[k]->name ? cns[k]->name : "?", cstart[k], cend[k], (long long) o[k], ggml_nbytes(cns[k]), (const void *) cns[k]);
+                            g_build_id, cns[k]->name ? cns[k]->name : "?", cstart[k], cend[k], (long long) pack_offs[k], ggml_nbytes(cns[k]), (const void *) cns[k]);
             }
 #endif
         }
 
-        // --- xfer: consumer-side copies of cross-device producers (one shell per
-        // producer/device/stage). A shell is live only during the stage that
-        // consumes it, so each slot is reused across layers -> size per slot =
-        // max over layers of that slot's bytes. Two slots by stage:
-        //   slot 0 = ROUTE_B_XFER_TAIL (layer L's tail)
-        //   slot 1 = LAYER_FRONT / CLOSURE (layer L+1's head, closure inputs)
-        // A fused tail(L)+head(L+1) graph dispatches the head's incoming relays
-        // before the segment, while the tail's moe_out shell is still live. With
-        // one slot, layer L+1's 64KB ffn_moe_weighted shell (0x3C640..0x4C640)
-        // covered layer L's 8KB moe_out shell at 0x4C600 and the head relay
-        // clobbered the first 16 floats of moe_out. Splitting by stage keeps the
-        // two layers' shells disjoint regardless of layer adjacency.
+        // --- xfer: consumer-side copies of cross-device producers
         {
             std::map<int, size_t> slot_layer_bytes[2];
+            size_t xfer_cnt = 0;
             for (size_t i = 0; i < shell_keys.size(); ++i) {
-                if (shell_keys[i].dev != D) continue;
+                if (shell_keys[i].dev_id != D_id) continue;
                 const int slot = (shell_keys[i].stage == ROUTE_B_XFER_TAIL) ? 0 : 1;
                 slot_layer_bytes[slot][shell_layers[i]] += alloc_sz(shell_dsts[i]);
+                ++xfer_cnt;
             }
             size_t stride[2] = { 0, 0 };
             for (int s = 0; s < 2; ++s) {
@@ -1088,13 +1332,14 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                 stride[s] = align_up(m);
             }
             plan.xfer_size = stride[0] + stride[1];
+            plan.xfer_off.reset(xfer_cnt);
             std::map<int, size_t> cur[2];
             for (size_t i = 0; i < shell_keys.size(); ++i) {
-                if (shell_keys[i].dev != D) continue;
+                if (shell_keys[i].dev_id != D_id) continue;
                 const int slot = (shell_keys[i].stage == ROUTE_B_XFER_TAIL) ? 0 : 1;
                 size_t & off = cur[slot][shell_layers[i]];
                 off = align_up(off);
-                plan.xfer_off[shell_dsts[i]] = (slot ? stride[0] : 0) + off;
+                plan.xfer_off.set(shell_dsts[i], (slot ? stride[0] : 0) + off);
                 off += alloc_sz(shell_dsts[i]);
             }
         }
@@ -1340,49 +1585,63 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         plan.regions[REG_MOE_BUMP] = region_slice_t{};
     }
 
+    // Build fast dev_id -> plan* table for O(1) binding & audit.
+    std::vector<region_plan_t*> plan_by_dev(dev_names.size(), nullptr);
+    for (auto & pkv : plans) {
+        const uint8_t did = intern_dev_name(pkv.first.c_str());
+        if (did < plan_by_dev.size()) plan_by_dev[did] = &pkv.second;
+    }
+
     // Assign every captured node to its device's buffer/region (supports multi-subpool partitioned regions).
     for (auto & kv : g_layer_nodes) {
         for (auto * nd : kv.second) {
             if (nd->view_src) continue;   // view/in-place: data follows view_src
-            auto pit = plans.find(dev_of[nd]);
-            if (pit == plans.end() || !pit->second.buf) continue;
-            region_plan_t & plan = pit->second;
-            auto c1i = plan.carry1_off.find(nd);
-            if (c1i != plan.carry1_off.end() && plan.regions[REG_CARRY1].buf) {
-                nd->buffer = plan.regions[REG_CARRY1].buf;
-                nd->data   = plan.regions[REG_CARRY1].base + c1i->second;
-                continue;
+            const int * idp = node_idx.find_ptr(nd);
+            const uint8_t did = (idp && tl_dev_of[*idp] != kDevUnset) ? tl_dev_of[*idp] : 0;
+            region_plan_t * planp = (did < plan_by_dev.size()) ? plan_by_dev[did] : nullptr;
+            if (!planp || !planp->buf) continue;
+            region_plan_t & plan = *planp;
+            if (const size_t * c1i = plan.carry1_off.find_ptr(nd)) {
+                if (plan.regions[REG_CARRY1].buf) {
+                    nd->buffer = plan.regions[REG_CARRY1].buf;
+                    nd->data   = plan.regions[REG_CARRY1].base + *c1i;
+                    continue;
+                }
             }
-            auto cNi = plan.carryN_off.find(nd);
-            if (cNi != plan.carryN_off.end() && plan.regions[REG_CARRYN].buf) {
-                nd->buffer = plan.regions[REG_CARRYN].buf;
-                nd->data   = plan.regions[REG_CARRYN].base + cNi->second;
-                continue;
+            if (const size_t * cNi = plan.carryN_off.find_ptr(nd)) {
+                if (plan.regions[REG_CARRYN].buf) {
+                    nd->buffer = plan.regions[REG_CARRYN].buf;
+                    nd->data   = plan.regions[REG_CARRYN].base + *cNi;
+                    continue;
+                }
             }
-            auto si = plan.sync_off.find(nd);
-            if (si != plan.sync_off.end() && plan.regions[REG_SYNC].buf) {
-                nd->buffer = plan.regions[REG_SYNC].buf;
-                nd->data   = plan.regions[REG_SYNC].base + si->second;
-                continue;
+            if (const size_t * si = plan.sync_off.find_ptr(nd)) {
+                if (plan.regions[REG_SYNC].buf) {
+                    nd->buffer = plan.regions[REG_SYNC].buf;
+                    nd->data   = plan.regions[REG_SYNC].base + *si;
+                    continue;
+                }
             }
-            auto mit = plan.scratch_off.find(nd);
-            if (mit != plan.scratch_off.end() && plan.regions[REG_SCRATCH].buf) {
-                nd->buffer = plan.regions[REG_SCRATCH].buf;
-                nd->data   = plan.regions[REG_SCRATCH].base + mit->second;
-                continue;
+            if (const size_t * mit = plan.scratch_off.find_ptr(nd)) {
+                if (plan.regions[REG_SCRATCH].buf) {
+                    nd->buffer = plan.regions[REG_SCRATCH].buf;
+                    nd->data   = plan.regions[REG_SCRATCH].base + *mit;
+                    continue;
+                }
             }
         }
     }
-    // Transfer copies are shells (not captured nodes): bind them to the
-    // consumer device's xfer slot so the executor can ggml_backend_tensor_copy
-    // into them.
+    // Transfer copies are shells (not captured nodes): bind them to the consumer device's xfer slot.
     for (const route_b_relay_t & r : g_relays) {
-        auto pit = plans.find(dev_of[r.dst]);
-        if (pit == plans.end() || !pit->second.regions[REG_XFER].buf) continue;
-        region_plan_t & plan = pit->second;
+        const uint8_t * didp = extra_dev.find_ptr(r.dst);
+        const uint8_t did = didp ? *didp : 0;
+        region_plan_t * planp = (did < plan_by_dev.size()) ? plan_by_dev[did] : nullptr;
+        if (!planp || !planp->regions[REG_XFER].buf) continue;
+        region_plan_t & plan = *planp;
         r.dst->buffer = plan.regions[REG_XFER].buf;
-        auto xi = plan.xfer_off.find(r.dst);
-        if (xi != plan.xfer_off.end()) r.dst->data = plan.regions[REG_XFER].base + xi->second;
+        if (const size_t * xi = plan.xfer_off.find_ptr(r.dst)) {
+            r.dst->data = plan.regions[REG_XFER].base + *xi;
+        }
     }
     for (ggml_tensor * v : g_relay_views) {
         if (!v || !v->view_src) continue;
@@ -1391,47 +1650,38 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             v->data = static_cast<char*>(v->view_src->data) + v->view_offs;
         }
     }
+
     // ---- strict cross-device audit (docs/PER_DEVICE_ARENA.md SS8.3) ----------
-    // Every captured node must run on a device where ALL its operands live, or
-    // have a transfer for the ones that don't. The generic xfer above covers
-    // captured-node edges (it rewires the consumer src to a local copy); a
-    // NON-captured leaf operand (weight / KV cache / input) on a different device
-    // has no transfer, which would make a device graph read/write foreign memory.
-    // Print the whole graph + the offending nodes, then abort (fail-fast).
     {
         struct prob_t { const ggml_tensor * node; std::string msg; };
         std::vector<prob_t> problems;
-        auto tensor_dev = [&](const ggml_tensor * t) -> const std::string * {
-            auto it = dev_of.find(t);
-            if (it != dev_of.end()) return &it->second;
-            return nullptr;
+        auto tensor_dev_id = [&](const ggml_tensor * t, uint8_t & out_id) -> bool {
+            if (const int * idp = node_idx.find_ptr(t)) {
+                if (tl_dev_of[*idp] != kDevUnset) { out_id = tl_dev_of[*idp]; return true; }
+            }
+            if (const uint8_t * ed = extra_dev.find_ptr(t)) { out_id = *ed; return true; }
+            return false;
         };
         for (auto & kv : g_layer_nodes) {
-            const moe_layer_exec_t * cex = moe_chain_layer_exec(kv.first);
             for (const ggml_tensor * nd : kv.second) {
                 if (!nd || chain_is_alias_op(nd)) continue;
-                (void) cex;
-                // The MoE closure is executed by the bucket engine, which stages
-                // its own operands (cur / ids / routing weights) itself - they are
-                // not plan transfers, so do not audit them here.
-                if (closure_set.count(nd)) continue;
-                const std::string * nde = tensor_dev(nd);
-                const std::string node_dev = nde ? *nde : std::string();
+                const int * idp = node_idx.find_ptr(nd);
+                if (idp && (tl_flags[*idp] & F_CLOSURE)) continue;
+                const uint8_t node_did = (idp && tl_dev_of[*idp] != kDevUnset) ? tl_dev_of[*idp] : 0;
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
                     const ggml_tensor * src = nd->src[s];
                     if (!src) continue;
-                    // expert weight operand (pool shell, not a normal buffer)
                     if (nd->op == GGML_OP_MUL_MAT_ID && s == 0) continue;
                     const ggml_tensor * sroot = src;
                     while (sroot->view_src) sroot = sroot->view_src;
-                    std::string sdev;
-                    if (const std::string * sd = tensor_dev(sroot)) sdev = *sd;
-                    else if (sroot->buffer && sroot->buffer->buft) {
+                    uint8_t sdid = 0;
+                    if (!tensor_dev_id(sroot, sdid) && sroot->buffer && sroot->buffer->buft) {
                         ggml_backend_dev_t d = ggml_backend_buft_get_device(sroot->buffer->buft);
-                        if (d) sdev = dev_key(d);
+                        if (d) sdid = dev_id_of(d);
                     }
-                    // bufferless / unresolvable buft -> host memory (device "").
-                    if (sdev != node_dev) {
+                    if (sdid != node_did) {
+                        const std::string & sdev = dev_names[sdid];
+                        const std::string & node_dev = dev_names[node_did];
                         char m[256];
                         std::snprintf(m, sizeof(m), "src[%d] '%s' on %s != node dev %s", s,
                                       src->name ? src->name : "?", sdev.empty() ? "CPU(host)" : sdev.c_str(),
@@ -1446,18 +1696,18 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             for (const auto & p : problems)
                 std::fprintf(stderr, "  node '%s' op=%s: %s\n",
                              p.node->name ? p.node->name : "?", ggml_op_name(p.node->op), p.msg.c_str());
-            std::fprintf(stderr, "[route_b_audit] ---- full graph (%d nodes) ----\n", gf->n_nodes);
-            for (int i = 0; i < gf->n_nodes; ++i) {
+            std::fprintf(stderr, "[route_b_audit] ---- full graph (%d nodes) ----\n", N);
+            for (int i = 0; i < N; ++i) {
                 const ggml_tensor * nd = gf->nodes[i];
-                const std::string * d = tensor_dev(nd);
+                const char * dstr = "-";
+                if (tl_dev_of[i] != kDevUnset) {
+                    dstr = dev_names[tl_dev_of[i]].empty() ? "CPU(host)" : dev_names[tl_dev_of[i]].c_str();
+                }
                 std::fprintf(stderr, "  [%4d] %-34s %-14s dev=%s\n", i,
-                             nd->name ? nd->name : "?", ggml_op_name(nd->op),
-                             d ? (d->empty() ? "CPU(host)" : d->c_str()) : "-");
+                             nd->name ? nd->name : "?", ggml_op_name(nd->op), dstr);
             }
             std::fflush(stderr);
 #ifdef STREAM_MOE_TEMP
-            // Dev build: STREAM_MOE_TMP_AUDIT_CONTINUE downgrades to print+continue
-            // so several problems can be surveyed in one run. Production exits.
             if (std::getenv("STREAM_MOE_TMP_AUDIT_CONTINUE")) {
                 std::fprintf(stderr, "[route_b_audit] (continuing: STREAM_MOE_TMP_AUDIT_CONTINUE)\n");
             } else
@@ -1468,10 +1718,16 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         }
     }
 
-    g_plans = plans;   // expose to moe_chain_fullalloc_buffer / route_b_in_arena
-    g_node_dev = dev_of;   // expose node -> device to the executor (phase 3)
-    // Per-device plan dump: BEFORE the host-arena early return, so device-only
-    // placements (no host plan) still report the layout.
+    g_plans = std::move(plans);   // expose to moe_chain_fullalloc_buffer / route_b_in_arena
+    // Expose node -> dev_id to executor (zero std::string copies per node).
+    g_node_dev.reset((size_t) N + extra_dev.size());
+    for (int i = 0; i < N; ++i) {
+        if (tl_dev_of[i] != kDevUnset) g_node_dev.set(gf->nodes[i], tl_dev_of[i]);
+    }
+    extra_dev.for_each([&](const ggml_tensor * t, uint8_t did) {
+        g_node_dev.set(t, did);
+    });
+
     if (std::getenv("STREAM_MOE_TMP_DUMP_PLAN")) {
         fprintf(stderr, "==== per-device plan (%zu device(s), %zu unit(s)) ====\n", g_plans.size(), units.size());
         for (auto & kv : g_plans) {
@@ -1483,17 +1739,19 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             fprintf(stderr, "  dev=%-12s off: carryN=%zu sync=%zu scratch=%zu xfer=%zu need=%zu\n",
                     kv.first.empty() ? "CPU(host)" : kv.first.c_str(),
                     p.off_carryN, p.off_sync, p.off_scratch, p.off_xfer, p.need);
-            for (auto & s : p.sync_off)
-                fprintf(stderr, "    sync[%zu] %-28s L%-3d sz=%zu\n", s.second,
-                        s.first->name ? s.first->name : "(anon)",
-                        route_b_official_layer(s.first), ggml_nbytes(s.first));
+            p.sync_off.for_each([&](const ggml_tensor * t, size_t off) {
+                fprintf(stderr, "    sync[%zu] %-28s L%-3d sz=%zu\n", off,
+                        t->name ? t->name : "(anon)",
+                        route_b_official_layer(t), ggml_nbytes(t));
+            });
         }
         fprintf(stderr, "  ---- relays (%zu total, showing >= 1 MiB) ----\n", g_relays.size());
         for (const auto & r : g_relays) {
             const size_t nb = r.src ? ggml_nbytes(r.src) : 0;
             if (nb < (1u << 20)) continue;
-            auto dit = dev_of.find(r.dst);
-            const char * ddev = (dit != dev_of.end() && !dit->second.empty()) ? dit->second.c_str() : "CPU(host)";
+            const uint8_t * didp = extra_dev.find_ptr(r.dst);
+            const char * ddev = (didp && *didp < dev_names.size() && !dev_names[*didp].empty())
+                ? dev_names[*didp].c_str() : "CPU(host)";
             fprintf(stderr, "    relay -> %-9s L%-3d stg=%d sz=%-10zu (%.1f MiB) src=%-28s op=%s\n",
                     ddev, r.layer, r.stage, nb, (double) nb / (1024.0 * 1024.0),
                     (r.src && r.src->name) ? r.src->name : "(anon)",
@@ -1501,11 +1759,6 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         }
     }
     // second pass: nodes whose output aliases another tensor (view/in-place)
-    // follow the view_src chain to the root's data + accumulated offsets.
-    // Must run BEFORE the host-arena early return so device-only placements
-    // still bind all view/in-place nodes.
-    // NOTE: resolve via view_src, not src[0] (SET_ROWS stores its sources in a
-    // legacy order, src[0] is not the aliased tensor).
     for (auto & kv : g_layer_nodes) {
         for (auto * nd : kv.second) {
             if (!nd->view_src) continue;
@@ -1516,8 +1769,6 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                 t = t->view_src;
             }
             if (t && t->data) nd->data = static_cast<char*>(t->data) + off;
-            // A device backend resolves the memory via the owning buffer, so a
-            // view must carry its root's buffer too (CPU reads data directly).
             if (t && t->buffer) nd->buffer = t->buffer;
         }
     }
@@ -1526,11 +1777,11 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     {
         constexpr int32_t kPinnedUseCount = 1 << 20;
         for (const route_b_relay_t & r : g_relays) {
-            if (r.src) st().use_count[r.src] = kPinnedUseCount;
+            if (r.src) st().use_count.set(r.src, kPinnedUseCount);
         }
 #if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
         for (const ggml_tensor * t : g_export_retained) {
-            if (t) st().use_count[t] = kPinnedUseCount;
+            if (t) st().use_count.set(t, kPinnedUseCount);
         }
 #endif
     }
@@ -1547,9 +1798,12 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         for (auto & kv : g_layer_nodes)
             for (auto * nd : kv.second) {
                 if (nd->view_src) continue;
-                if (!hostp.carry1_off.count(nd) && !hostp.carryN_off.count(nd) && !hostp.scratch_off.count(nd))
+                if (!hostp.carry1_off.contains(nd) && !hostp.carryN_off.contains(nd) && !hostp.scratch_off.contains(nd)) {
+                    const uint8_t * didp = g_node_dev.find_ptr(nd);
+                    const char * ds = (didp && *didp < dev_names.size()) ? dev_names[*didp].c_str() : "";
                     fprintf(stderr, "[route_b_cap] UNASSIGNED '%s' op=%s dev=%s\n",
-                            nd->name ? nd->name : "?", ggml_op_name(nd->op), dev_of[nd].c_str());
+                            nd->name ? nd->name : "?", ggml_op_name(nd->op), ds);
+                }
                 if (nd->buffer != g_arena || !nd->data) continue;
                 const char * p = (const char*) nd->data;
                 if (p < base || p + ggml_nbytes(nd) > base + hostp.cap)
@@ -1562,29 +1816,26 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         fprintf(stderr, "==== arena plan (host): carry1=%zu carryN=%zu scratch=%zu total=%zu ====\n",
                 hostp.carry1_size, hostp.carryN_size, hostp.scratch_size, g_arena_cap);
         fprintf(stderr, "---- cross-1 (carry1) %zu nodes ----\n", hostp.carry1_off.size());
-        for (auto & kv : hostp.carry1_off)
-            fprintf(stderr, "  %-30s L%-3d off=%zu sz=%zu\n", kv.first->name ? kv.first->name : "(anon)",
-                    route_b_official_layer(kv.first), kv.second, ggml_nbytes(kv.first));
+        hostp.carry1_off.for_each([](const ggml_tensor * t, size_t off) {
+            fprintf(stderr, "  %-30s L%-3d off=%zu sz=%zu\n", t->name ? t->name : "(anon)",
+                    route_b_official_layer(t), off, ggml_nbytes(t));
+        });
         fprintf(stderr, "---- cross-N (carryN) %zu nodes ----\n", hostp.carryN_off.size());
-        for (auto & kv : hostp.carryN_off)
-            fprintf(stderr, "  %-30s L%-3d off=%zu sz=%zu\n", kv.first->name ? kv.first->name : "(anon)",
-                    route_b_official_layer(kv.first), kv.second, ggml_nbytes(kv.first));
-        fprintf(stderr, "---- compute graph (%d nodes) ----\n", gf->n_nodes);
-        for (int i = 0; i < gf->n_nodes; ++i) {
+        hostp.carryN_off.for_each([](const ggml_tensor * t, size_t off) {
+            fprintf(stderr, "  %-30s L%-3d off=%zu sz=%zu\n", t->name ? t->name : "(anon)",
+                    route_b_official_layer(t), off, ggml_nbytes(t));
+        });
+        fprintf(stderr, "---- compute graph (%d nodes) ----\n", N);
+        for (int i = 0; i < N; ++i) {
             const ggml_tensor * nd = gf->nodes[i];
             const char * region = "-"; size_t off = 0;
-            auto a = hostp.carry1_off.find(nd);
-            if (a != hostp.carry1_off.end()) { region = "carry1"; off = a->second; }
-            else {
-                auto b = hostp.carryN_off.find(nd);
-                if (b != hostp.carryN_off.end()) { region = "carryN"; off = hostp.carry1_size + b->second; }
-                else {
-                    auto m = hostp.scratch_off.find(nd);
-                    if (m != hostp.scratch_off.end()) { region = "scratch"; off = hostp.carry1_size + hostp.carryN_size + m->second; }
-                }
+            if (const size_t * a = hostp.carry1_off.find_ptr(nd)) { region = "carry1"; off = *a; }
+            else if (const size_t * b = hostp.carryN_off.find_ptr(nd)) { region = "carryN"; off = hostp.carry1_size + *b; }
+            else if (const size_t * m = hostp.scratch_off.find_ptr(nd)) { region = "scratch"; off = hostp.carry1_size + hostp.carryN_size + *m; }
+            const char * dstr = "?";
+            if (tl_dev_of[i] != kDevUnset) {
+                dstr = dev_names[tl_dev_of[i]].empty() ? "CPU(host)" : dev_names[tl_dev_of[i]].c_str();
             }
-            auto dit = dev_of.find(nd);
-            const char * dstr = dit != dev_of.end() ? (dit->second.empty() ? "CPU(host)" : dit->second.c_str()) : "?";
             fprintf(stderr, "  [%4d] %-30s %-14s L%-3d %-8s off=%-8zu dev=%s\n", i,
                     nd->name ? nd->name : "(anon)", ggml_op_name(nd->op),
                     route_b_official_layer(nd), region, off, dstr);
@@ -1605,7 +1856,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG"))
         fprintf(stderr, "[route_b_verify] arena: n_tok=%lld carry1=%zu carryN=%zu scratch=%zu need=%zu cap=%zu bytes (carry=%zu nodes)\n",
                 (long long) n_tok, hostp.carry1_size, hostp.carryN_size, hostp.scratch_size,
-                hostp.need, g_arena_cap, carry.size());
+                hostp.need, g_arena_cap, carry_ids.size());
 }
 }
 
@@ -1686,24 +1937,25 @@ void route_b_release_chain_state(const void * ctx_key) {
 void route_b_begin_graph() {
     g_official_layer.clear();
     g_node_physical.clear();
+    chain_csr_scratch().verify_fresh = false;
 }
 
 void route_b_on_node(const ggml_tensor * node, int il, ggml_backend_dev_t physical) {
     if (!node) return;
-    g_official_layer[node] = il;
+    g_official_layer.set(node, il);
     if (physical && std::strcmp(ggml_backend_dev_name(physical), "STREAMMOE") != 0) {
-        g_node_physical[node] = physical;
+        g_node_physical.set(node, physical);
     }
 }
 
 int route_b_official_layer(const ggml_tensor * node) {
-    auto it = g_official_layer.find(node);
-    return it == g_official_layer.end() ? -1 : it->second;
+    const int * p = g_official_layer.find_ptr(node);
+    return p ? *p : -1;
 }
 
 ggml_backend_dev_t route_b_op_physical(const ggml_tensor * node) {
-    auto it = g_node_physical.find(node);
-    return it == g_node_physical.end() ? nullptr : it->second;
+    const ggml_backend_dev_t * p = g_node_physical.find_ptr(node);
+    return p ? *p : nullptr;
 }
 
 // Expert pool devices, in creation order (empty = host/RAM). Recorded by
@@ -1739,8 +1991,9 @@ ggml_backend_t route_b_device_backend(const char * dev) {
 
 const char * route_b_node_device(const ggml_tensor * node) {
     if (!node) return nullptr;
-    auto it = g_node_dev.find(node);
-    return it == g_node_dev.end() ? nullptr : it->second.c_str();
+    const uint8_t * did = g_node_dev.find_ptr(node);
+    if (!did || *did >= st().dev_names.size()) return nullptr;
+    return st().dev_names[*did].c_str();
 }
 
 const std::vector<route_b_relay_t> & route_b_relays() { return g_relays; }
@@ -1776,9 +2029,8 @@ const void * route_b_active_chain_key() { return g_active_chain_key; }
 
 int32_t route_b_global_use_count(const ggml_tensor * t) {
     if (!t) return -1;
-    const auto & uc = st().use_count;
-    auto it = uc.find(t);
-    return (it == uc.end()) ? -1 : it->second;
+    const int32_t * p = st().use_count.find_ptr(t);
+    return p ? *p : -1;
 }
 
 #if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
@@ -1887,46 +2139,51 @@ static void route_b_ensure_plan_bindings() {
                 }
                 continue;
             }
-            auto dit = g_node_dev.find(nd);
-            if (dit == g_node_dev.end() || dit->second.empty()) continue;
-            auto pit = g_plans.find(dit->second);
+            const uint8_t * didp = g_node_dev.find_ptr(nd);
+            if (!didp || *didp == 0 || *didp >= st().dev_names.size()) continue;
+            auto pit = g_plans.find(st().dev_names[*didp]);
             if (pit == g_plans.end() || !pit->second.buf) continue;
             region_plan_t & plan = pit->second;
-            auto c1i = plan.carry1_off.find(nd);
-            if (c1i != plan.carry1_off.end() && plan.regions[REG_CARRY1].buf) {
-                nd->buffer = plan.regions[REG_CARRY1].buf;
-                nd->data   = plan.regions[REG_CARRY1].base + c1i->second;
-                continue;
+            if (const size_t * c1i = plan.carry1_off.find_ptr(nd)) {
+                if (plan.regions[REG_CARRY1].buf) {
+                    nd->buffer = plan.regions[REG_CARRY1].buf;
+                    nd->data   = plan.regions[REG_CARRY1].base + *c1i;
+                    continue;
+                }
             }
-            auto cNi = plan.carryN_off.find(nd);
-            if (cNi != plan.carryN_off.end() && plan.regions[REG_CARRYN].buf) {
-                nd->buffer = plan.regions[REG_CARRYN].buf;
-                nd->data   = plan.regions[REG_CARRYN].base + cNi->second;
-                continue;
+            if (const size_t * cNi = plan.carryN_off.find_ptr(nd)) {
+                if (plan.regions[REG_CARRYN].buf) {
+                    nd->buffer = plan.regions[REG_CARRYN].buf;
+                    nd->data   = plan.regions[REG_CARRYN].base + *cNi;
+                    continue;
+                }
             }
-            auto si = plan.sync_off.find(nd);
-            if (si != plan.sync_off.end() && plan.regions[REG_SYNC].buf) {
-                nd->buffer = plan.regions[REG_SYNC].buf;
-                nd->data   = plan.regions[REG_SYNC].base + si->second;
-                continue;
+            if (const size_t * si = plan.sync_off.find_ptr(nd)) {
+                if (plan.regions[REG_SYNC].buf) {
+                    nd->buffer = plan.regions[REG_SYNC].buf;
+                    nd->data   = plan.regions[REG_SYNC].base + *si;
+                    continue;
+                }
             }
-            auto mit = plan.scratch_off.find(nd);
-            if (mit != plan.scratch_off.end() && plan.regions[REG_SCRATCH].buf) {
-                nd->buffer = plan.regions[REG_SCRATCH].buf;
-                nd->data   = plan.regions[REG_SCRATCH].base + mit->second;
-                continue;
+            if (const size_t * mit = plan.scratch_off.find_ptr(nd)) {
+                if (plan.regions[REG_SCRATCH].buf) {
+                    nd->buffer = plan.regions[REG_SCRATCH].buf;
+                    nd->data   = plan.regions[REG_SCRATCH].base + *mit;
+                    continue;
+                }
             }
         }
     }
     for (const route_b_relay_t & r : g_relays) {
-        auto dit = g_node_dev.find(r.dst);
-        if (dit == g_node_dev.end() || dit->second.empty()) continue;
-        auto pit = g_plans.find(dit->second);
+        const uint8_t * didp = g_node_dev.find_ptr(r.dst);
+        if (!didp || *didp == 0 || *didp >= st().dev_names.size()) continue;
+        auto pit = g_plans.find(st().dev_names[*didp]);
         if (pit == g_plans.end() || !pit->second.regions[REG_XFER].buf) continue;
         region_plan_t & plan = pit->second;
         r.dst->buffer = plan.regions[REG_XFER].buf;
-        auto xi = plan.xfer_off.find(r.dst);
-        if (xi != plan.xfer_off.end()) r.dst->data = plan.regions[REG_XFER].base + xi->second;
+        if (const size_t * xi = plan.xfer_off.find_ptr(r.dst)) {
+            r.dst->data = plan.regions[REG_XFER].base + *xi;
+        }
     }
     for (ggml_tensor * v : g_relay_views) {
         if (!v || !v->view_src) continue;
@@ -2050,20 +2307,27 @@ static size_t pack_interval(const std::vector<ggml_tensor*> & nodes,
     out_off.assign(C, -1);
     if (C == 0) return 0;
     const size_t a = std::max<size_t>(1u, align);
-    std::vector<size_t> sizes(C, 0);
+    struct blk_t { int64_t off; size_t size; int start, end, ni; };
+    static thread_local std::vector<size_t> tl_sizes;
+    static thread_local std::vector<int>    tl_order;
+    static thread_local std::vector<blk_t>  tl_placed;
+    tl_sizes.assign(C, 0);
     for (size_t i = 0; i < C; ++i) {
         if (!nodes[i]) continue;
         const size_t raw = buft ? ggml_backend_buft_get_alloc_size(buft, nodes[i]) : ggml_nbytes(nodes[i]);
-        sizes[i] = (raw + a - 1u) & ~(a - 1u);
+        tl_sizes[i] = (raw + a - 1u) & ~(a - 1u);
     }
-    struct blk_t { int64_t off; size_t size; int start, end, ni; };
-    std::vector<int> order(C);
-    for (size_t i = 0; i < C; ++i) order[i] = (int) i;
+    tl_order.resize(C);
+    for (size_t i = 0; i < C; ++i) tl_order[i] = (int) i;
+    auto & sizes = tl_sizes;
+    auto & order = tl_order;
     std::sort(order.begin(), order.end(), [&](int x, int y) {
         if (sizes[x] != sizes[y]) return sizes[x] > sizes[y];
         return x < y;
     });
-    std::vector<blk_t> placed;
+    tl_placed.clear();
+    if (tl_placed.capacity() < C) tl_placed.reserve(C);
+    auto & placed = tl_placed;
     int64_t arena = 0;
     for (const int ni : order) {
         const size_t nb = sizes[ni];
@@ -2095,15 +2359,26 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     // anonymous per-topk convergence adds. View/layout nodes are left to the
     // scheduler (pass4 follows view_src). The same traversal fills the
     // whole-layer burst capture (exec order per layer).
-    static thread_local std::vector<char> tl_assign_chain;
-    static thread_local std::vector<int> tl_assign_layer;
-    auto & chain = tl_assign_chain;
-    auto & layer = tl_assign_layer;
-    int n_anchors = 0;
-    collect_chain(gf, chain, layer, n_anchors);
+    auto & sc = chain_csr_scratch();
+    const int N = gf->n_nodes;
+    if (sc.verify_fresh && sc.cached_gf == gf && sc.cached_n == N) {
+        sc.verify_fresh = false;
+    } else {
+        collect_chain(gf, sc.cached_chain, sc.cached_layer, sc.cached_n_anchors);
+        sc.verify_fresh = false;
+    }
+    const auto & chain = sc.cached_chain;
+    const auto & layer = sc.cached_layer;
+    const int n_anchors = sc.cached_n_anchors;
+    (void) n_anchors;
+    const auto & node_idx = sc.node_idx;
+
+    static thread_local std::vector<uint8_t> tl_in_closure;
+    tl_in_closure.assign(N, 0);
+
     g_layer_exec.clear();
     st().node_to_layer_dirty = true;
-    for (int i = 0; i < gf->n_nodes; ++i) {
+    for (int i = 0; i < N; ++i) {
         if (!chain[i]) continue;
         ggml_tensor * nd = gf->nodes[i];
         if (chain_is_view_op(nd)) continue;
@@ -2112,63 +2387,57 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
             moe_layer_exec_t & ex = g_layer_exec[L];
             if (ex.compute.empty()) ex.layer = L;
             ex.compute.push_back(nd);
+            tl_in_closure[i] = 1;
         }
     }
 
     // ---- input-producer closure -------------------------------------------
-    // Privatise weightless compute that feeds the chain from llama's side
-    // (REPEAT / GET_ROWS of the expert scales, ...) so the whole-layer burst
-    // runs without waiting on llama to interleave those steps. Gating-segment
-    // outputs (logits/probs/argsort/topk/weights) stay dense - they are ready
-    // before the layer's first privatised split anyway.
     auto is_gating_nm = [](const char * nm) -> bool {
         if (!nm) return false;
         return strstr(nm, "ffn_moe_logits") != nullptr || strstr(nm, "ffn_moe_probs") != nullptr ||
                strstr(nm, "ffn_moe_argsort") != nullptr || strstr(nm, "ffn_moe_topk") != nullptr ||
                strstr(nm, "ffn_moe_group") != nullptr || strstr(nm, "ffn_moe_weights") != nullptr;
     };
-    std::unordered_map<const ggml_tensor*, int> pos;
-    for (int i = 0; i < gf->n_nodes; ++i) pos[gf->nodes[i]] = i;
     bool changed = true;
+    std::vector<ggml_tensor*> add;
     while (changed) {
         changed = false;
         for (auto & kv : g_layer_exec) {
             moe_layer_exec_t & ex = kv.second;
-            auto has = [&](const ggml_tensor * nd) -> bool {
-                for (const auto * x : ex.compute) if (x == nd) return true;
-                return false;
-            };
-            std::vector<ggml_tensor*> add;
+            add.clear();
             for (const auto * cn : ex.compute) {
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
                     const ggml_tensor * t = cn->src[s];
                     if (!t) continue;
                     while (t && chain_is_view_op(t)) t = t->src[0];
-                    if (!t || t->op == GGML_OP_NONE) continue;      // weight/input leaf
-                    if (t->op == GGML_OP_MUL_MAT_ID) continue;      // already in the closure
-                    // Only chain-side helpers join: anonymous tensors (llama
-                    // node_N / our STREAMMOE# buft names) or ffn_moe_* names
-                    // outside the gating segment. Dense-named producers (norm,
-                    // attn, embd, ...) stay on llama's dense side - they are
-                    // ready before the layer's first privatised split.
+                    if (!t || t->op == GGML_OP_NONE) continue;
+                    if (t->op == GGML_OP_MUL_MAT_ID) continue;
                     const char * nm = t->name;
                     const bool anonymous = !nm || !nm[0] ||
                         strncmp(nm, "node_", 5) == 0 || strncmp(nm, "STREAMMOE#", 10) == 0;
                     const bool moe_named = nm && strncmp(nm, "ffn_moe_", 8) == 0 && !is_gating_nm(nm);
                     if (!anonymous && !moe_named) continue;
-                    if (has(t)) continue;
+                    const int * tid = node_idx.find_ptr(t);
+                    if (tid) {
+                        if (tl_in_closure[*tid]) continue;
+                        tl_in_closure[*tid] = 1;
+                    } else {
+                        bool dup = false;
+                        for (const auto * x : ex.compute) if (x == t) { dup = true; break; }
+                        if (!dup) for (const auto * x : add) if (x == t) { dup = true; break; }
+                        if (dup) continue;
+                    }
                     add.push_back(const_cast<ggml_tensor*>(t));
                 }
             }
             if (add.empty()) continue;
             changed = true;
             for (auto * nd : add) ex.compute.push_back(nd);
-            // keep topological order (producer precedes consumer in the graph)
             std::stable_sort(ex.compute.begin(), ex.compute.end(),
                              [&](const ggml_tensor * a, const ggml_tensor * b) {
-                auto ia = pos.find(a), ib = pos.find(b);
-                return ia != pos.end() && ib != pos.end() ? ia->second < ib->second
-                     : ia != pos.end();
+                const int * ia = node_idx.find_ptr(a);
+                const int * ib = node_idx.find_ptr(b);
+                return ia && ib ? *ia < *ib : (ia != nullptr);
             });
         }
     }
@@ -2208,48 +2477,52 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                 ggml_backend_dev_t vdev = ggml_backend_buft_get_device(v->buffer->buft);
                 if (!vdev) vdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
                 if (vdev && vdev != our_dev) {
-                    g_node_physical[nd] = vdev;
+                    g_node_physical.set(nd, vdev);
                 }
             }
         }
     }
-    for (int i = 0; i < gf->n_nodes; ++i) {
+    for (int i = 0; i < N; ++i) {
         const auto * nd = gf->nodes[i];
         if (stream_moe_is_ple_node(nd)) {
             if (auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
-                g_node_physical[nd] = cpu_dev;
+                g_node_physical.set(nd, cpu_dev);
             }
         }
     }
-    for (int i = gf->n_nodes - 1; i >= 0; --i) {
+    for (int i = N - 1; i >= 0; --i) {
         const auto * nd = gf->nodes[i];
         auto * physical = route_b_op_physical(nd);
         if (!physical) continue;
         for (const auto * src : nd->src) {
-            if (src && pos.count(src) && !route_b_op_physical(src)) {
-                g_node_physical[src] = physical;
+            if (src && node_idx.contains(src) && !route_b_op_physical(src)) {
+                g_node_physical.set(src, physical);
             }
         }
     }
     if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG")) verify_layer_consumers(gf);
     {
         std::map<int, std::vector<ggml_tensor*>> & all = g_layer_nodes_all;
-        g_layer_nodes.clear();
-        st().node_to_layer_dirty = true;
-        std::unordered_set<const ggml_tensor *> kv_gather_chain;
+        static thread_local std::vector<int> tl_all_layer;
+        tl_all_layer.assign(N, -1);
         for (auto & kv : all) {
             for (auto * nd : kv.second) {
+                if (const int * idp = node_idx.find_ptr(nd)) tl_all_layer[*idp] = kv.first;
+            }
+        }
+        g_layer_nodes.clear();
+        st().node_to_layer_dirty = true;
+        static thread_local std::vector<uint8_t> tl_kv_gather;
+        tl_kv_gather.assign(N, 0);
+        for (auto & kv : all) {
+            for (auto * nd : kv.second) {
+                const int * nd_idp = node_idx.find_ptr(nd);
+                const int nd_id = nd_idp ? *nd_idp : -1;
                 auto * physical = route_b_op_physical(nd);
                 if (!physical && kv.first >= 0 && size_t(kv.first) < physical_layers.size()) {
                     physical = physical_layers[kv.first];
-                    g_node_physical[nd] = physical;
+                    g_node_physical.set(nd, physical);
                 }
-                // Re-anchor weightless ops inside layer L whose build callback passed il=-1
-                // (e.g. build_norm with -1) so they do not bounce to C2 mid-tail.
-                // Only re-anchor when the op has no weight leaf pinned to another device
-                // (including host/CPU weights where buft device is nullptr), reads from
-                // layer_dev, and feeds a consumer on layer_dev (so post-last-layer
-                // output_norm/lm_head stay on C2).
                 if (kv.first >= 0 && size_t(kv.first) < physical_layers.size() &&
                     route_b_official_layer(nd) < 0 && !chain_is_alias_op(nd) && nd->op != GGML_OP_NONE) {
                     auto * layer_dev = physical_layers[kv.first];
@@ -2269,26 +2542,25 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                             }
                         }
                         bool has_layer_consumer = false;
-                        if (!has_pinned_other && has_layer_src) {
-                            for (const auto * cons : kv.second) {
-                                if (!cons || cons == nd || route_b_op_physical(cons) != layer_dev) continue;
-                                for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                                    if (cons->src[s] == nd) { has_layer_consumer = true; break; }
+                        if (!has_pinned_other && has_layer_src && nd_id >= 0) {
+                            const int e0 = sc.off[nd_id];
+                            const int e1 = sc.off[nd_id + 1];
+                            for (int e = e0; e < e1; ++e) {
+                                const int cj = sc.edges[e];
+                                if (cj == nd_id || tl_all_layer[cj] != kv.first) continue;
+                                if (route_b_op_physical(gf->nodes[cj]) == layer_dev) {
+                                    has_layer_consumer = true;
+                                    break;
                                 }
-                                if (has_layer_consumer) break;
                             }
                         }
                         if (!has_pinned_other && has_layer_src && has_layer_consumer) {
                             physical = layer_dev;
-                            g_node_physical[nd] = physical;
+                            g_node_physical.set(nd, physical);
                         }
                     }
                 }
-                bool closure = false;
-                auto ex = g_layer_exec.find(kv.first);
-                if (ex != g_layer_exec.end()) {
-                    closure = std::find(ex->second.compute.begin(), ex->second.compute.end(), nd) != ex->second.compute.end();
-                }
+                const bool closure = (nd_id >= 0 && tl_in_closure[nd_id] != 0);
                 if (!closure && !chain_is_alias_op(nd) && nd->op != GGML_OP_NONE) {
                     // Re-anchor weight-bound ops (MUL_MAT / GET_ROWS) to the device that actually
                     // owns their weight leaf (src[0]). In draft models (e.g. DSpark), shared main-model
@@ -2307,7 +2579,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                             if ((l_is_cpu || (lname && route_b_device_backend(lname))) &&
                                 ggml_backend_dev_supports_op(ldev, nd)) {
                                 physical = ldev;
-                                g_node_physical[nd] = ldev;
+                                g_node_physical.set(nd, ldev);
                             }
                         }
                     };
@@ -2318,7 +2590,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                             if ((l_is_cpu || (lname && route_b_device_backend(lname))) &&
                                 ggml_backend_dev_supports_op(ldev, nd)) {
                                 physical = ldev;
-                                g_node_physical[nd] = ldev;
+                                g_node_physical.set(nd, ldev);
                             }
                         }
                     };
@@ -2339,7 +2611,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                             const ggml_tensor * leaf = unwrap_src(nd->src[0]);
                             if (leaf && leaf->op == GGML_OP_NONE && leaf->buffer &&
                                 ggml_backend_buffer_get_usage(leaf->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-                                kv_gather_chain.insert(nd);
+                                if (nd_id >= 0) tl_kv_gather[nd_id] = 1;
                             }
                         }
                         // Unfused MHA: MUL_MAT reading CONCAT/CONT KV-anchored tensors
@@ -2390,13 +2662,14 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                                nd->op == GGML_OP_RMS_NORM || nd->op == GGML_OP_MUL || nd->op == GGML_OP_ROPE ||
                                nd->op == GGML_OP_SOFT_MAX || nd->op == GGML_OP_SUM_ROWS) {
                         const ggml_tensor * s0 = unwrap_src(nd->src[0]);
-                        if (s0 && kv_gather_chain.count(s0)) {
+                        const int * s0_idp = s0 ? node_idx.find_ptr(s0) : nullptr;
+                        if (s0_idp && tl_kv_gather[*s0_idp]) {
                             // Keep KV-cache pooling chains (e.g. QSA kpool_cache.gather_key_gate ->
                             // CONT/ADD/SCALE/RMS_NORM/MUL/ROPE -> scatter_pooled) on the KV device
                             // instead of relaying a ~1 GiB reserve-time gather tensor to GPU.
                             if (auto * sdev = route_b_op_physical(s0)) {
                                 try_reanchor_to_dev(sdev);
-                                if (physical == sdev) kv_gather_chain.insert(nd);
+                                if (physical == sdev && nd_id >= 0) tl_kv_gather[nd_id] = 1;
                             }
                         } else if (nd->op == GGML_OP_CONT) {
                             if (auto * ldev = leaf_dev_of(nd->src[0])) {
@@ -2455,7 +2728,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
         if (probe) return true;
     }
     // Build the per-layer plans (head/tail/moe) from the capture.
-    build_layer_plans();
+    build_layer_plans(&tl_in_closure);
 #ifdef STREAM_MOE_TEMP
     if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG"))
         fprintf(stderr, "[route_b_verify] official layer recorded for %zu/%d nodes\n",
@@ -2473,7 +2746,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     // Chain views over hidden producers (the burst executor refreshes their
     // data pointer whenever the producer output is hidden/recomputed). Resolve
     // each view through nested layout ops to its producer + cumulative offset.
-    for (int i = 0; i < gf->n_nodes; ++i) {
+    for (int i = 0; i < N; ++i) {
         if (!chain[i]) continue;
         ggml_tensor * nd = gf->nodes[i];
         if (!chain_is_view_op(nd)) continue;
@@ -2486,12 +2759,17 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
             t = t->src[0];
         }
         if (!t) continue;
-        moe_layer_exec_t & ex = g_layer_exec[L];
-        bool prod_in_exec = false;
-        for (const auto * cn : ex.compute) {
-            if (cn == t) { prod_in_exec = true; break; }
+        const int * tid = node_idx.find_ptr(t);
+        if (tid && tl_in_closure[*tid]) {
+            moe_layer_exec_t & ex = g_layer_exec[L];
+            if (layer[*tid] == L) {
+                ex.view_aliases.push_back({ nd, t, off });
+            } else {
+                for (const auto * cn : ex.compute) {
+                    if (cn == t) { ex.view_aliases.push_back({ nd, t, off }); break; }
+                }
+            }
         }
-        if (prod_in_exec) ex.view_aliases.push_back({ nd, t, off });
     }
 
     // Input-side layout tensors that feed the privatised compute (e.g. the
@@ -2887,28 +3165,45 @@ bool is_fused_op(enum ggml_op op) {
 // -1 when the name has no trailing "-<digits>" (anonymous node_*, leaves).
 static int name_layer_suffix(const char * name) {
     if (!name || !name[0]) return -1;
-    std::string s(name);
-    const size_t sp = s.rfind(" (");
-    if (sp != std::string::npos && s.back() == ')') s.resize(sp);
-    const size_t dash = s.rfind('-');
-    if (dash == std::string::npos || dash + 1 >= s.size()) return -1;
-    for (size_t i = dash + 1; i < s.size(); ++i)
-        if (s[i] < '0' || s[i] > '9') return -1;
-    return atoi(s.c_str() + dash + 1);
+    size_t len = std::strlen(name);
+    if (len > 0 && name[len - 1] == ')') {
+        for (size_t i = len - 1; i >= 2; --i) {
+            if (name[i - 2] == ' ' && name[i - 1] == '(') {
+                len = i - 2;
+                break;
+            }
+        }
+    }
+    size_t dash = len;
+    while (dash > 0 && name[dash - 1] != '-') --dash;
+    if (dash == 0 || dash >= len) return -1;
+    int val = 0;
+    for (size_t i = dash; i < len; ++i) {
+        const char c = name[i];
+        if (c < '0' || c > '9') return -1;
+        val = val * 10 + (c - '0');
+    }
+    return val;
 }
 
-// Attribute every compute node of `gf` to its layer (ROUTE_B_LAYER_OWNERSHIP.md
-// L1). Named nodes carry llama's "-<il>" suffix; anonymous nodes (node_*, the
-// per-topk convergence adds) inherit from an attributed producer. Unattributed
-// nodes are model inputs / weights / the output head (external to any layer).
-// Graph order is preserved inside each layer's list.
 [[maybe_unused]] static void collect_layer_nodes(const ggml_cgraph * gf,
                                 std::map<int, std::vector<ggml_tensor*>> & out) {
     out.clear();
     const int N = gf->n_nodes;
-    std::vector<int> lay(N, -1);
-    std::unordered_map<const ggml_tensor*, int> idx;
-    idx.reserve((size_t) N * 2);
+    auto & sc = chain_csr_scratch();
+    if (sc.cached_gf != gf || sc.cached_n != N || sc.node_idx.empty()) {
+        build_graph_csr(gf, sc);
+    }
+    const auto & node_idx = sc.node_idx;
+
+    static thread_local std::vector<int>  tl_lay;
+    static thread_local std::vector<char> tl_named;
+    static thread_local std::vector<char> tl_from_consumer;
+    tl_lay.assign(N, -1);
+    tl_named.assign(N, 0);
+    auto & lay = tl_lay;
+    auto & named = tl_named;
+
     for (int i = 0; i < N; ++i) {
         ggml_tensor * nd = gf->nodes[i];
         const int off = route_b_official_layer(nd);
@@ -2917,20 +3212,10 @@ static int name_layer_suffix(const char * name) {
             fprintf(stderr, "[route_b_verify] layer mismatch node='%s': official=%d name=%d\n",
                     nd->name ? nd->name : "?", off, nms);
         }
-        lay[i] = off >= 0 ? off : nms;   // official primary, name suffix fallback
-        idx[nd] = i;
+        lay[i] = off >= 0 ? off : nms;
+        if (lay[i] >= 0) named[i] = 1;
     }
-    // Whole-layer ownership: every COMPUTE node must belong to a layer, so the
-    // scheduler leaves us the whole graph (one split) and no node is left in the
-    // scheduler's buffer pool (that gap caused a mask FILL / k_idxs address
-    // collision). docs/LAYER_EXECUTOR_DESIGN.md 4.1.
-    std::vector<char> named(N, 0);
-    for (int i = 0; i < N; ++i) if (lay[i] >= 0) named[i] = 1;
-    // 1. Producer propagation: anonymous nodes inherit their producers' layer.
-    //    Use the MAX producer layer: a node is built during the iteration of its
-    //    LATEST producer, so it reads the current layer's nodes plus the previous
-    //    layer's output (a carry). The old "first producer" rule mis-assigned
-    //    such nodes to the previous layer (e.g. deepseek4 hc nodes).
+    // 1. Producer propagation: anonymous nodes inherit MAX producer layer.
     bool changed = true;
     while (changed) {
         changed = false;
@@ -2938,51 +3223,41 @@ static int name_layer_suffix(const char * name) {
             if (named[i]) continue;
             int best = lay[i];
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                auto it = idx.find(gf->nodes[i]->src[s]);
-                if (it != idx.end() && lay[it->second] >= 0) best = std::max(best, lay[it->second]);
+                const ggml_tensor * src = gf->nodes[i]->src[s];
+                if (!src) continue;
+                if (const int * pid = node_idx.find_ptr(src)) {
+                    if (lay[*pid] >= 0) best = std::max(best, lay[*pid]);
+                }
             }
             if (best != lay[i]) { lay[i] = best; changed = true; }
         }
     }
-    // 2. Consumer propagation: an unowned compute node inherits its consumers'
-    //    layer. Captures in-layer anonymous compute whose producer is a leaf or
-    //    graph input (e.g. the -INF attention-mask FILL), which producer
-    //    propagation cannot attribute.
+    // 2. Consumer propagation using shared CSR adjacency (zero per-node vector allocs).
     {
-        std::unordered_map<const ggml_tensor*, std::vector<int>> consumers;
-        consumers.reserve((size_t) N * 2);
-        for (int i = 0; i < N; ++i)
-            for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                const ggml_tensor * src = gf->nodes[i]->src[s];
-                if (src) consumers[src].push_back(i);
-            }
-        // An unowned node must execute at or before its EARLIEST consumer (MIN),
-        // not its latest consumer (MAX); otherwise shared cross-layer tensors
-        // (e.g. Qwen4/DSV4.1 ple_embd or shared index reshapes) get placed in a
-        // later layer and earlier consumers read uninitialized arena memory.
-        std::vector<char> from_consumer(N, 0);
+        tl_from_consumer.assign(N, 0);
         constexpr int kInfLayer = 1 << 30;
         bool ch = true;
         while (ch) {
             ch = false;
             for (int i = N - 1; i >= 0; --i) {
                 if (gf->nodes[i]->op == GGML_OP_NONE) continue;
-                if (lay[i] >= 0 && !from_consumer[i]) continue;
+                if (lay[i] >= 0 && !tl_from_consumer[i]) continue;
                 int best = (lay[i] >= 0) ? lay[i] : kInfLayer;
-                auto it = consumers.find(gf->nodes[i]);
-                if (it != consumers.end())
-                    for (int c : it->second) if (lay[c] >= 0) best = std::min(best, lay[c]);
+                const int e0 = sc.off[i];
+                const int e1 = sc.off[i + 1];
+                for (int e = e0; e < e1; ++e) {
+                    const int c = sc.edges[e];
+                    if (lay[c] >= 0) best = std::min(best, lay[c]);
+                }
                 if (best < kInfLayer && best != lay[i]) {
                     lay[i] = best;
-                    from_consumer[i] = 1;
+                    tl_from_consumer[i] = 1;
                     ch = true;
                 }
             }
         }
     }
-    // 3. Fallback: any still-unowned compute node takes the nearest owned layer
-    //    (prefer the preceding one, else the following one). No compute node is
-    //    left unowned.
+    // 3. Fallback: nearest owned layer.
     {
         int cur = -1;
         for (int i = 0; i < N; ++i) {
@@ -2995,58 +3270,30 @@ static int name_layer_suffix(const char * name) {
             else if (gf->nodes[i]->op != GGML_OP_NONE && cur >= 0) lay[i] = cur;
         }
     }
-    // Out-ids narrowing (docs/LAYER_EXECUTOR_DESIGN.md 4.7): the last layer's
-    // `get_rows(x, inp_out_ids)` reads x (often the previous layer's output) and
-    // is consumed by the last layer. Producer propagation attributes it to the
-    // producer's layer; re-attribute to the consumer's layer.
+    // 4. Out-ids narrowing using shared CSR (edges are ordered by ascending consumer index).
     {
-        std::unordered_map<const ggml_tensor*, int> consumer_layer;
-        consumer_layer.reserve((size_t) N);
-        for (int i = 0; i < N; ++i) {
-            if (lay[i] < 0) continue;
-            for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                const ggml_tensor * src = gf->nodes[i]->src[s];
-                if (!src) continue;
-                if (consumer_layer.find(src) == consumer_layer.end()) consumer_layer[src] = lay[i];
-            }
-        }
         for (int i = 0; i < N; ++i) {
             ggml_tensor * nd = gf->nodes[i];
             if (nd->op != GGML_OP_GET_ROWS || !nd->src[0] || !nd->src[1]) continue;
-            if (nd->src[0]->op == GGML_OP_NONE) continue;                  // weight lookup (token embd), not a narrowing
-            if (!(nd->src[1]->flags & GGML_TENSOR_FLAG_INPUT)) continue;   // out-ids narrowing
-            auto it = consumer_layer.find(nd);
-            if (it != consumer_layer.end() && lay[i] != it->second) {
+            if (nd->src[0]->op == GGML_OP_NONE) continue;
+            if (!(nd->src[1]->flags & GGML_TENSOR_FLAG_INPUT)) continue;
+            int cl = -1;
+            const int e0 = sc.off[i];
+            const int e1 = sc.off[i + 1];
+            for (int e = e0; e < e1; ++e) {
+                const int c = sc.edges[e];
+                if (lay[c] >= 0) { cl = lay[c]; break; }
+            }
+            if (cl >= 0 && lay[i] != cl) {
                 if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG"))
                     fprintf(stderr, "[route_b_verify] out-ids narrowing '%s' L%d -> consumer L%d\n",
-                            nd->name ? nd->name : "?", lay[i], it->second);
-                lay[i] = it->second;
+                            nd->name ? nd->name : "?", lay[i], cl);
+                lay[i] = cl;
             }
         }
     }
     for (int i = 0; i < N; ++i)
         if (lay[i] >= 0) out[lay[i]].push_back(gf->nodes[i]);
-}
-
-// Privatised chain closure over one built graph: forward BFS from every routed
-// expert MUL_MAT_ID anchor along consumers, stopping expansion at ffn_moe_out
-// (the chain end - included, its own consumers excluded). Used by both verify
-// (external-consumer / ping-pong checks) and assign_backend (which privatises
-// the WHOLE closure - including the anonymous per-topk convergence adds that
-// carry no ffn_moe_ name).
-struct chain_csr_scratch_t {
-    std::unordered_map<const ggml_tensor*, int> node_idx;
-    std::vector<int> deg;
-    std::vector<int> off;
-    std::vector<int> cur;
-    std::vector<int> edges;
-    std::vector<int> q;
-    std::vector<char> inq;
-};
-
-static chain_csr_scratch_t & chain_csr_scratch() {
-    static thread_local chain_csr_scratch_t tl;
-    return tl;
 }
 
 static void collect_chain(const ggml_cgraph * gf, std::vector<char>& chain,
@@ -3058,43 +3305,7 @@ static void collect_chain(const ggml_cgraph * gf, std::vector<char>& chain,
     if (N <= 0) return;
 
     auto & sc = chain_csr_scratch();
-    sc.node_idx.clear();
-    if (sc.node_idx.bucket_count() < (size_t) N * 2) sc.node_idx.reserve((size_t) N);
-    for (int i = 0; i < N; ++i) {
-        sc.node_idx.emplace(gf->nodes[i], i);
-    }
-
-    sc.deg.assign(N, 0);
-    int total_edges = 0;
-    for (int j = 0; j < N; ++j) {
-        const ggml_tensor * nj = gf->nodes[j];
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            const ggml_tensor * src = nj->src[s];
-            if (!src) continue;
-            auto it = sc.node_idx.find(src);
-            if (it != sc.node_idx.end()) {
-                sc.deg[it->second]++;
-                total_edges++;
-            }
-        }
-    }
-
-    sc.off.resize(N + 1);
-    sc.off[0] = 0;
-    for (int i = 0; i < N; ++i) sc.off[i + 1] = sc.off[i] + sc.deg[i];
-    sc.cur.assign(sc.off.begin(), sc.off.begin() + N);
-    sc.edges.resize(total_edges);
-    for (int j = 0; j < N; ++j) {
-        const ggml_tensor * nj = gf->nodes[j];
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            const ggml_tensor * src = nj->src[s];
-            if (!src) continue;
-            auto it = sc.node_idx.find(src);
-            if (it != sc.node_idx.end()) {
-                sc.edges[sc.cur[it->second]++] = j;
-            }
-        }
-    }
+    build_graph_csr(gf, sc);
 
     sc.q.clear();
     sc.inq.assign(N, 0);
@@ -3149,12 +3360,13 @@ bool moe_chain_verify_graph(ggml_cgraph * gf) {
 
     // ---- capture: topological closure (BFS from routed mm anchors), shared
     // with assign_backend.
-    static thread_local std::vector<int> tl_verify_layer;
-    static thread_local std::vector<char> tl_verify_chain;
-    auto & layer = tl_verify_layer;
-    auto & chain = tl_verify_chain;
-    int n_anchors = 0;
-    collect_chain(gf, chain, layer, n_anchors);
+    auto & sc = chain_csr_scratch();
+    collect_chain(gf, sc.cached_chain, sc.cached_layer, sc.cached_n_anchors);
+    sc.verify_fresh = true;
+    const auto & layer = sc.cached_layer;
+    const auto & chain = sc.cached_chain;
+    const int n_anchors = sc.cached_n_anchors;
+    (void) n_anchors;
 
 #ifdef STREAM_MOE_CHAIN_DEBUG
     // ---- debug print: per-layer tree (graph order = execution order), capture
@@ -3280,8 +3492,8 @@ bool moe_chain_verify_graph(ggml_cgraph * gf) {
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             const ggml_tensor * src = cj->src[s];
             if (!src) continue;
-            auto it = node_idx.find(src);
-            int si = (it != node_idx.end()) ? it->second : -1;
+            const int * sip = node_idx.find_ptr(src);
+            const int si = sip ? *sip : -1;
             if (si < 0 || !chain[si]) continue;
             if (src->name && strstr(src->name, "ffn_moe_out")) continue;   // end: allowed
             fprintf(stderr,

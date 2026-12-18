@@ -112,3 +112,18 @@ All three optimizations stay strictly inside `src/backend/minigraph_exec.cpp` (z
   - Step 1 (`719e32a`): `wall_s = 78.6s`, Decode Steps 3–5 `40.6 / 42.5 / 43.6 t/s`.
   - Step 2A+2B (`49d76ce`): `wall_s = 77.0–77.8s`, Decode Steps 3–5 `40.2 / 46.0 / 41.4` and `37.4 / 44.0 / 47.2 t/s`.
   - Step 2C (`d2feee2`): **`wall_s = 76.4–76.8s`**, Decode Steps 3–5 `38.4 / 47.2 / 44.9` and **`40.2 / 45.2 / 50.5 t/s`**.
+
+### 4.6 Next-Stage Triage (#1a, #1b, #3) & Step 3B Backlog
+- **#1b (`s36:D2D(720896)`, 4× `30–42 ms = 138.1 ms`) — Closed (Outside Decode Hot Path)**:
+  - All four occurrences (`50.3414s / 55.9651s / 63.3089s / 69.5096s` in `step2c_dsh5.sqlite`) happen *after* the last `mul_mat_vec_q` of D2–D5 (`50.256s / 55.894s / 63.226s / 69.428s`) during `create_checkpoint` (`server-context.cpp:2725`). No impact on Decode `t/s`.
+- **#3 (`draft-mtp` handoff & sampling sync, `~280 ms`) — `-bs` Blocked by Grammar**:
+  - `176.86 ms` is CPU `common_sampler_sample` on 4× FP32 logits (`3,973,120 B` D2H); `~105 ms` is upstream `ctx_dft` per-token dispatch.
+  - Tested `LLAMA_ARG_BACKEND_SAMPLING=1` (`-bs`) on `d2feee2`: `wall_s = 77.1s`, Decode 1–5 `47.9 / 50.4 / 43.2 / 44.1 / 42.5 t/s`; server logged `W common_sampler_init: backend sampling is not compatible with grammar, disabling` (`common/sampling.cpp:430`) on all 5 steps. No flag-level workaround for tool-calling/grammar workloads.
+- **#1a (`n_tokens` Transition Stalls, D2–D6 14× `23.88–36.23 ms`, `~421 ms`) — Root Cause in `src/backend/route_b_chain.cpp`**:
+  - Measured with `STREAM_MOE_CHAIN_TIME=1` on `base8`: normal Main Decode rebuild (`n_nodes=6864`) takes **`18–28 ms`** (`verify 1.0–2.0 ms` + `assign 16.8–26.0 ms`: `collect 0.8–1.1 ms`, `mid 6.4–11.5 ms`, `layout 9.1–15.4 ms`, `post 0.05–0.20 ms`).
+  - **Step 3A (Landed)**: Flattened `route_b_chain.cpp` hot paths using `flat_ptr_map_t<V>`, dense node IDs (`0..N-1`), bitmasks, `uint8_t` device IDs, epoch-stamped reusable scratch arrays, shared CSR consumer adjacency, zero-alloc `name_layer_suffix`, `std::move(plans)`, and shared `collect_chain` between `verify` and `assign`.
+    - Measured (`STREAM_MOE_CHAIN_TIME=1` on `base8`, normal Main `n_nodes=6864` Decode rebuilds): **`18–28 ms` -> `~6.18 ms` p50 (~3.7× faster)** — `verify` `1.0–2.0 -> 0.642 ms`, `collect` `0.8–1.1 -> 0.001 ms`, `mid` `6.4–11.5 -> 2.458 ms`, `layout` `9.1–15.4 -> 3.024 ms`, `post` `0.05–0.20 -> 0.003 ms`; normal Draft `n_nodes=170/171` `~0.52 -> 0.206 ms`.
+    - Also exposed the borrow-spike count across 5 steps: 15× Main (`layout p50 = 19.10 ms`, max `57.2 ms`) and 9× Draft (`layout p50 = 22.66 ms`, max `41.2 ms`).
+  - **Step 3B (Backlog — Borrow Release Sync Spikes, `42–70 ms`)**:
+    - During `layout_arena` (`src/backend/route_b_chain.cpp:1258–1260`), any `!want_borrow` graph build (including 171-node Draft MTP graphs that normally take `0.31 ms` in `layout`) immediately calls `release_device_borrow(D)` -> `ggml_backend_synchronize(be)` (`L135`), stalling CPU graph construction for **`41.8–52.6 ms`** (Draft) and **`45.2–70.0 ms`** (Main) while waiting for the preceding prefill ubatch on GPU to drain.
+    - Because `ensure_arena` (`L1856`) already releases active borrows before resident execution, investigate deferring `release_device_borrow(D)` out of `layout_arena` (or scoping it to actual execution handover) so graph building stays asynchronous and never stalls Draft MTP builds.
