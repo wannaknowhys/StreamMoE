@@ -3037,7 +3037,7 @@ static ggml_tensor * append_op_bucket(bucket_build_t & b, ggml_tensor * nd) {
             size_t snb[4] = { 4, (size_t)(b.w_b) * 4, (size_t)(b.w_b * b.n_active) * 4, (size_t)(b.w_b * b.n_active) * 4 };
             lf = bucket_upload_leaf(c, GGML_TYPE_I32, sne, snb, b.ids_exp, P3A_UP_IDS_EXP);
 #ifdef STREAM_MOE_TEMP
-            if (std::getenv("STREAM_MOE_TMP_CHAIN_DEBUG")) {
+            if ([]() { static const bool v = std::getenv("STREAM_MOE_TMP_CHAIN_DEBUG") != nullptr; return v; }()) {
                 const size_t n_exp = (size_t) b.w_b * b.n_active;
                 int32_t mn = INT32_MAX, mx = INT32_MIN;
                 for (size_t q = 0; q < n_exp; ++q) { mn = std::min(mn, b.ids_exp[q]); mx = std::max(mx, b.ids_exp[q]); }
@@ -3909,8 +3909,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     static thread_local std::vector<uint32_t>       tl_exp_tok_hits;
     static thread_local std::vector<int32_t>        tl_pin_ram_slot;
 #ifdef STREAM_MOE_TEMP
-    const bool scratch_force_cpu_dev  = std::getenv("STREAM_MOE_TMP_FORCE_CPU") != nullptr;
-    const bool scratch_test_split_env = std::getenv("STREAM_MOE_TMP_BUCKET_ROUNDS") != nullptr;
+    static const bool scratch_force_cpu_dev  = std::getenv("STREAM_MOE_TMP_FORCE_CPU") != nullptr;
+    static const bool scratch_test_split_env = std::getenv("STREAM_MOE_TMP_BUCKET_ROUNDS") != nullptr;
 #else
     const bool scratch_force_cpu_dev  = false;
     const bool scratch_test_split_env = false;
@@ -3930,7 +3930,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     tl_extra_waves.clear();
     uint32_t scratch_target_pool = 0;
     static const uint32_t kPrefillScratchMaxWaves = []() -> uint32_t {
-        const char * env = std::getenv("STREAM_MOE_PREFILL_SCRATCH_WAVES");
+        static const char * env = std::getenv("STREAM_MOE_PREFILL_SCRATCH_WAVES");
         if (!env || !*env) return 8u;
         const int v = std::atoi(env);
         if (v <= 0) return 0u;
@@ -4069,8 +4069,11 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                             total_scratch_bytes += target_sp->cols[ci].stride;
                         }
                         total_scratch_bytes *= tl_ram_misses.size();
+                        // Skip pinned staging buffer + host memcpy when the RAM expert pool
+                        // is already CUDA page-locked (m.ram_slot stays pinned until post-sync unpin).
+                        const bool ram_already_pinned = sched.ram_pool_pinned();
                         ggml_backend_dev_t target_dev = ggml_backend_get_device(target_dv->be);
-                        uint8_t * p_scratch_stage = (target_dev && total_scratch_bytes > 0)
+                        uint8_t * p_scratch_stage = (!ram_already_pinned && target_dev && total_scratch_bytes > 0)
                             ? static_cast<uint8_t *>(g_pinned_scratch_h2d.ensure(target_dev, total_scratch_bytes))
                             : nullptr;
                         size_t stage_off = 0;
@@ -4145,7 +4148,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     sc.reset();
     mix_plan_t plan;
 #ifdef STREAM_MOE_TEMP
-    const char * split_env = std::getenv("STREAM_MOE_TMP_BUCKET_ROUNDS");
+    static const char * split_env = std::getenv("STREAM_MOE_TMP_BUCKET_ROUNDS");
     if (split_env && *split_env) {
         plan = test_split_rounds(ids_compact.data(), n_k, n_t, expert_bucket.data(),
                                  n_expert, n_buckets, sc);
@@ -4207,7 +4210,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         return GGML_STATUS_FAILED;
     }
 #ifdef STREAM_MOE_TEMP
-    if (std::getenv("STREAM_MOE_TMP_CHAIN_DEBUG")) {
+    if ([]() { static const bool v = std::getenv("STREAM_MOE_TMP_CHAIN_DEBUG") != nullptr; return v; }()) {
         fprintf(stderr, "[chain_buckets] L%d: n_k=%u n_t=%u -> %u rounds\n",
                 layer, n_k, n_t, n_rounds);
     }
@@ -4261,7 +4264,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         return nullptr;
     };
 #ifdef STREAM_MOE_TEMP
-    const bool force_cpu_dev = std::getenv("STREAM_MOE_TMP_FORCE_CPU") != nullptr;
+    static const bool force_cpu_dev = std::getenv("STREAM_MOE_TMP_FORCE_CPU") != nullptr;
 #else
     const bool force_cpu_dev = false;
 #endif
@@ -4830,7 +4833,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     // ACC / SUM_ROWS micro-bench (STREAM_MOE_TMP_ACC_BENCH=1), min of 5, on the
     // device: ACC [d,k] += [d,k]; SUM_ROWS sums the k axis ([k,d] -> [1,d], the
     // real expert-fold shape). Shows fixed vs proportional cost in k.
-    if (std::getenv("STREAM_MOE_TMP_ACC_BENCH") && !dev_targets.empty()) {
+    static const bool acc_bench_env = std::getenv("STREAM_MOE_TMP_ACC_BENCH") != nullptr;
+    if (acc_bench_env && !dev_targets.empty()) {
         static bool acc_benched = false;
         if (!acc_benched) {
             acc_benched = true;
@@ -5184,6 +5188,25 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         }
     }
 
+    // Overlap mixed-layer GPU compute with CPU round graph construction:
+    // p3a_dt->gf is already built and independent of gf_cpu (CPU device-leaf
+    // D2H is deferred until after submit via c.deferred_d2h).
+    bool p3a_early_submitted = false;
+    if (p3a_active && has_cpu_round && p3a_dt && p3a_dt->gf && p3a_dt->gf->n_nodes > 0 && tl_extra_waves.empty()) {
+        device_target_t & t = *p3a_dt;
+        if (c.sched && t.be) {
+            sched_register_pool_fast(*c.sched, t.pool, t.be);
+        }
+        flush_stage_host(&t);
+        t.hw_submit_t0 = std::chrono::steady_clock::now();
+        if (ggml_backend_graph_compute_async(t.be, t.gf) != GGML_STATUS_SUCCESS) {
+            LOG_ERROR("stream_moe: device graph submit failed pool " << t.pool);
+            if (t.be) ggml_backend_synchronize(t.be);
+            return GGML_STATUS_FAILED;
+        }
+        p3a_early_submitted = true;
+    }
+
     ggml_tensor * cpu_result = nullptr;
     for (uint32_t ri = 0; ri < n_rounds; ++ri) {
         const mix_round_t & r = rounds[ri];
@@ -5307,7 +5330,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         }
         if (!ok) { LOG_ERROR("stream_moe: chain_buckets ids staging failed L" << layer); return GGML_STATUS_FAILED; }
 #ifdef STREAM_MOE_TEMP
-        if (std::getenv("STREAM_MOE_TMP_CHAIN_DEBUG")) {
+        if ([]() { static const bool v = std::getenv("STREAM_MOE_TMP_CHAIN_DEBUG") != nullptr; return v; }()) {
             fprintf(stderr, "[chain_buckets]   r%zu: pool=%u dev=%d w_b=%u n_active=%u segs=%u\n",
                     ri, r.pool, dt ? 1 : 0, r.width, r.n_active, sp.n_segs);
         }
@@ -5485,6 +5508,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     // back via DMA, and fold every target's partial sum into moe_out.
     for (device_target_t & t : dev_targets) {
         if (!t.gf || t.gf->n_nodes == 0) continue;
+        if (!(p3a_early_submitted && &t == p3a_dt)) {
         if (!t_gf_views_fixed) {
             fix_view_buffers(t.gf);
             seed_fusion_use_counts(t.gf);
@@ -5550,6 +5574,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 }
             }
         }
+        } // !p3a_early_submitted
         // Low-frequency isolated GPU timing probe (1/16 during cold calibration, 1/128 steady):
         // syncs this device once before CPU compute so hw_profile gets exact GPU compute_ns_per_tok_mb
         // even when GPU finishes faster than CPU (<0.1% wall-time overhead).

@@ -576,6 +576,8 @@ public:
     size_t move_bounce_size() const { return move_bounce_size_; }
     void*  ram_pool_mem()     const { return pool_base_; }
     size_t ram_pool_size()    const { return pool_base_ ? pool_bytes_ : 0; }
+    bool   ram_pool_pinned()  const { return ram_pool_pinned_; }
+    void   set_ram_pool_pinned(bool v) { ram_pool_pinned_ = v; }
 
 private:
     uint32_t next_tier_pool(uint32_t group, uint32_t pool) const;
@@ -690,6 +692,7 @@ private:
     uint32_t num_slots_  = 0;
     uint32_t n_pools_    = 1;   // 1 + number of device pools
     uint8_t* pool_base_  = nullptr;
+    bool     ram_pool_pinned_ = false;
     std::vector<subpool_t> subpools_;
     // Ordered cache tiers per expert group (fastest device pools first, RAM
     // pool 0 last when it has slots). Last entry in each vector is that

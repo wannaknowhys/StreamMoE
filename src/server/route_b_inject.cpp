@@ -411,6 +411,7 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
                             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - t0).count();
                             pool->pinned_host_ptrs.push_back(rp);
+                            pool->sched->set_ram_pool_pinned(true);
                             std::fprintf(stderr, "route B: pinned RAM expert pool (%.1f MiB) in %lld ms\n",
                                          static_cast<double>(rsz) / (1024.0 * 1024.0),
                                          static_cast<long long>(ms));
