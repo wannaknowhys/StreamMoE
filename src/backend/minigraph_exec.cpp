@@ -11,6 +11,7 @@
 #include "ggml-backend-impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cctype>
 #include <chrono>
@@ -3428,6 +3429,18 @@ struct p3a_graph_cache_t {
     }
 };
 
+static uint64_t next_p3a_graph_uid() {
+    // Monotonic non-zero UID per cached P3-A cgraph so ggml-cuda hits its O(1)
+    // cgraph->uid == graph->uid fast path instead of re-checking compatibility
+    // and memcmp'ing every node_properties entry on every layer launch.
+    static std::atomic<uint64_t> g_uid{ 1 };
+    uint64_t id = g_uid.fetch_add(1, std::memory_order_relaxed);
+    if (id == 0) {
+        id = g_uid.fetch_add(1, std::memory_order_relaxed);
+    }
+    return id;
+}
+
 static p3a_graph_cache_t g_p3a_cache;
 
 void moe_exec_invalidate_chain_cache(const void * chain_key) {
@@ -4856,11 +4869,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         const size_t full_cells = static_cast<size_t>(n_k) * n_t;
         int32_t * raw_exp  = c.scratch->a32(full_cells);
         int32_t * raw_slot = c.scratch->a32(full_cells);
-        uint32_t w_compact = 0;
-        uint32_t w_prefix  = 0;
         for (uint32_t tok = 0; tok < n_t; ++tok) {
-            uint32_t cnt = 0;
-            int32_t  last_valid = -1;
             for (uint32_t k = 0; k < n_k; ++k) {
                 const size_t q = static_cast<size_t>(tok) * n_k + k;
                 const int32_t e = ids_compact[q];
@@ -4887,73 +4896,31 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     }
                     raw_exp[q]  = e;
                     raw_slot[q] = local_slot;
-                    ++cnt;
-                    last_valid = static_cast<int32_t>(k);
                 } else {
                     raw_exp[q]  = 0;
                     raw_slot[q] = -1;
                 }
             }
-            if (cnt > w_compact) w_compact = cnt;
-            if (last_valid >= 0 && static_cast<uint32_t>(last_valid + 1) > w_prefix) {
-                w_prefix = static_cast<uint32_t>(last_valid + 1);
-            }
         }
 
-        const uint32_t w_eff = std::max<uint32_t>(1u, std::min<uint32_t>(w_compact, n_k));
-        const bool p3a_full_width = (w_eff == n_k);
-        const bool use_host_w     = (flex_w_host != nullptr);
-        bool w_same_dev = false;
-        if (!use_host_w && !p3a_full_width && w_compact == w_prefix && n_t > 1u &&
-            flex_w_leaf && flex_w_leaf->buffer && t.be) {
-            w_same_dev = (ggml_backend_buffer_get_type(flex_w_leaf->buffer) ==
-                          ggml_backend_get_default_buffer_type(t.be));
-        }
-        const bool use_prefix_view = (!use_host_w && !p3a_full_width &&
-                                      w_compact == w_prefix && (n_t == 1u || w_same_dev));
-        const bool use_w_gather    = (!use_host_w && !p3a_full_width && !use_prefix_view);
-        const uint8_t p3a_w_mode   = use_host_w ? 2u : (use_w_gather ? 1u : 0u);
+        // Keep fixed full width n_k with -1 sentinels in raw_slot on Decode P3-A so
+        // mixed layers collapse to a single cached CUDA graph per (layer, mode, n_t)
+        // instead of cycling through w_eff x p3a_w_mode and triggering repeated
+        // cudaGraphInstantiate stalls, while also avoiding w_idx H2D + k_get_rows_float.
+        const uint32_t w_eff           = n_k;
+        const bool     p3a_full_width  = true;
+        const bool     use_host_w      = (flex_w_host != nullptr);
+        const bool     use_prefix_view = false;
+        const uint8_t  p3a_w_mode      = use_host_w ? 2u : 0u;
 
         int32_t * p3a_ids_exp  = raw_exp;
         int32_t * p3a_ids_slot = raw_slot;
         int32_t * p3a_w_idx    = nullptr;
         float *   p3a_w_data   = nullptr;
-        if (!p3a_full_width || use_host_w) {
-            const size_t eff_cells = static_cast<size_t>(w_eff) * n_t;
-            if (!p3a_full_width) {
-                p3a_ids_exp  = c.scratch->a32(eff_cells);
-                p3a_ids_slot = c.scratch->a32(eff_cells);
-            }
-            if (use_w_gather) {
-                p3a_w_idx = c.scratch->a32(eff_cells);
-            }
-            if (use_host_w) {
-                p3a_w_data = reinterpret_cast<float *>(c.scratch->a32(eff_cells));
-            }
-            for (uint32_t tok = 0; tok < n_t; ++tok) {
-                uint32_t dst = 0;
-                for (uint32_t k = 0; k < n_k; ++k) {
-                    const size_t q = static_cast<size_t>(tok) * n_k + k;
-                    if (raw_slot[q] >= 0) {
-                        const size_t dq = static_cast<size_t>(tok) * w_eff + dst;
-                        if (!p3a_full_width) {
-                            p3a_ids_exp[dq]  = raw_exp[q];
-                            p3a_ids_slot[dq] = raw_slot[q];
-                        }
-                        if (use_w_gather) p3a_w_idx[dq] = static_cast<int32_t>(q);
-                        if (use_host_w)   p3a_w_data[dq] = flex_w_host[q];
-                        ++dst;
-                    }
-                }
-                for (; dst < w_eff; ++dst) {
-                    const size_t dq = static_cast<size_t>(tok) * w_eff + dst;
-                    if (!p3a_full_width) {
-                        p3a_ids_exp[dq]  = 0;
-                        p3a_ids_slot[dq] = -1;
-                    }
-                    if (use_w_gather) p3a_w_idx[dq] = 0;
-                    if (use_host_w)   p3a_w_data[dq] = 0.0f;
-                }
+        if (use_host_w) {
+            p3a_w_data = reinterpret_cast<float *>(c.scratch->a32(full_cells));
+            for (size_t q = 0; q < full_cells; ++q) {
+                p3a_w_data[q] = (raw_slot[q] >= 0) ? flex_w_host[q] : 0.0f;
             }
         }
 
@@ -5129,6 +5096,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             seed_fusion_use_counts(pgf);
 
             if (cacheable && c.owned.empty()) {
+                pgf->uid = next_p3a_graph_uid();
                 p3a_moe_entry_t entry;
                 entry.key           = mkey;
                 entry.pctx          = pctx;
@@ -5775,7 +5743,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                             LOG_ERROR("stream_moe: p3a fold new_graph failed L" << layer);
                             return GGML_STATUS_ALLOC_FAILED;
                         }
-                        gf_fold->uid = 0;
+                        gf_fold->uid = next_p3a_graph_uid();
 
                         ggml_tensor * moe_leaf = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, d_out, n_t);
                         moe_leaf->nb[0]  = sizeof(float);
