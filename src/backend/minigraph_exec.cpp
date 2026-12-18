@@ -131,6 +131,7 @@ struct pinned_staging_t {
 };
 
 static pinned_staging_t g_pinned_control;
+static pinned_staging_t g_pinned_ids_prefetch; // async next-layer routing ids D2H prefetch
 static pinned_staging_t g_pinned_h2d;         // dispatch_relay_batch H2D only
 static pinned_staging_t g_pinned_stage_h2d;   // t.stage_host_buf / flush_stage_host only
 static pinned_staging_t g_pinned_scratch_h2d; // Phase 2 decode scratch-slot DMA only
@@ -278,12 +279,87 @@ static void copy_tensor_d2d(const ggml_tensor * src, ggml_tensor * dst) {
 // Host image of a tensor for host-side inspection (iron rule): returns t->data
 // when host-resident, else a backend-agnostic copy in `buf`. Never dereference
 // t->data directly - the tensor may live on a device backend.
+struct ids_prefetch_state_t {
+    const ggml_tensor * tensor   = nullptr;
+    const void *        data     = nullptr;
+    size_t              nbytes   = 0;
+    void *              host_ptr = nullptr;
+    bool                synced   = false;
+
+    void reset() {
+        tensor   = nullptr;
+        data     = nullptr;
+        nbytes   = 0;
+        host_ptr = nullptr;
+        synced   = false;
+    }
+};
+
+static thread_local ids_prefetch_state_t tl_ids_prefetch;
+
+// Enqueue async D2H of next_layer routing ids onto `be` right before the
+// layer-end ggml_backend_synchronize(be), eliminating a separate D2H roundtrip
+// and second stream synchronize at the start of next_layer.
+static bool prefetch_next_layer_ids_async(ggml_backend_t be, int32_t next_layer) {
+    tl_ids_prefetch.reset();
+    if (!be || next_layer < 0) return false;
+    const moe_layer_exec_t * ex_next = moe_chain_layer_exec(next_layer);
+    if (!ex_next || ex_next->compute.empty()) return false;
+
+    const ggml_tensor * next_ids = nullptr;
+    for (const auto * cn : ex_next->compute) {
+        if (cn && cn->op == GGML_OP_MUL_MAT_ID && cn->src[2]) {
+            next_ids = cn->src[2];
+            break;
+        }
+    }
+    if (!next_ids || !next_ids->data || !next_ids->buffer) return false;
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(next_ids->buffer);
+    if (ggml_backend_buft_is_host(buft)) return false;
+
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    const char * dev_name = dev ? ggml_backend_dev_name(dev) : nullptr;
+    ggml_backend_t ids_be = dev_name ? route_b_device_backend(dev_name) : nullptr;
+    if (ids_be != be) return false;
+
+    const size_t nbytes = ggml_nbytes(next_ids);
+    if (nbytes == 0) return false;
+    void * p_stage = g_pinned_ids_prefetch.ensure(dev, nbytes);
+    if (!p_stage) return false;
+
+    ggml_backend_tensor_get_async(be, next_ids, p_stage, 0, nbytes);
+    tl_ids_prefetch.tensor   = next_ids;
+    tl_ids_prefetch.data     = next_ids->data;
+    tl_ids_prefetch.nbytes   = nbytes;
+    tl_ids_prefetch.host_ptr = p_stage;
+    tl_ids_prefetch.synced   = false;
+    return true;
+}
+
+static inline void mark_next_layer_ids_prefetch_synced() {
+    if (tl_ids_prefetch.tensor && tl_ids_prefetch.host_ptr) {
+        tl_ids_prefetch.synced = true;
+    }
+}
+
 static const uint8_t * host_image(const ggml_tensor * t, std::vector<uint8_t> & buf) {
     if (!t->buffer || ggml_backend_buft_is_host(ggml_backend_buffer_get_type(t->buffer))) {
+        tl_ids_prefetch.reset();
         return static_cast<const uint8_t *>(t->data);
     }
     const size_t nbytes = ggml_nbytes(t);
     buf.resize(nbytes);
+
+    if (tl_ids_prefetch.synced &&
+        tl_ids_prefetch.tensor == t &&
+        tl_ids_prefetch.data == t->data &&
+        tl_ids_prefetch.nbytes == nbytes &&
+        tl_ids_prefetch.host_ptr != nullptr) {
+        std::memcpy(buf.data(), tl_ids_prefetch.host_ptr, nbytes);
+        tl_ids_prefetch.reset();
+        return buf.data();
+    }
+    tl_ids_prefetch.reset();
 
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
@@ -5561,7 +5637,12 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
 #ifdef STREAM_MOE_TEMP
             static tmr_acc_t g_gpu_pure_sync_dec{ "gpu_pure_sync_dec" }, g_gpu_pure_sync_pre{ "gpu_pure_sync_pre" };
 #endif
+            const bool prefetched_next_ids =
+                (out_fused_head_next && single_dt == &t)
+                    ? prefetch_next_layer_ids_async(t.be, next_layer)
+                    : false;
             ggml_backend_synchronize(t.be);
+            if (prefetched_next_ids) mark_next_layer_ids_prefetch_synced();
 #ifdef STREAM_MOE_TEMP
             {
                 tmr_acc_t & _gs = (n_t >= 1u && n_t <= 8u) ? g_gpu_pure_sync_dec : g_gpu_pure_sync_pre;
@@ -5757,7 +5838,12 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                         ggml_backend_synchronize(t.be);
                         return fst;
                     }
+                    const bool prefetched_next_ids =
+                        (out_fused_head_next && single_dt == &t)
+                            ? prefetch_next_layer_ids_async(t.be, next_layer)
+                            : false;
                     ggml_backend_synchronize(t.be);
+                    if (prefetched_next_ids) mark_next_layer_ids_prefetch_synced();
 #ifdef STREAM_MOE_TEMP
                     g_fold_exec_dec.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _fe_t0).count();
                     g_fold_exec_dec.n++;
