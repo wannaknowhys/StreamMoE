@@ -140,7 +140,15 @@
   - 在 `expert_scheduler`（`src/backend/scheduler.h`）新增 `ram_pool_pinned()` / `set_ram_pool_pinned(bool)`，在 `src/server/route_b_inject.cpp` 的 `stmoe_dev_host_register(rp, rsz)` 成功后置 `true`。
   - 在 `src/backend/minigraph_exec.cpp` 中：(1) `sched.ram_pool_pinned()` 为 `true` 时，跳过 `scratch_dma`（Wave 0 及 `tl_extra_waves`）的 `g_pinned_scratch_h2d` 分配与 CPU `std::memcpy`，直接由已 pin RAM 池槽位发起异步 H2D DMA（未 pin 或 pin 失败时保留原 staging 兜底）；(2) 将 `exec_layer_burst_chain_buckets` 热路径的 7 处 `std::getenv` 缓存为 `static const`；(3) 在 `p3a_active && has_cpu_round` 且 `tl_extra_waves.empty()` 的混合层中，将 `p3a_dt->gf` 的 `flush_stage_host` + `ggml_backend_graph_compute_async` 提前到 CPU 轮建图之前（CPU 所需设备叶子的 D2H 已通过 `c.deferred_d2h` 延迟至提交后执行，无依赖冲突）。
   - **实测（`bench_p2_dsh5.py base8`，裸跑）**：`cli_rc=0, has_error=false`，`Done 5 steps in 70.0s`（`wall_s=76.7s`）；Decode Steps 1–5 **`49.6 / 55.3 / 43.5 / 48.2 / 43.8 t/s`**（Steps 1–4 较 `47.8 / 53.7 / 40.9 / 47.6 t/s` 全线提升）；Prefill Steps 3–5 `383.2 / 399.6 / 393.1 t/s`。
+- **Step 4B（已落地 — A2 `p3a_miss` 重建耗时优化：去 512 KiB 预清零/降下限 + `seed_fusion_use_counts` 扁平化）**：
+  - **根因探针（`STREAM_MOE_A2_DIAG=1` on `base8`，`T=4500` Decode 层）**：`hits=3526`，`misses=974 (21.6%)`，miss 总耗时 `83.41 ms`。其中 `cold=221`、`key_mismatch=753`（`build_id=711`、`ex=695`、`moe_out=469`、`arena=491`，仅 `build_id` 变化的 `build_only=7`，`other_key=35`，`stage_fail=0`）。失配几乎均源于 `llama.cpp` 真实整图重建（`ex`/`moe_out`/`arena` 指针真实变化），不可跳过重建；真正瓶颈在单次 miss 重建本身：
+    - `M1_prepare_backing`：**`52.29 ms`（62.7%）**（`p50=27.7 us`、`p90=145.2 us`、`max=233.8 us`）— `512 KiB` 硬编码下限导致 221 次冷分配触发 Windows `VirtualAlloc` + 128 页缺页清零，753 次热 miss 每次无脑 `memset` 512 KiB；核对 `ggml.c` 确认 `ggml_init` / `ggml_new_graph_custom` / `ggml_new_tensor_impl` 均自初始化所分配对象。
+    - `M4_tail_fix_store`：**`22.65 ms`（27.2%）**（`p50=24.2 us`、`p90=42.7 us`）— `seed_fusion_use_counts` 使用 `thread_local std::unordered_map`，MSVC STL 下每次 miss 反复批量堆分配与释放节点。
+    - `M3_chain_fold`：`8.02 ms`（`p50=8.0 us`）；`M2_init_new_graph`：`0.45 ms`（`p50=0.4 us`）。
+  - **修复（`src/backend/minigraph_exec.cpp`，`+103 / -23`）**：
+    1. 将 `p3a_graph_cache_t` 的 `moe_backing` / `fold_backing` 改为无默认零初始化的 `raw_buf_t`（`std::unique_ptr<uint8_t[]>`），移除 `prepare_moe_backing` / `prepare_fold_backing` 的整块 `std::memset`，去掉 `512 KiB` / `256 KiB` 人为下限改按 `ggml_graph_overhead_custom(gf_cap, false) + (256|64) * ggml_tensor_overhead() + 4096u` 精确分配，并在 `ggml_new_graph_custom` 后仅防御性清零 `pgf->use_counts`（约 4 KiB，`< 0.2 us`）。
+    2. 将 `seed_fusion_use_counts` 中的 `thread_local std::unordered_map` 替换为带代数戳的扁平开放定址哈希表 `local_use_map_t`（O(1) 复位、零堆分配）。
+  - **实测（`bench_p2_dsh5.py base8`，两轮）**：`cli_rc=0, has_error=false`；Run 1 `Done 5 steps in 70.5s`（`wall_s=76.7s`，Decode 1–5 `47.3 / 53.0 / 40.5 / 47.7 / 45.0 t/s`）；Run 2 **`Done 5 steps in 69.5s`（`wall_s=76.2s`，Decode 1–5 `43.7 / 55.8 / 42.3 / 48.4 / 50.1 t/s`）**。
 - **后续 Decode 空泡待办**：
-  - **Step 4B（A2 — `p3a_cache.find_moe()` 23.1% miss 率，`95.5 ms` + 下游 `cudaGraphInstantiate`）**：先打点确认具体失配字段（`build_id` / `n_t` / `p3a_mode` / `moe_out_data`），再设计安全的缓存复用或槽位扩展方案。
   - **Step 4C（A4 — 纯 GPU 层 `~9.7 us` Tier2 relay 开销，`~25 ms`）**：检查 `p3a_tier2->incoming_relays` 在 Decode 每层实际搬运的张量，评估消除或并入 `flush_stage_host`。
   - **Candidate B（`s14:topk_moe_cuda -> s14:H2D(32768)`，`143.3 ms`，`n=95`，`p50=0.94 ms`，`max=8.49 ms`）**：与 Candidate A 独立，待 A2/A4 后跟进。

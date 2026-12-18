@@ -567,17 +567,76 @@ static bool is_backend_local_alias(const ggml_tensor * nd, ggml_backend_t be) {
 static void seed_fusion_use_counts(ggml_cgraph * g) {
     if (!g || g->n_nodes <= 0) return;
     constexpr int32_t kNoFuseUses = 1 << 20;
-    static thread_local std::unordered_map<const ggml_tensor *, int32_t> tl_local;
-    tl_local.clear();
-    if (tl_local.bucket_count() < static_cast<size_t>(g->n_nodes) * 2) {
-        tl_local.reserve(static_cast<size_t>(g->n_nodes) * 2);
-    }
+    struct local_use_map_t {
+        struct slot_t {
+            const ggml_tensor * key = nullptr;
+            int32_t             val = 0;
+            uint32_t            gen = 0;
+        };
+        std::vector<slot_t> slots;
+        uint32_t            gen  = 0;
+        size_t              mask = 0;
+
+        static size_t hash_ptr(const ggml_tensor * p) noexcept {
+            uintptr_t x = reinterpret_cast<uintptr_t>(p);
+            x ^= x >> 33;
+            x *= 0xff51afd7ed558ccdULL;
+            x ^= x >> 33;
+            return static_cast<size_t>(x);
+        }
+
+        void reset(size_t max_distinct) {
+            size_t need = 256u;
+            while (need <= max_distinct) need <<= 1u;
+            if (slots.size() < need) {
+                slots.assign(need, slot_t{});
+                mask = need - 1u;
+                gen = 1u;
+                return;
+            }
+            ++gen;
+            if (gen == 0u) {
+                for (auto & s : slots) s.gen = 0u;
+                gen = 1u;
+            }
+        }
+
+        void inc(const ggml_tensor * key) noexcept {
+            size_t idx = hash_ptr(key) & mask;
+            for (;;) {
+                slot_t & s = slots[idx];
+                if (s.gen != gen) {
+                    s.key = key;
+                    s.val = 1;
+                    s.gen = gen;
+                    return;
+                }
+                if (s.key == key) {
+                    ++s.val;
+                    return;
+                }
+                idx = (idx + 1u) & mask;
+            }
+        }
+
+        int32_t get(const ggml_tensor * key) const noexcept {
+            size_t idx = hash_ptr(key) & mask;
+            for (;;) {
+                const slot_t & s = slots[idx];
+                if (s.gen != gen) return 0;
+                if (s.key == key) return s.val;
+                idx = (idx + 1u) & mask;
+            }
+        }
+    };
+    static thread_local local_use_map_t tl_local;
+    tl_local.reset(static_cast<size_t>(g->n_nodes) * (GGML_MAX_SRC + 1u));
     for (int i = 0; i < g->n_nodes; ++i) {
         const ggml_tensor * nd = g->nodes[i];
         if (!nd) continue;
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             if (const ggml_tensor * src = nd->src[s]) {
-                ++tl_local[src];
+                tl_local.inc(src);
             }
         }
     }
@@ -587,8 +646,7 @@ static void seed_fusion_use_counts(ggml_cgraph * g) {
         const int32_t global = route_b_global_use_count(nd);
         size_t h = ggml_hash_find(&g->visited_hash_set, nd);
         const bool present = (h != GGML_HASHSET_FULL) && ggml_bitset_get(g->visited_hash_set.used, h);
-        const auto it = tl_local.find(nd);
-        const int32_t local = (it == tl_local.end()) ? 0 : it->second;
+        const int32_t local = tl_local.get(nd);
         if (global >= 0) {
             if (!present) {
                 h = ggml_hash_find_or_insert(&g->visited_hash_set, nd);
@@ -3305,8 +3363,26 @@ struct p3a_graph_cache_t {
     // Persistent backing buffers per slot so rebuilding pctx across build_id changes
     // preserves cgraph->nodes[0] (ggml-cuda's CUDA graph cache key), allowing
     // cudaGraphExecUpdate (~13 us) instead of cudaGraphInstantiate (~260 us).
-    std::unordered_map<p3a_slot_id_t, std::shared_ptr<std::vector<uint8_t>>, p3a_slot_hash_t> moe_backing;
-    std::unordered_map<p3a_slot_id_t, std::shared_ptr<std::vector<uint8_t>>, p3a_slot_hash_t> fold_backing;
+    // Uninitialized raw byte backing for ggml_init(mem_buffer). ggml_init,
+    // ggml_new_graph_custom, and ggml_new_tensor_impl initialize every allocated
+    // object themselves, avoiding cold zero-fill page faults and warm full-buffer
+    // memset on p3a cache misses.
+    struct raw_buf_t {
+        std::unique_ptr<uint8_t[]> ptr;
+        size_t                     len = 0;
+
+        explicit raw_buf_t(size_t n) : ptr(n ? new uint8_t[n] : nullptr), len(n) {}
+        uint8_t * data() noexcept { return ptr.get(); }
+        size_t    size() const noexcept { return len; }
+        void ensure(size_t min_bytes) {
+            if (len < min_bytes) {
+                ptr.reset(new uint8_t[min_bytes]);
+                len = min_bytes;
+            }
+        }
+    };
+    std::unordered_map<p3a_slot_id_t, std::shared_ptr<raw_buf_t>, p3a_slot_hash_t> moe_backing;
+    std::unordered_map<p3a_slot_id_t, std::shared_ptr<raw_buf_t>, p3a_slot_hash_t> fold_backing;
     std::unordered_map<p3a_closure_slot_id_t, std::shared_ptr<const p3a_closure_meta_t>, p3a_closure_slot_hash_t> closure_metas;
     std::unordered_map<p3a_tier2_slot_id_t, std::shared_ptr<const p3a_tier2_meta_t>, p3a_tier2_slot_hash_t> tier2_metas;
 
@@ -3366,7 +3442,7 @@ struct p3a_graph_cache_t {
         }
     }
 
-    std::shared_ptr<std::vector<uint8_t>> prepare_moe_backing(const p3a_slot_id_t & id, size_t min_bytes) {
+    std::shared_ptr<raw_buf_t> prepare_moe_backing(const p3a_slot_id_t & id, size_t min_bytes) {
         std::lock_guard<std::mutex> lk(mu);
         auto eit = moe_entries.find(id);
         if (eit != moe_entries.end()) {
@@ -3379,15 +3455,14 @@ struct p3a_graph_cache_t {
         }
         auto & buf = moe_backing[id];
         if (!buf) {
-            buf = std::make_shared<std::vector<uint8_t>>(min_bytes, 0);
+            buf = std::make_shared<raw_buf_t>(min_bytes);
         } else {
-            if (buf->size() < min_bytes) buf->resize(min_bytes);
-            std::memset(buf->data(), 0, buf->size());
+            buf->ensure(min_bytes);
         }
         return buf;
     }
 
-    std::shared_ptr<std::vector<uint8_t>> prepare_fold_backing(const p3a_slot_id_t & id, size_t min_bytes) {
+    std::shared_ptr<raw_buf_t> prepare_fold_backing(const p3a_slot_id_t & id, size_t min_bytes) {
         std::lock_guard<std::mutex> lk(mu);
         auto eit = fold_entries.find(id);
         if (eit != fold_entries.end()) {
@@ -3400,10 +3475,9 @@ struct p3a_graph_cache_t {
         }
         auto & buf = fold_backing[id];
         if (!buf) {
-            buf = std::make_shared<std::vector<uint8_t>>(min_bytes, 0);
+            buf = std::make_shared<raw_buf_t>(min_bytes);
         } else {
-            if (buf->size() < min_bytes) buf->resize(min_bytes);
-            std::memset(buf->data(), 0, buf->size());
+            buf->ensure(min_bytes);
         }
         return buf;
     }
@@ -4239,7 +4313,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     } _owned_guard{ c };
     struct p3a_temp_ctx_guard_t {
         std::vector<ggml_context *> ctxs;
-        std::vector<std::shared_ptr<std::vector<uint8_t>>> mems;
+        std::vector<std::shared_ptr<p3a_graph_cache_t::raw_buf_t>> mems;
         ~p3a_temp_ctx_guard_t() {
             for (ggml_context * pc : ctxs) {
                 if (pc) ggml_free(pc);
@@ -5069,8 +5143,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
 
         if (!p3a_hit_ok) {
             const size_t gf_cap = std::max<size_t>(512u, 256u + tier2.tail_need + tier2.head_need);
-            const size_t pctx_bytes = std::max<size_t>(
-                512u * 1024u, ggml_graph_overhead_custom(gf_cap, false) + 256u * ggml_tensor_overhead());
+            const size_t pctx_bytes =
+                ggml_graph_overhead_custom(gf_cap, false) + 256u * ggml_tensor_overhead() + 4096u;
             auto moe_mem = g_p3a_cache.prepare_moe_backing(slot_id, pctx_bytes);
             ggml_context * pctx = ggml_init({ moe_mem->size(), moe_mem->data(), true });
             if (!pctx) {
@@ -5082,6 +5156,9 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 ggml_free(pctx);
                 LOG_ERROR("stream_moe: p3a new_graph failed L" << layer);
                 return GGML_STATUS_ALLOC_FAILED;
+            }
+            if (pgf->use_counts && pgf->visited_hash_set.size > 0) {
+                std::memset(pgf->use_counts, 0, pgf->visited_hash_set.size * sizeof(int32_t));
             }
             pgf->uid = 0;
 
@@ -5816,8 +5893,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     p3a_fold_entry_t fentry;
                     if (!g_p3a_cache.find_fold(fslot_id, fkey, fentry)) {
                         const size_t gf_cap = std::max<size_t>(256u, 64u + ftier2.tail_need + ftier2.head_need);
-                        const size_t pctx_bytes = std::max<size_t>(
-                            256u * 1024u, ggml_graph_overhead_custom(gf_cap, false) + 64u * ggml_tensor_overhead());
+                        const size_t pctx_bytes =
+                            ggml_graph_overhead_custom(gf_cap, false) + 64u * ggml_tensor_overhead() + 4096u;
                         auto fold_mem = g_p3a_cache.prepare_fold_backing(fslot_id, pctx_bytes);
                         ggml_context * pctx = ggml_init({ fold_mem->size(), fold_mem->data(), true });
                         if (!pctx) {
@@ -5829,6 +5906,9 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                             ggml_free(pctx);
                             LOG_ERROR("stream_moe: p3a fold new_graph failed L" << layer);
                             return GGML_STATUS_ALLOC_FAILED;
+                        }
+                        if (gf_fold->use_counts && gf_fold->visited_hash_set.size > 0) {
+                            std::memset(gf_fold->use_counts, 0, gf_fold->visited_hash_set.size * sizeof(int32_t));
                         }
                         gf_fold->uid = next_p3a_graph_uid();
 
