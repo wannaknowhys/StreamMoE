@@ -15,6 +15,7 @@
 #include "pool/ple_cache.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -23,6 +24,34 @@
 
 
 namespace stream_moe {
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+static void stmoe_query_phys_ram_bytes(uint64_t& total_bytes, uint64_t& avail_bytes) {
+    total_bytes = 0;
+    avail_bytes = 0;
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) {
+        total_bytes = static_cast<uint64_t>(st.ullTotalPhys);
+        avail_bytes = static_cast<uint64_t>(st.ullAvailPhys);
+    }
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long av_pages = sysconf(_SC_AVPHYS_PAGES);
+    const long pg_sz = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && pg_sz > 0) total_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(pg_sz);
+    if (av_pages > 0 && pg_sz > 0) avail_bytes = static_cast<uint64_t>(av_pages) * static_cast<uint64_t>(pg_sz);
+#endif
+}
 
 namespace {
 
@@ -358,6 +387,43 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
             if (void* mb = pool->sched->move_bounce_mem()) {
                 if (stmoe_dev_host_register(mb, pool->sched->move_bounce_size())) {
                     pool->pinned_host_ptrs.push_back(mb);
+                }
+            }
+            // Page-lock the RAM expert pool when safe so CUDA H2D/D2H transfers
+            // bypass the 64 MiB bounce ring (zero host memcpy, 1x DRAM traffic).
+            // Guard against over-pinning on low-RAM hosts; STREAM_MOE_PIN_RAM_POOL=0
+            // disables, =1 forces attempt.
+            if (void* rp = pool->sched->ram_pool_mem()) {
+                const size_t rsz = pool->sched->ram_pool_size();
+                const char* pin_env = std::getenv("STREAM_MOE_PIN_RAM_POOL");
+                const bool explicit_off = (pin_env && pin_env[0] == '0');
+                const bool explicit_on  = (pin_env && pin_env[0] == '1');
+                if (rsz > 0 && !explicit_off) {
+                    uint64_t phys_total = 0, phys_avail = 0;
+                    stmoe_query_phys_ram_bytes(phys_total, phys_avail);
+                    constexpr uint64_t kHeadroom = 4ull * 1024ull * 1024ull * 1024ull;
+                    const bool within_budget = (phys_total > 0) &&
+                        (static_cast<uint64_t>(rsz) <= phys_total / 2ull) &&
+                        (phys_avail == 0 || phys_avail > static_cast<uint64_t>(rsz) + kHeadroom);
+                    if (explicit_on || within_budget) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        if (stmoe_dev_host_register(rp, rsz)) {
+                            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+                            pool->pinned_host_ptrs.push_back(rp);
+                            std::fprintf(stderr, "route B: pinned RAM expert pool (%.1f MiB) in %lld ms\n",
+                                         static_cast<double>(rsz) / (1024.0 * 1024.0),
+                                         static_cast<long long>(ms));
+                        } else {
+                            std::fprintf(stderr, "route B: RAM expert pool pin failed (%.1f MiB); falling back to bounce ring\n",
+                                         static_cast<double>(rsz) / (1024.0 * 1024.0));
+                        }
+                    } else {
+                        std::fprintf(stderr, "route B: skipping RAM expert pool pin (%.1f MiB exceeds safe budget of %.1f GiB phys / %.1f GiB avail; set STREAM_MOE_PIN_RAM_POOL=1 to override)\n",
+                                     static_cast<double>(rsz) / (1024.0 * 1024.0),
+                                     static_cast<double>(phys_total) / (1024.0 * 1024.0 * 1024.0),
+                                     static_cast<double>(phys_avail) / (1024.0 * 1024.0 * 1024.0));
+                    }
                 }
             }
         }

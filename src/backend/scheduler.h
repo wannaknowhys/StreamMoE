@@ -574,6 +574,8 @@ public:
     size_t load_pool_size()   const { return load_pool_ ? load_stride_ * max_in_flight_ : 0; }
     void*  move_bounce_mem()  const { return move_bounce_; }
     size_t move_bounce_size() const { return move_bounce_size_; }
+    void*  ram_pool_mem()     const { return pool_base_; }
+    size_t ram_pool_size()    const { return pool_base_ ? pool_bytes_ : 0; }
 
 private:
     uint32_t next_tier_pool(uint32_t group, uint32_t pool) const;
