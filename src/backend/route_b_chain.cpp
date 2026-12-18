@@ -127,10 +127,15 @@ static int64_t prefill_borrow_max_ub() {
     return n > 0 ? n : 0;
 }
 
-static void release_device_borrow(const std::string & D) {
+static void release_device_borrow(const std::string & D, const expert_scheduler * caller_sched = nullptr) {
     auto it = g_active_borrows.find(D);
     if (it == g_active_borrows.end() || !it->second.active) return;
     active_borrow_t & ab = it->second;
+    // Only the owning scheduler (or unconditional teardown with caller_sched == nullptr)
+    // may release an active prefill borrow; unrelated non-MoE models use g_shared_dev_bufs.
+    if (caller_sched != nullptr && ab.sched != nullptr && ab.sched != caller_sched) {
+        return;
+    }
     if (ggml_backend_t be = route_b_device_backend(D.c_str())) {
         ggml_backend_synchronize(be);
     }
@@ -1425,9 +1430,10 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                 auto & ab = g_active_borrows[D];
                 size_t req_sum = 0;
                 for (size_t r = 0; r < REG_COUNT; ++r) req_sum += reg_sizes[r];
-                // Fast-path reuse across consecutive same-sized prefill ubatches (avoid redundant sync/evict).
-                bool can_reuse = ab.active && ab.sched == bsched && req_sum > 0 &&
-                                 req_sum * 4 >= ab.total_bytes * 3;
+                // Fast-path reuse across consecutive prefill ubatches (including Main + self-MTP Draft
+                // sharing the same scheduler sequentially) whenever existing grants cover all regions.
+                // Avoid mid-prefill sync/shrink/evict; the full borrow is released on decode entry.
+                bool can_reuse = ab.active && ab.sched == bsched && req_sum > 0;
                 if (can_reuse) {
                     for (size_t r = 0; r < REG_COUNT; ++r) {
                         if (reg_sizes[r] > ab.grants[r].size) { can_reuse = false; break; }
@@ -1441,10 +1447,30 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                             ggml_backend_synchronize(be);
                         }
                     }
+                    // Take monotonic element-wise union with existing grants on the same scheduler
+                    // (with modest growth headroom on expanding regions) so Main and Draft MTP do not
+                    // ping-pong by shrinking each other's regions on every prefill ubatch.
+                    size_t req_union[REG_COUNT];
+                    bool use_union = (ab.active && ab.sched == bsched);
+                    for (size_t r = 0; r < REG_COUNT; ++r) {
+                        size_t sz = reg_sizes[r];
+                        if (use_union) {
+                            if (ab.grants[r].size > 0 && sz > ab.grants[r].size) {
+                                const size_t pad = std::max<size_t>(sz >> 3, size_t(32u) << 20);
+                                sz = align_up(sz + pad);
+                            }
+                            if (ab.grants[r].size > sz) sz = ab.grants[r].size;
+                        }
+                        req_union[r] = sz;
+                    }
                     expert_scheduler::borrowed_region_grant_t grants[REG_COUNT]{};
                     expert_scheduler::borrow_summary_t summary{};
                     const uint32_t next_ub = static_cast<uint32_t>(std::max<int64_t>(1, n_tok));
-                    if (bsched->borrow_device_regions(D.c_str(), reg_sizes, max_pct, next_ub, grants, &summary)) {
+                    bool got_borrow = bsched->borrow_device_regions(D.c_str(), req_union, max_pct, next_ub, grants, &summary);
+                    if (!got_borrow && use_union) {
+                        got_borrow = bsched->borrow_device_regions(D.c_str(), reg_sizes, max_pct, next_ub, grants, &summary);
+                    }
+                    if (got_borrow) {
                         ab.active      = true;
                         ab.sched       = bsched;
                         ab.total_bytes = summary.total_bytes;
@@ -1472,7 +1498,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                             }
                         }
                     } else {
-                        release_device_borrow(D);
+                        release_device_borrow(D, bsched);
                         if (!ab.logged_fallback) {
                             ab.logged_fallback = true;
                             const double mib = 1024.0 * 1024.0;
@@ -1501,8 +1527,11 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                     }
                 }
             } else {
-                // Returning to small/decode ubatch (n_tok <= resident_ub): immediately return all borrowed expert slots.
-                release_device_borrow(D);
+                // Returning to small/decode ubatch (n_tok <= resident_ub): immediately return
+                // borrowed expert slots owned by this scheduler (ignore unrelated models).
+                if (bsched != nullptr) {
+                    release_device_borrow(D, bsched);
+                }
             }
 
             if (!borrowed_ok) {
@@ -2104,8 +2133,10 @@ static void route_b_ensure_plan_bindings() {
             }
             continue;
         }
-        // Resident plan executing: release any active prefill borrow on this device.
-        release_device_borrow(D);
+        // Resident plan executing: release any active prefill borrow owned by this scheduler.
+        if (expert_scheduler * bsched = stream_moe_backend_scheduler_for_key(g_active_model_key)) {
+            release_device_borrow(D, bsched);
+        }
         auto sit = g_shared_dev_bufs.find(D);
         if (sit == g_shared_dev_bufs.end() || !sit->second.buf) continue;
         const shared_dev_buf_t & sb = sit->second;
