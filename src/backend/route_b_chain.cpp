@@ -871,19 +871,43 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         ggml_init_params ip = { 2u * 1024u * 1024u, nullptr, /*no_alloc=*/true };
         g_relay_ctx = ggml_init(ip);
     }
-    struct shell_key_t { const ggml_tensor * p; uint8_t dev_id; int stage; };
+    struct shell_key_t { const ggml_tensor * p; uint8_t dev_id; int stage; bool persistent; };
     std::vector<shell_key_t> shell_keys;
     std::vector<ggml_tensor*> shell_dsts;
     std::vector<int>          shell_layers;
+    std::vector<size_t>       shell_relay_idx;
     flat_ptr_map_t<uint8_t>   extra_dev;
+    auto is_persistent_input_leaf = [&](const ggml_tensor * r) -> bool {
+        return r && r->op == GGML_OP_NONE && r->view_src == nullptr &&
+               (r->flags & GGML_TENSOR_FLAG_INPUT) && !(r->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+               !node_idx.find_ptr(r);
+    };
     auto shell_for = [&](const ggml_tensor * p, uint8_t dev_id, int stage,
                          int layer, bool & is_new) -> ggml_tensor * {
-        for (size_t i = 0; i < shell_keys.size(); ++i)
-            if (shell_keys[i].p == p && shell_keys[i].dev_id == dev_id && shell_keys[i].stage == stage &&
-                shell_layers[i] == layer) {
-                is_new = false;
-                return shell_dsts[i];
+        const bool persist = is_persistent_input_leaf(p);
+        for (size_t i = 0; i < shell_keys.size(); ++i) {
+            if (shell_keys[i].p == p && shell_keys[i].dev_id == dev_id &&
+                shell_keys[i].persistent == persist) {
+                if (persist) {
+                    // Graph-invariant read-only input: reuse one persistent xfer slot across all layers.
+                    // If an earlier consumer in the same first layer had TAIL stage and this one needs
+                    // LAYER_FRONT, hoist the single relay to LAYER_FRONT so it runs before both.
+                    if (shell_layers[i] == layer && shell_keys[i].stage == ROUTE_B_XFER_TAIL &&
+                        stage == ROUTE_B_XFER_LAYER_FRONT) {
+                        shell_keys[i].stage = stage;
+                        if (shell_relay_idx[i] < g_relays.size()) {
+                            g_relays[shell_relay_idx[i]].stage = stage;
+                        }
+                    }
+                    is_new = false;
+                    return shell_dsts[i];
+                }
+                if (shell_keys[i].stage == stage && shell_layers[i] == layer) {
+                    is_new = false;
+                    return shell_dsts[i];
+                }
             }
+        }
         ggml_tensor * dst = g_relay_ctx
             ? ggml_new_tensor_4d(g_relay_ctx, p->type, p->ne[0], p->ne[1], p->ne[2], p->ne[3])
             : nullptr;
@@ -892,9 +916,10 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             return nullptr;
         }
         is_new = true;
-        shell_keys.push_back({ p, dev_id, stage });
+        shell_keys.push_back({ p, dev_id, stage, persist });
         shell_dsts.push_back(dst);
         shell_layers.push_back(layer);
+        shell_relay_idx.push_back(g_relays.size());
         extra_dev.set(dst, dev_id);
         return dst;
     };
@@ -1321,13 +1346,19 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         }
 
         // --- xfer: consumer-side copies of cross-device producers
+        // Layout: [slot 0: per-layer TAIL] [slot 1: per-layer FRONT/CLOSURE] [slot 2: graph-persistent read-only inputs]
         {
             std::map<int, size_t> slot_layer_bytes[2];
+            size_t persist_bytes = 0;
             size_t xfer_cnt = 0;
             for (size_t i = 0; i < shell_keys.size(); ++i) {
                 if (shell_keys[i].dev_id != D_id) continue;
-                const int slot = (shell_keys[i].stage == ROUTE_B_XFER_TAIL) ? 0 : 1;
-                slot_layer_bytes[slot][shell_layers[i]] += alloc_sz(shell_dsts[i]);
+                if (shell_keys[i].persistent) {
+                    persist_bytes = align_up(persist_bytes) + alloc_sz(shell_dsts[i]);
+                } else {
+                    const int slot = (shell_keys[i].stage == ROUTE_B_XFER_TAIL) ? 0 : 1;
+                    slot_layer_bytes[slot][shell_layers[i]] += alloc_sz(shell_dsts[i]);
+                }
                 ++xfer_cnt;
             }
             size_t stride[2] = { 0, 0 };
@@ -1336,16 +1367,24 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                 for (auto & kv : slot_layer_bytes[s]) m = std::max(m, kv.second);
                 stride[s] = align_up(m);
             }
-            plan.xfer_size = stride[0] + stride[1];
+            const size_t persist_base = stride[0] + stride[1];
+            plan.xfer_size = persist_base + align_up(persist_bytes);
             plan.xfer_off.reset(xfer_cnt);
             std::map<int, size_t> cur[2];
+            size_t cur_persist = 0;
             for (size_t i = 0; i < shell_keys.size(); ++i) {
                 if (shell_keys[i].dev_id != D_id) continue;
-                const int slot = (shell_keys[i].stage == ROUTE_B_XFER_TAIL) ? 0 : 1;
-                size_t & off = cur[slot][shell_layers[i]];
-                off = align_up(off);
-                plan.xfer_off.set(shell_dsts[i], (slot ? stride[0] : 0) + off);
-                off += alloc_sz(shell_dsts[i]);
+                if (shell_keys[i].persistent) {
+                    cur_persist = align_up(cur_persist);
+                    plan.xfer_off.set(shell_dsts[i], persist_base + cur_persist);
+                    cur_persist += alloc_sz(shell_dsts[i]);
+                } else {
+                    const int slot = (shell_keys[i].stage == ROUTE_B_XFER_TAIL) ? 0 : 1;
+                    size_t & off = cur[slot][shell_layers[i]];
+                    off = align_up(off);
+                    plan.xfer_off.set(shell_dsts[i], (slot ? stride[0] : 0) + off);
+                    off += alloc_sz(shell_dsts[i]);
+                }
             }
         }
 

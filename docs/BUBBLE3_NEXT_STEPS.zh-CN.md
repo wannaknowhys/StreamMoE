@@ -167,3 +167,15 @@
   3. **Candidate A 剩余项（`s14:D2H(3104) -> s14:H2D(*)`，H2D `384/4/589824` 合计 `105.72 ms`，较优化前 `220.4 ms` 已减半）**：含 **Step 4C（A4 — 纯 GPU 层 `~9.7 us` Tier2 relay 开销，`~25 ms`）**（位于 `minigraph_exec.cpp`）。
   4. **CUDA Graph 发射与更新下限**：`s14:H2D(384) -> s14:quantize_q8_1`（`104.96 ms`，`n=2148`，`p50=28 us`，`cudaGraphLaunch` + 小块 H2D staging）与 `s14:H2D(32768) -> s14:k_bin_bcast`（`50.30 ms`，`n=575`，`cudaGraphInstantiate` / `cudaGraphExecUpdate` 长尾）。
   5. **PCIe RAM-miss 专家 DMA 长尾（`s15:H2D(860160) -> s14:H2D(4/2048)`，`46.45 ms`）**：驻留 RAM 专家的物理 PCIe 传输尾延迟。
+### Step 4C（A4 — 只读 `GGML_TENSOR_FLAG_INPUT` 叶节点持久 `xfer` 槽位）— 已完成
+- **根因**：在 `Qwen4-35B-A3B` 的每个纯 GPU 循环层（`30/40` 层）上，`rs_s_copy` 及伴随的只读 `GGML_TENSOR_FLAG_INPUT` 叶节点每次前向仅在 `set_inputs` 写入一次；但 `route_b_chain.cpp` 原先仅有 2 个按层覆写的 `xfer` 槽位（`TAIL` / `LAYER_FRONT`），导致 `shell_for` 按 `(p, dev_id, stage, layer)` 建键并在每层重复发出 `H2D(4) -> H2D(36) -> H2D(4)` relay（`s14:D2H(3104) -> s14:H2D(4)` 达 `n=987 / 33.94 ms`，Decode 期间 `<=512B` 微小 H2D 累计 `22,512` 次）。
+- **新发现 #1 结案（只读剖析）**：拆解 `s13:D2H(40) -> s14:H2D(16/12)`（`n=94 / 188.28 ms`）：其中 `9` 次 `>= 5 ms` 长尾（`117.49 ms`，62.4%）为 `n_tokens` 图重建（`#1a`）+ 1 次上游 `output_reserve(4)` 的 `cudaFreeHost`/`cudaMallocHost`（`10.42 ms`）；其余 `85` 次稳态间隔（`70.78 ms`，`p50=0.795 ms`）中的 `~691 us` 纯 CPU 耗时 100% 位于上游 `third_party/llama.cpp`（`llama-context.cpp:2497` 至 `1986`），`StreamMoE` 钩子仅占 `< 1 us`。归类为上游 / `#1a` 结案。
+- **修复（Option A — `src/backend/route_b_chain.cpp`，`+54 / -15`）**：
+  1. 新增 `is_persistent_input_leaf(r)`（`GGML_OP_NONE`、`view_src == nullptr`、`GGML_TENSOR_FLAG_INPUT`、非 `OUTPUT`、且不在 `node_idx` 中）。
+  2. `shell_for` 对持久化只读输入叶节点按 `(p, dev_id)` 跨层/跨阶段去重，仅在首次消费层生成 1 条 `g_relays`；若同一首次消费层先有 `TAIL` 后有 `LAYER_FRONT`，通过 `shell_relay_idx` 将该条 relay 提升至 `ROUTE_B_XFER_LAYER_FRONT`。
+  3. 将 `plan.xfer` 扩展为 3 段布局，新增非覆写持久区 `[persist_base = stride[0] + stride[1] .. persist_base + align_up(persist_bytes)]`。
+- **实测（`optA_ple_dsh5.sqlite` -> `step4c_a4_dsh5.sqlite`，同参数 nsys 采集）**：
+  - `s14:D2H(3104) -> s14:H2D(4)`（全流空闲）：**`n=987 / 33.94 ms` -> `n=0 / 0.00 ms`（-100%）**。
+  - Decode `s14` 微小 H2D（`<=512B`）：**`22,512` 次（DMA `38.27 ms`）-> `6,757` 次（DMA `9.40 ms`）（-15,755 次，-70.0%）**（`H2D(4)`：`5937 -> 205`、`-96.5%`；`H2D(32)`：`5000 -> 664`、`-86.7%`；`H2D(36)`：`2977 -> 102`、`-96.6%`）。
+  - Decode 总跨度（busy + idle `<50ms`）：**`7809.6 ms` -> `7616.7 ms`（`-192.9 ms`，`-2.47%`）**。
+  - 裸跑 `bench_p2_dsh5.py base8`（2 轮，`cli_rc=0, has_error=false`，KV cache 长度确定性一致 `15487 / 17606 / 19333`）：Run 1 `wall_s=76.8s`（Decode 3–5 `42.7 / 48.5 / 47.3 t/s`）；Run 2 `wall_s=77.1s`（Decode 3–5 `42.3 / 43.5 / 43.2 t/s`）。
