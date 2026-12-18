@@ -78,3 +78,37 @@
       - `720,896 B` CPU 间隔：p50 **`63.6 us` -> `1.4 us`**，p90 **`122.4 us` -> `2.6 us`**；GPU 空隙 p50 **`19.2 us` -> `1.4 us`**。
       - `s15` H2D 带宽：`12.13 -> 12.54 GB/s`；Decode 总 GPU 空闲：**`2,719.4 ms` -> `2,422.5 ms`（`-296.9 ms`，`30.1% -> 27.1%`）**。
     - 无 `nsys` 裸跑 `dsh5`（`bench_p2_dsh5.py base8`）：热态 Decode Steps 2–5 从 `49.9 / 38.2 / 43.3 / 41.2`（均 `43.15 t/s`）提升至 **`52.3 / 42.9 / 46.3 / 47.3`（均 `47.20 t/s`，`+9.4%`）**；热态 Prefill Steps 2–5 从 `371.9` 提升至 **`378.5 t/s`（`+1.8%`）**。
+
+### 4.5 逐层路由往返与 CUDA Graph 重建优化（`719e32a`、`49d76ce`、`d2feee2`）
+
+三项改动均严格控制在 `src/backend/minigraph_exec.cpp` 内（零修改 `third_party/llama.cpp`），并在 `Qwen4-35B-A3B-UD-Q4_K_XL`（`CUDA0:11520,RAM:24576`，`--spec-type draft-mtp`，`dsh5`）上完成实测验证。
+
+- **Step 1 — 同步前异步预取下一层路由 `ids` D2H（`719e32a`）**：
+  - 在纯 GPU 与混合 fold 路径满足 `out_fused_head_next && single_dt == &t` 时，于 `ggml_backend_synchronize(t.be)` 之前发起下一层路由 `ids` 的异步 `D2H(3104)`，并在 `host_image()` 中直接消费锁页预取结果。
+  - `nsys`（`optB_dsh5.sqlite` -> `step1_dsh5.sqlite`）：
+    - `cudaStreamSynchronize` 总次数：`24,508 -> 20,897`（**消除 `-3,611` 次同步**）。
+    - `s14:scale_f32 -> s14:D2H(3104)`：p50 **`17.41 -> 4.83 us`**，合计 **`69.71 -> 19.60 ms`（`-71.9%`）**。
+    - 端到端 `scale_f32 -> next H2D` 净收益：p50 **`56.00 -> 52.77 us`（`-3.23 us/layer`）**，合计 **`238.00 -> 230.87 ms`（`-7.13 ms`）**（首次同步唤醒 ~11 us 与 `unpin`/计时开销 ~7 us 从 `D2H` 前移至 `D2H` 后）。
+- **Step 2A + 2B — Decode P3-A 固定全宽与单调非零 `cgraph->uid`（`49d76ce`，净精简 `-32` 行）**：
+  - **2A**：在 Decode P3-A 固定 `w_eff = n_k` 并保留 `raw_slot` 中的 `-1` 哨兵（混合层收敛为每 `(layer, mode, n_t)` 单一缓存图，消除 `w_idx` H2D 与 `k_get_rows_float`），并同步修正 `use_host_w` 按 `raw_slot[q] >= 0` 原位对齐。
+  - **2B**：新增 `next_p3a_graph_uid()`（单调非零 `std::atomic<uint64_t>`），在缓存 `pgf`（`cacheable && c.owned.empty()`）与 `gf_fold` 入缓存时赋唯一 `uid`，使 `ggml-cuda.cu:3172, 3589` 命中 O(1) `cgraph->uid == graph->uid` 快路径。
+  - `nsys`（`step1_dsh5.sqlite` -> `step2_dsh5.sqlite`）：
+    - `H2D(*)->q8_1` `GRAPH_LAUNCH` `cpu_pre_p50`：**`21.2 -> 1.9 us`（`-91.0%`）**，`gap_p50` **`35.1 -> 26.3 us`**，合计 **`98.53 -> 69.87 ms`**。
+    - `H2D(32768)->k_bin_bcast` `GRAPH_LAUNCH` `cpu_pre_p50`：**`21.0 -> 1.9 us`（`-91.0%`）**，`gap_p50` **`12.9 -> 4.3 us`**，合计 **`18.85 -> 10.47 ms`**。
+    - `H2D(*)->q8_1` 碎片尺寸（`496/480/464/468`）：**`395 -> 0`**。
+    - `k_get_rows` 调用次数 / GPU 耗时：`15,414 / 110.93 ms` -> **`14,098 / 100.50 ms`（`-1,316` 次，`-10.43 ms`）**。
+    - `cudaStreamBeginCapture` / `cudaGraphInstantiate`：`676 / 572` -> **`573 / 483`（`-15.6%`）**。
+    - Step 2 目标空泡合计（`H2D(*)->q8_1` + `H2D(32768)->k_bin_bcast`）：**`402.05 -> 356.59 ms`（`-45.46 ms`）**。
+- **Step 2C — 按 `slot_id` 持久化 backing buffer 原地重建 `pctx`（`d2feee2`，`+64 / -2`）**：
+  - `ggml-cuda.cu:3162` 以 `cgraph->nodes[0]` 指针作为 CUDA Graph 缓存 key。原先每次 `++g_build_id` 都是先 alloc 新 `pctx` 再 free 旧 `pctx`，导致 `nodes[0]` 漂移、被迫重走 `cudaGraphInstantiate`（`~262 us`）并在 10s 后触发批量 `Destroy` 尖峰。
+  - 在 `p3a_graph_cache_t` 中新增 `moe_backing` / `fold_backing`（`prepare_moe_backing()` / `prepare_fold_backing()`）：miss 时先释放旧 `pctx`、清零同槽位持久 `std::vector<uint8_t>`，再原地 `ggml_init` 重建，锁定 `nodes[0]` 地址跨 `build_id` 恒定。
+  - `nsys`（`step2_dsh5.sqlite` -> `step2c_dsh5.sqlite`）：
+    - `cudaGraphInstantiate` 总次数 / CPU：`483 / 126.86 ms` -> **`208 / 59.22 ms`（`-56.9%`）**。
+    - 热态复用步 **D2–D5** `cudaGraphInstantiate`：`368 / 93.87 ms` -> **`92 / 26.19 ms`（`-75.0%`，`-67.68 ms`）**。
+    - `cudaGraphExecUpdate`：`194 / 4.42 ms` -> **`457 / 15.52 ms`**（**`82.5%` 原地更新成功**）。
+    - `cudaGraphExecDestroy`：`187 / 13.11 ms` -> **`80 / 8.84 ms`（`-57.2%`）**，消除 D4 `Des=106` 尖峰。
+    - Step 2 目标空泡合计：**`402.05 -> 356.59 -> 304.81 ms`（相对 Step 1 累计 `-97.24 ms / -24.2%`）**。
+- **裸跑 `dsh5` 演进（`bench_p2_dsh5.py base8`，无 `nsys`）**：
+  - Step 1（`719e32a`）：`wall_s = 78.6s`，Decode Steps 3–5 `40.6 / 42.5 / 43.6 t/s`。
+  - Step 2A+2B（`49d76ce`）：`wall_s = 77.0–77.8s`，Decode Steps 3–5 `40.2 / 46.0 / 41.4` 与 `37.4 / 44.0 / 47.2 t/s`。
+  - Step 2C（`d2feee2`）：**`wall_s = 76.4–76.8s`**，Decode Steps 3–5 `38.4 / 47.2 / 44.9` 与 **`40.2 / 45.2 / 50.5 t/s`**。

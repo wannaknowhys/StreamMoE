@@ -78,3 +78,37 @@ Captured on `Qwen4-35B-A3B-UD-Q4_K_XL` (`CUDA0:11520,RAM:24576`, `--spec-type dr
       - `720,896 B` CPU producer gap: p50 **`63.6 us` -> `1.4 us`**, p90 **`122.4 us` -> `2.6 us`**; GPU gap p50 **`19.2 us` -> `1.4 us`**.
       - `s15` H2D bandwidth: `12.13 -> 12.54 GB/s`; total Decode GPU idle: **`2,719.4 ms` -> `2,422.5 ms` (`-296.9 ms`, `30.1% -> 27.1%`)**.
     - Standalone `dsh5` (`bench_p2_dsh5.py base8`, no `nsys`): Warm Decode Steps 2–5 improved from `49.9 / 38.2 / 43.3 / 41.2` (avg `43.15 t/s`) to **`52.3 / 42.9 / 46.3 / 47.3` (avg `47.20 t/s`, `+9.4%`)**; Warm Prefill Steps 2–5 improved from `371.9` to **`378.5 t/s` (`+1.8%`)**.
+
+### 4.5 Per-Layer Routing Roundtrip & CUDA Graph Rebuild Fixes (`719e32a`, `49d76ce`, `d2feee2`)
+
+All three optimizations stay strictly inside `src/backend/minigraph_exec.cpp` (zero edits to `third_party/llama.cpp`) and were verified on `Qwen4-35B-A3B-UD-Q4_K_XL` (`CUDA0:11520,RAM:24576`, `--spec-type draft-mtp`, `dsh5`).
+
+- **Step 1 — Async Next-Layer Routing `ids` D2H Prefetch (`719e32a`)**:
+  - Issued async `D2H(3104)` of the next layer's routing `ids` right before `ggml_backend_synchronize(t.be)` on pure-GPU and mixed-fold paths when `out_fused_head_next && single_dt == &t`, consuming the prefetched pinned buffer in `host_image()`.
+  - `nsys` (`optB_dsh5.sqlite` -> `step1_dsh5.sqlite`):
+    - `cudaStreamSynchronize` total calls: `24,508 -> 20,897` (**`-3,611` syncs eliminated**).
+    - `s14:scale_f32 -> s14:D2H(3104)`: p50 **`17.41 -> 4.83 us`**, sum **`69.71 -> 19.60 ms` (`-71.9%`)**.
+    - Net end-to-end `scale_f32 -> next H2D`: p50 **`56.00 -> 52.77 us` (`-3.23 us/layer`)**, sum **`238.00 -> 230.87 ms` (`-7.13 ms`)** because the first sync wakeup (~11 us) and `unpin`/timing bookkeeping (~7 us) shifted to after `D2H`.
+- **Step 2A + 2B — Fixed Full-Width Decode P3-A & Monotonic `cgraph->uid` (`49d76ce`, `-32` net lines)**:
+  - **2A**: Kept fixed full width `w_eff = n_k` with `-1` sentinels in `raw_slot` on Decode P3-A (collapsing mixed layers to one cached graph per `(layer, mode, n_t)` and eliminating `w_idx` H2D + `k_get_rows_float`), and aligned `use_host_w` in-place by `raw_slot[q] >= 0`.
+  - **2B**: Added `next_p3a_graph_uid()` (monotonic non-zero `std::atomic<uint64_t>`) for cached `pgf` (when `cacheable && c.owned.empty()`) and `gf_fold`, enabling `ggml-cuda.cu:3172, 3589` to take the O(1) `cgraph->uid == graph->uid` fast path.
+  - `nsys` (`step1_dsh5.sqlite` -> `step2_dsh5.sqlite`):
+    - `H2D(*)->q8_1` `GRAPH_LAUNCH` `cpu_pre_p50`: **`21.2 -> 1.9 us` (`-91.0%`)**, `gap_p50` **`35.1 -> 26.3 us`**, sum **`98.53 -> 69.87 ms`**.
+    - `H2D(32768)->k_bin_bcast` `GRAPH_LAUNCH` `cpu_pre_p50`: **`21.0 -> 1.9 us` (`-91.0%`)**, `gap_p50` **`12.9 -> 4.3 us`**, sum **`18.85 -> 10.47 ms`**.
+    - Fragmented `H2D(*)->q8_1` sizes (`496/480/464/468`): **`395 -> 0`**.
+    - `k_get_rows` calls / GPU time: `15,414 / 110.93 ms` -> **`14,098 / 100.50 ms` (`-1,316` calls, `-10.43 ms`)**.
+    - `cudaStreamBeginCapture` / `cudaGraphInstantiate`: `676 / 572` -> **`573 / 483` (`-15.6%`)**.
+    - Step 2 target gaps (`H2D(*)->q8_1` + `H2D(32768)->k_bin_bcast`): **`402.05 -> 356.59 ms` (`-45.46 ms`)**.
+- **Step 2C — Per-Slot Persistent Backing Buffers Across `build_id` Rebuilds (`d2feee2`, `+64 / -2`)**:
+  - `ggml-cuda.cu:3162` keys its CUDA graph cache by `cgraph->nodes[0]`. Previously, each `++g_build_id` allocated a new `pctx` before freeing the old one, drifting `nodes[0]` and forcing `cudaGraphInstantiate` (`~262 us`) plus delayed 10s-eviction `Destroy` spikes.
+  - Added `moe_backing` / `fold_backing` in `p3a_graph_cache_t` (`prepare_moe_backing()` / `prepare_fold_backing()`) to free the old `pctx`, zero the persistent `std::vector<uint8_t>`, and rebuild in place so `nodes[0]` stays pinned to the same address across `build_id` changes.
+  - `nsys` (`step2_dsh5.sqlite` -> `step2c_dsh5.sqlite`):
+    - Total `cudaGraphInstantiate` / CPU: `483 / 126.86 ms` -> **`208 / 59.22 ms` (`-56.9%`)**.
+    - Warm reuse steps **D2–D5** `cudaGraphInstantiate`: `368 / 93.87 ms` -> **`92 / 26.19 ms` (`-75.0%`, `-67.68 ms`)**.
+    - `cudaGraphExecUpdate`: `194 / 4.42 ms` -> **`457 / 15.52 ms`** (`82.5%` succeeded in place without re-instantiation).
+    - `cudaGraphExecDestroy`: `187 / 13.11 ms` -> **`80 / 8.84 ms` (`-57.2%`)**; D4 eviction spike eliminated.
+    - Step 2 target gaps total: **`402.05 -> 356.59 -> 304.81 ms` (`-97.24 ms`, `-24.2%` vs Step 1)**.
+- **Standalone `dsh5` Progression (`bench_p2_dsh5.py base8`, no `nsys`)**:
+  - Step 1 (`719e32a`): `wall_s = 78.6s`, Decode Steps 3–5 `40.6 / 42.5 / 43.6 t/s`.
+  - Step 2A+2B (`49d76ce`): `wall_s = 77.0–77.8s`, Decode Steps 3–5 `40.2 / 46.0 / 41.4` and `37.4 / 44.0 / 47.2 t/s`.
+  - Step 2C (`d2feee2`): **`wall_s = 76.4–76.8s`**, Decode Steps 3–5 `38.4 / 47.2 / 44.9` and **`40.2 / 45.2 / 50.5 t/s`**.
