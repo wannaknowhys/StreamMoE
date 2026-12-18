@@ -1132,7 +1132,25 @@ bool ple_cache::prefetch_rows_waves(const int32_t* ids, const size_t* wave_count
 
     if (!direct_mode_) {
         if (total <= kAsyncDirectThreshold) {
-            return prefetch_rows(ids, total);
+            // Fast hit-check for small decode waves: return immediately if all rows
+            // are already cached; otherwise overlap background DIO with Layer 0 GPU
+            // work (canceling any stale leftover prompt prefetch state via only_if_idle=false).
+            bool any_miss = false;
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                for (size_t i = 0; i < total; ++i) {
+                    const int32_t raw_id = ids[i];
+                    if (raw_id < 0 || static_cast<uint64_t>(raw_id) >= cfg_.n_rows) {
+                        continue;
+                    }
+                    if (map_find(static_cast<uint32_t>(raw_id)) == kInvalidSlot) {
+                        any_miss = true;
+                        break;
+                    }
+                }
+            }
+            if (!any_miss) return true;
+            return enqueue_cached_waves(ids, wave_counts, n_waves, /*is_prompt=*/false, /*only_if_idle=*/false);
         }
         return enqueue_cached_waves(ids, wave_counts, n_waves, /*is_prompt=*/false, /*only_if_idle=*/true);
     }

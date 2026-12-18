@@ -528,7 +528,9 @@ void stream_moe_prefetch_ple_nodes(const ggml_cgraph* cgraph) {
             ggml_backend_tensor_get(nd->src[1], combined.data() + off, 0, n * sizeof(int32_t));
             wave_counts.push_back(n);
         }
-        if (matched.size() < 2 && combined.size() <= 128) continue;
+        if (combined.empty()) continue;
+        // Direct mode has no RAM cache; keep small single-wave decode on the sync path.
+        if (b.cache->is_direct_mode() && matched.size() < 2 && combined.size() <= 128) continue;
         b.cache->prefetch_rows_waves(combined.data(), wave_counts.data(), wave_counts.size());
     }
 }

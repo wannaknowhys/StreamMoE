@@ -149,6 +149,21 @@
     1. 将 `p3a_graph_cache_t` 的 `moe_backing` / `fold_backing` 改为无默认零初始化的 `raw_buf_t`（`std::unique_ptr<uint8_t[]>`），移除 `prepare_moe_backing` / `prepare_fold_backing` 的整块 `std::memset`，去掉 `512 KiB` / `256 KiB` 人为下限改按 `ggml_graph_overhead_custom(gf_cap, false) + (256|64) * ggml_tensor_overhead() + 4096u` 精确分配，并在 `ggml_new_graph_custom` 后仅防御性清零 `pgf->use_counts`（约 4 KiB，`< 0.2 us`）。
     2. 将 `seed_fusion_use_counts` 中的 `thread_local std::unordered_map` 替换为带代数戳的扁平开放定址哈希表 `local_use_map_t`（O(1) 复位、零堆分配）。
   - **实测（`bench_p2_dsh5.py base8`，两轮）**：`cli_rc=0, has_error=false`；Run 1 `Done 5 steps in 70.5s`（`wall_s=76.7s`，Decode 1–5 `47.3 / 53.0 / 40.5 / 47.7 / 45.0 t/s`）；Run 2 **`Done 5 steps in 69.5s`（`wall_s=76.2s`，Decode 1–5 `43.7 / 55.8 / 42.3 / 48.4 / 50.1 t/s`）**。
-- **后续 Decode 空泡待办**：
-  - **Step 4C（A4 — 纯 GPU 层 `~9.7 us` Tier2 relay 开销，`~25 ms`）**：检查 `p3a_tier2->incoming_relays` 在 Decode 每层实际搬运的张量，评估消除或并入 `flush_stage_host`。
-  - **Candidate B（`s14:topk_moe_cuda -> s14:H2D(32768)`，`143.3 ms`，`n=95`，`p50=0.94 ms`，`max=8.49 ms`）**：与 Candidate A 独立，待 A2/A4 后跟进。
+### 4.8 Candidate B（`s14:topk_moe_cuda -> s14:H2D(32768)`，`143.32 ms -> 5.08 ms`）— 已落地
+- **根因（`[PLE_DIAG]` 探针 + `step2c_dsh5.sqlite`）**：
+  - Decode 阶段（`n_tokens <= 4`）`moe_backend.cpp`（`set_inputs`）遇到 `matched.size() < 2 && combined.size() <= 128` 时跳过 `ple_cache::prefetch_rows_waves`，导致所有 Decode PLE 行 miss 均在 Graph #1 `cudaStreamSynchronize` 之后回退为 `ple_row_gather` 内的同步 Direct-IO。
+  - `[PLE_DIAG]` 同时暴露了 `ple_cache.cpp` 的隐藏状态缺陷：Prefill 期间 `prefetch_prompt_waves` 会残留未消费完的 `cached_prompt_active_ = 1`（如 Step 1 prefill 后 `consumed=4/7`、Step 3 后 `0/2`），导致 `only_if_idle=true` 静默拦截了 100%（95/95）的 Decode 异步预取。
+  - `[PLE_DIAG]` 亦确认 Steps 4–5 尖峰根因：缓存仅占用 8%（`used=213,279 / 2,669,102`，`evict=0`、`decay=0`、`deq=8–22 us`），裸跑下 Steps 4–5 同步 DIO 仅 `0.35–0.89 ms`（16–64 次 4 KB 随机 NVMe 读）；此前 nsys 下 `2.5–4.0 ms` 尖峰源于无 DRAM 缓存 NVMe（`Fanxiang S500PRO`）在 nsys 落盘竞争下的延迟抖动。
+- **修复（Option A v2 — `src/backend/moe_backend.cpp` `+3 / -1`、`src/pool/ple_cache.cpp` `+19 / -1`，合计 `+22 / -2`）**：
+  1. `src/backend/moe_backend.cpp`：对缓存模式（`!b.cache->is_direct_mode()`）移除 `matched.size() < 2 && combined.size() <= 128` 跳过条件，保留 `direct_mode_` 原行为不变，使 Decode 在 `set_inputs` 阶段即可发起异步 PLE 预取，与 Layer 0 GPU Graph #1（`~571 us`）并行隐藏 NVMe DIO。
+  2. `src/pool/ple_cache.cpp`（`prefetch_rows_waves`）：对 `!direct_mode_ && total <= kAsyncDirectThreshold`（`128u`）在 `mutex_` 下增加 `< 1 us` 只读命中检查（全命中则直接返回 `true`、不唤醒 `prefetch_thread_`）；存在 miss 时以 `only_if_idle=false` 调用 `enqueue_cached_waves`，干净覆盖 Prefill 残留的 prompt 状态。
+- **实测（`step2c_dsh5.sqlite` -> `optA_ple_dsh5.sqlite`，同参数 nsys 采集）**：
+  - `s14:topk_moe_cuda -> s14:H2D(32768)`：**`143.32 ms` -> `5.08 ms`（`-138.24 ms`、`-96.5%`，`n=95 -> 96`）**；`min: 0.047 -> 0.033 ms`、**`p50: 0.940 -> 0.047 ms`（20×）**、**`p90: 3.539 -> 0.066 ms`（53.6×）**、**`max: 8.491 -> 0.261 ms`（32.5×）**。
+  - 分步合计 / 均值：Step 1 `15.47 -> 1.19 ms`（`0.859 -> 0.070 ms`）、Step 2 `8.98 -> 0.83 ms`（`0.561 -> 0.052 ms`）、Step 3 `13.27 -> 1.13 ms`（`0.632 -> 0.051 ms`）、Step 4 `46.67 -> 0.87 ms`（`2.456 -> 0.046 ms`）、Step 5 `58.94 -> 1.07 ms`（`2.807 -> 0.048 ms`）。Graph #1 之前零新增停顿（`set_inputs` -> `cudaGraphLaunch` #1 = `44 us`，原 `61 us`）。
+  - **裸跑 `bench_p2_dsh5.py base8`（2 轮，`cli_rc=0, has_error=false`）**：Run 1 `wall_s=77.6s`（Decode 3–5 `41.6 / 49.0 / 42.1 t/s`）；Run 2 **`wall_s=74.4s`（刷新最优，较 Step 4B `76.2–76.7s` 进一步下降）**，Prefill Steps 3–5 `396.4 / 394.9 / 388.7 t/s`，Decode Steps 3–5 `40.3 / 49.0 / 48.1 t/s`。
+- **后续 Decode 空泡待办（基于 `optA_ple_dsh5.sqlite`：Decode GPU 忙碌 `6351.5 ms`，全流 `<50ms` 空泡 `1348.8 ms`）**：
+  1. **新发现 #1（`s13:D2H(40) -> s14:H2D(16)`，`154.69 ms`，`n=91`，`p50=0.830 ms`，`p90=1.003 ms`，`max=24.482 ms`）**（另含 `#8 s13:D2H(40) -> s14:H2D(12)` `33.59 ms`，对应 `n_tokens` 重建）：`p50` 处 CUDA Runtime 追踪显示 14 次 `cudaStreamSynchronize` + `cudaStreamWaitEvent` 后存在 **`~691 us` 纯 CPU 空白**才进入 Main verify `set_inputs`。需先定位这 `~691 us` 在 `StreamMoE` 钩子还是上游 `llama.cpp` `llama_decode` 准备路径。
+  2. **已知 #3（`s13:D2H(32768) -> s16:H2D(4)`，`152.91 ms` + 相关 `~98.9 ms`）**：带 grammar 的 CPU `common_sampler_sample` + 上游 `ctx_dft` 草稿步（`-bs` 被 grammar 禁用）。
+  3. **Candidate A 剩余项（`s14:D2H(3104) -> s14:H2D(*)`，H2D `384/4/589824` 合计 `105.72 ms`，较优化前 `220.4 ms` 已减半）**：含 **Step 4C（A4 — 纯 GPU 层 `~9.7 us` Tier2 relay 开销，`~25 ms`）**（位于 `minigraph_exec.cpp`）。
+  4. **CUDA Graph 发射与更新下限**：`s14:H2D(384) -> s14:quantize_q8_1`（`104.96 ms`，`n=2148`，`p50=28 us`，`cudaGraphLaunch` + 小块 H2D staging）与 `s14:H2D(32768) -> s14:k_bin_bcast`（`50.30 ms`，`n=575`，`cudaGraphInstantiate` / `cudaGraphExecUpdate` 长尾）。
+  5. **PCIe RAM-miss 专家 DMA 长尾（`s15:H2D(860160) -> s14:H2D(4/2048)`，`46.45 ms`）**：驻留 RAM 专家的物理 PCIe 传输尾延迟。
