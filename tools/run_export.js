@@ -150,7 +150,7 @@ function computeEffectiveContext(run) {
     }
     if (Number.isFinite(m)) return m;
     if (Number.isFinite(t)) return t;
-    return 4096;
+    return 8192;
 }
 
 function buildServerArgs(run, bin, dir, opts = {}) {

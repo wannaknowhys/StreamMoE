@@ -54,7 +54,7 @@ build\StreamMoE\llama-build\bin\llama-server.exe -m F:\Dev\computer-use\Qwen3-VL
 
 ## Context 与 KV 观察约定（2026-08-27 起）
 
-- **短程测试一律 `-c 8192`**（gemma / Qwen 等小模型）。
+- **短程测试统一 `-c 8192`**（Gemma / Qwen / DeepSeek 等；**OLMoE 原生 `n_ctx_train = 4096`**，由 `tools/run_specs/models/olmoe.json` 的 `modelCtx: 4096` 自动钳位至 `4096`，避免超训窗）。
 - **长程 jsonl 用更大的 `-c`**。
 - **DeepSeek KV cache 实测流程**（q8_0 + windowed SWA 下，最大应约 3GB）：
   1. `-c 8192` 启动，看 "KV Cache Memory (llama.cpp actual)" 行（server-context 注入打印，基于 `llama_get_memory_breakdown`）。
@@ -82,6 +82,6 @@ build\StreamMoE\llama-build\bin\llama-server.exe -m F:\Dev\computer-use\Qwen3-VL
 
 ```bat
 build\StreamMoE\llama-build\bin\llama-server.exe -m F:\Dev\computer-use\Qwen3-VL-2B-Instruct-Q4_K_M.gguf ^
-    --mmproj F:\Dev\computer-use\mmproj-F16.gguf --host 127.0.0.1 --port 8997 -c 4096 -t 16 --no-warmup --cache-ram 0 --no-webui
+    --mmproj F:\Dev\computer-use\mmproj-F16.gguf --host 127.0.0.1 --port 8997 -c 8192 -t 16 --no-warmup --cache-ram 0 --no-webui
 rem chat body: content = [{type:text,text:"What is in this image?"},{type:image_url,image_url:{url:"data:image/png;base64,<b64>"}}]
 ```

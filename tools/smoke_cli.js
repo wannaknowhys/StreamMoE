@@ -31,11 +31,13 @@ function parseArgs() {
         bin: path.join(REPO_ROOT, 'build', 'StreamMoE', 'llama-build', 'bin', 'llama-cli.exe'),
         model: null,
         nTokens: 16,
+        ctx: null,
     };
     for (let i = 0; i < args.length; i++) {
         if (args[i] === '--bin') opts.bin = path.resolve(args[++i]);
         else if (args[i] === '--model') opts.model = path.resolve(args[++i]);
         else if (args[i] === '-n') opts.nTokens = Number(args[++i]);
+        else if (args[i] === '-c') opts.ctx = Number(args[++i]);
     }
     return opts;
 }
@@ -67,6 +69,7 @@ function parseArgs() {
             '-p', 'hi',
             '-st',
             '-m', modelPath,
+            '-c', String(opts.ctx || (/olmoe/i.test(path.basename(modelPath)) ? 4096 : 8192)),
             '-n', String(opts.nTokens),
             '--temp', '0',
         ],

@@ -56,3 +56,13 @@
 ## 阶段 8：跨模型性能排查与后端完善
 
 - [x] **8.1 Gemma 4 26B-A4B Decoding 性能排查（2026-12-18，`951eb96`）**：已结案，无软件瓶颈。首轮 `22.1–26.6 t/s` 根因为冷启动 SSD Miss（Turn 1 `31.0%` DIO 阻塞）；热态 Turn 3 裸跑 `47.7 t/s`（`82.4%` kernel / `87.4%` GPU active / `12.6%` idle）；开启 `--moe-preload` 后首轮即 `42.7 t/s`、`demand_ssd_misses=0`。同步评估“Pre-pin 下一层 + GPU 路由 IDs 映射算子消同步点”，混合卸载下受 $p^k$ 与 Pascal 缺少 CUDA Graph 条件节点限制，暂不立项。
+
+### 后续补充完成项 (2026-12-18)
+
+- [x] **短程测试统一 `-c 8192`（OLMoE 保留原生 `4096` 钳位）**
+  - 统一 `tools/run_export.js` 默认回退值、`tools/run_specs/tasks/{cn,en,hi,prefill3000}.json`、`tools/run_specs/debug_long.js`、`scripts/verify_prefill.bat` 及 `docs/SMOKE_TESTING.md` 至 `-c 8192`；`tools/smoke_cli.js` 补齐显式 `-c`（OLMoE 自动 `4096`，其余 `8192`）。OLMoE GGUF 实测 `olmoe.context_length = 4096`，由 `olmoe.json` 的 `modelCtx: 4096` 自动钳位，并通过 `node tools/smoke_cli.js` 冒烟验证（5.79s PASS）。
+- [x] **4.3 异步 Direct I/O 队列深度与并发吞吐 (NVMe QD Sweep)**
+  - 使用 `async_dio_engine`（Win32 IOCP `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`）在 `D:`（WD Black SN750 1TB）与 `N:`（Fanxiang S500PRO 1TB）实测 1 / 4 / 16 MiB 随机读 × QD = 1, 4, 8, 16, 32, 64：
+    - `D:`（满速 ~3.48 GB/s）：1 MiB 在 QD=4 达 3.30 GB/s（95%）、QD=8 达 3.42 GB/s；4 MiB / 16 MiB 在 QD=4 即打满 3.47 GB/s；QD=64 带宽零增长但 4 MiB P99 延迟从 6.13 ms 恶化至 124.49 ms（20×）。
+    - `N:`（满速 ~1.81 GB/s）：1 MiB 在 QD=8~16 饱和（1.74–1.81 GB/s）；4 MiB / 16 MiB 在 QD=4~8 即饱和（1.75–1.81 GB/s）；QD=64 4 MiB P99 延迟恶化至 213.11 ms。
+  - **代码并发限制核查结论**：`async_dio_engine_win` 底层无硬上限（`max_in_flight_` 未使用）；调度器通过 `max_in_flight_`（64–512）、预取 BBR `ssd_pf_cap_`（初值 8、上限 48）及预热 `wave_cap`（4–12）分层控流，与实测 QD=4~8 带宽拐点完全吻合，无需调高并发上限。
