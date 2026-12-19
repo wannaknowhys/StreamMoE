@@ -41,3 +41,10 @@
 - Build: `build.bat llamalibs StreamMoE` succeeded ([509/509]).
 - Verification: `--expert-backend --moe-cache-fit` rejected cleanly (exit 1); DeepSeek-V4-Flash v3c + DSpark Q8_0 (`-ngld 0`, `--temp 0`) produced bit-exact greedy output with 80.00% acceptance (16/20, mean len 3.67).
 
+
+### Batch 3 Execution Log (2026-12-19, -> 8f3abefc7)
+- Applied patches: `streammoe-macros.patch` applied cleanly (0 rejects); resolved 1 reject in `route-b-inject.patch` (`src/llama-model.h`, re-inserting `ple_compute_row_ids` after `post_arch_tensors` alongside #35070 `create_memory_attn`).
+- Contract audit (#35070): verified zero `dev_layer(` calls inside `third_party/llama.cpp/src/models/*.{cpp,h}` (no bypass of `dev_layer_physical`/`dev_kv_physical`).
+- Build: `build.bat llamalibs StreamMoE` succeeded ([432/432], including #34768 CUDA MXFP4 few-row MMQ).
+- Verification: `--dense-placement C1:CUDA0,KV:CUDA0 --no-kv-offload` rejected cleanly (exit 1); DeepSeek-V4-Flash v3c + DSpark Q8_0 (`-ngld 0`, `--temp 0`) produced bit-exact greedy output with 80.00% acceptance (16/20, mean len 3.67).
+
