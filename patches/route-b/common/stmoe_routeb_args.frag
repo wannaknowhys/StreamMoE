@@ -127,6 +127,15 @@
         "StreamMoE: disable background .est-ordered expert pool warmup on startup",
         [](common_params & params) {
             params.moe_warmup = false;
+            params.moe_preload = false;
+        }
+    ));
+    add_opt(common_arg(
+        {"--moe-preload"},
+        "StreamMoE: block on startup until .est-ordered expert pool warmup (RAM + VRAM) completes before serving",
+        [](common_params & params) {
+            params.moe_warmup = true;
+            params.moe_preload = true;
         }
     ));
     add_opt(common_arg(

@@ -843,6 +843,7 @@ void expert_scheduler::start() {
 
 void expert_scheduler::stop() {
     if (!running_.exchange(false)) return;
+    signal_warmup_finished();
     global_expert_scheduler::instance().unregister_scheduler(this);
     // drain any in-flight moves before stopping the worker
     {
@@ -3154,23 +3155,60 @@ void expert_scheduler::init_warmup_queue() {
                  warmup_queue_.size(), wave_cap);
 }
 
+void expert_scheduler::signal_warmup_finished() {
+    if (!warmup_finished_.exchange(true, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lk(warmup_cv_mtx_);
+        warmup_cv_.notify_all();
+    }
+}
+
 void expert_scheduler::arm_warmup() {
     if (!warmup_armed_.exchange(true, std::memory_order_acq_rel)) {
         if (warmup_enabled_.load(std::memory_order_relaxed)) {
             global_expert_scheduler::instance().notify_work();
+        } else {
+            signal_warmup_finished();
         }
     }
 }
 
+void expert_scheduler::wait_warmup() {
+    if (!warmup_enabled_.load(std::memory_order_relaxed)) return;
+    if (!running_.load(std::memory_order_acquire)) return;
+    if (warmup_finished_.load(std::memory_order_acquire)) return;
+    const uint64_t t0 = tsc_now();
+    std::fprintf(stderr, "[preload] waiting for .est expert pool warmup...\n");
+    std::fflush(stderr);
+    std::unique_lock<std::mutex> lk(warmup_cv_mtx_);
+    warmup_cv_.wait(lk, [this] {
+        return warmup_finished_.load(std::memory_order_acquire) ||
+               !running_.load(std::memory_order_acquire);
+    });
+    const double sec = static_cast<double>(tsc_delta_ns(tsc_now() - t0)) / 1e9;
+    std::fprintf(stderr, "[preload] ready in %.2fs (ram=%u, vram=%u)\n",
+                 sec, warmup_loaded_, warmup_vram_promoted_);
+    std::fflush(stderr);
+}
+
 bool expert_scheduler::refill_warmup() {
-    if ((warmup_done_ && warmup_vram_done_) || !warmup_armed_.load(std::memory_order_acquire)) return false;
+    if (!warmup_armed_.load(std::memory_order_acquire)) return false;
+    if (warmup_done_ && warmup_vram_done_) {
+        if (warmup_in_flight_ == 0 && moves_in_flight_.load(std::memory_order_acquire) == 0) {
+            signal_warmup_finished();
+        }
+        return false;
+    }
     if (!warmup_initialized_) {
         init_warmup_queue();
-        if (warmup_done_ && warmup_vram_done_) return false;
+        if (warmup_done_ && warmup_vram_done_) {
+            signal_warmup_finished();
+            return false;
+        }
     }
     if (!warmup_enabled_.load(std::memory_order_relaxed)) {
         warmup_done_ = true;
         warmup_vram_done_ = true;
+        signal_warmup_finished();
         return false;
     }
     // Pause immediately when real inference is active or recently active (1s cooldown).

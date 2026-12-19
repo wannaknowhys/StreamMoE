@@ -47,7 +47,7 @@
 - [ ] **长程命中率曲线**：`run_long_horizon` 采长历史 + `simulate_cache.js`（LRU/LFU/EST1/OPT）。
 - [x] **导出功能重新适配上游**：prefill/KV/expert_history 导出走 vendored server（`--export-dir` / `--prefill-from`）。
 - [x] **M4 收尾**：删自研 `src/main.cpp`/`server_main.cpp`/`server/http_server.*`/`engine/llama_engine.*`（被上游替代）。
-- [ ] **`--moe-preload` / `--moe-eviction`** 参数（common_params member + arg.cpp）。
+- [x] **`--moe-preload`** 同步预热参数已落地（启动阻塞等待 `.est` RAM + VRAM 专家池热满再就绪，日常默认保持后台异步）；`--moe-eviction` 已废弃删除（当前为统一自适应多层驱逐策略，不再保留独立弱策略分支）。
 
 ---
 

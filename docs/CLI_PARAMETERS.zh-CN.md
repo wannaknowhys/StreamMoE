@@ -24,6 +24,7 @@ StreamMoE Route B 采用正交的 **`[作用域] × [资源维度]`** 命名体�
 | **多分片文件** | `--expert-files` | — | `path1;path2;...` | 分号分隔的额外 v2/v3-chunk 分片文件（软 RAID0） |
 | **PLE / Engram 缓存** | `--ple-cache` | — | `RAM:<MB>` \| `direct` | PLE / Engram 词表的有界 RAM + Direct I/O 缓存（如 `RAM:2048`，Aging-LFU 驱逐，零 mmap）；`direct` 或 `RAM:0` 启用零缓存直读模式 |
 | **跳过启动预热** | `--no-moe-warmup` | *(共用)* | flag | 禁用启动时后台按 `.est` 热度预热专家池 |
+| **同步启动预加载** | `--moe-preload` | *(共用)* | flag | 启动时阻塞等待 `.est` 热度预热（RAM + VRAM 专家池）完成后再对外服务（适合首轮即热态评测；默认仍为后台异步预热） |
 
 ### 2.2 辅助与调试参数
 

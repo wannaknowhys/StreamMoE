@@ -462,6 +462,7 @@ public:
     void set_prefetch_enabled(bool en) { prefetch_enabled_.store(en, std::memory_order_relaxed); }
     void set_warmup_enabled(bool en)   { warmup_enabled_.store(en, std::memory_order_relaxed); }
     void arm_warmup();
+    void wait_warmup();
     void unpin_slot(int32_t slot) {
         if (slot >= 0 && slot < static_cast<int32_t>(num_slots_)) slots_[slot].unpin();
     }
@@ -868,8 +869,12 @@ private:
         uint32_t expert;
         uint32_t pool;
     };
+    void signal_warmup_finished();
     std::atomic<bool>          warmup_enabled_{true};
     std::atomic<bool>          warmup_armed_{false};
+    std::atomic<bool>          warmup_finished_{false};
+    std::mutex                 warmup_cv_mtx_;
+    std::condition_variable    warmup_cv_;
     bool                       warmup_initialized_ = false;
     bool                       warmup_done_        = false;
     std::vector<warmup_item_t> warmup_queue_;

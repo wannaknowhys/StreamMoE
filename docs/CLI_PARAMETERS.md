@@ -24,6 +24,7 @@ StreamMoE uses an orthogonal **`[scope] x [resource]`** CLI design for Route B p
 | **Multi-file Shards** | `--expert-files` | — | `path1;path2;...` | Semicolon-separated extra v2/v3-chunk strip files beyond `-m` (soft-RAID0). |
 | **PLE / Engram Cache** | `--ple-cache` | — | `RAM:<MB>` \| `direct` | Bounded RAM + Direct I/O cache for PLE/Engram tables (e.g. `RAM:2048`, Aging-LFU eviction, zero mmap); `direct` or `RAM:0` enables zero-cache direct-read mode. |
 | **Skip Startup Warmup** | `--no-moe-warmup` | *(shared)* | flag | Disables background `.est`-ordered expert pool warmup on startup. |
+| **Sync Startup Preload** | `--moe-preload` | *(shared)* | flag | Blocks on startup until `.est`-ordered expert pool warmup (RAM + VRAM) completes before serving (useful for warm first-turn benchmarks; default remains async background warmup). |
 
 ### 2.2 Auxiliary & Debug Flags
 

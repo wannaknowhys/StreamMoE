@@ -93,6 +93,7 @@ struct model_pool_t {
     std::vector<ggml_backend_buffer_t> vram_buffers;   // every allocated buffer
     std::vector<vram_seg_t>            vram_segs;
     std::vector<void*>                 pinned_host_ptrs;
+    bool                               sync_preload = false;
 
     ~model_pool_t() {
         if (sched) {
@@ -199,7 +200,8 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
     int threads, bool pool_full_when_zero,
     const char* dense_placement,
     bool warmup,
-    const char* ple_cache_spec) {
+    const char* ple_cache_spec,
+    bool preload) {
     sm_tmr::timer _t("route_b_setup");
     for (const auto& p : g_pools) {
         if (p->model_path == model_path) {
@@ -466,6 +468,7 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
             }
         }
         pool->sched->set_warmup_enabled(warmup);
+        pool->sync_preload = preload && warmup;
         pool->sched->start();
 
         stream_moe_backend_bind_scheduler(pool->buft, pool->sched.get());
@@ -660,6 +663,9 @@ LLAMA_API void route_b_arm_warmup(const void* key) {
         if (!p->sched) continue;
         if (key && p->buft != key) continue;
         p->sched->arm_warmup();
+        if (p->sync_preload) {
+            p->sched->wait_warmup();
+        }
     }
 }
 

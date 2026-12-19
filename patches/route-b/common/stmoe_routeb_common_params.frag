@@ -1,6 +1,7 @@
     // StreamMoE route B (expert pool) opt-in
     bool    expert_backend   = false; // route MoE expert tensors to the stream_moe pool
     bool    moe_warmup       = true;  // background .est-ordered warmup of free expert slots on startup
+    bool    moe_preload      = false; // block until .est warmup fills RAM/VRAM pools before serving
     // Expert pool spec per model: "<device>:<MB>[,...]" (device = RAM | Vulkan0 | CUDA0 | ...).
     std::vector<std::string> moe_expert_pools;
     std::vector<std::string> moe_draft_expert_pools;
