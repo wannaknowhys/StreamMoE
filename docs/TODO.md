@@ -75,9 +75,13 @@
   - **仍待（Phase 1b/2）**：按层区间表（`L<a>-<b>:<dev>`）与动态 C1 迁移（需要 managed C1 weight pool，见该文档 §5/§8）。
 - [x] **7.2 默认 offload 语义澄清**：`-ngl` 在 `--expert-backend` 下已显式拒绝（warn + exit），dense 放置只经 `--dense-placement`；`--no-kv-offload` 与 GPU 物理 C1 冲突时报错。见 `docs/DENSE_PLACEMENT.md` §5 与 `docs/CHECKPOINT.md` §2。
 
-- [ ] **7.3 C2 细拆（	oken_embd 放 RAM、output.weight 留 VRAM）**
-  - 背景：实测 Qwen4-35B-A3B 下整块 C2:RAM 可省 675 MiB VRAM（支持 P100 跑满 12 GiB 专家池），但因 LM Head (output.weight) 落到 CPU，Decode TG 下降约 30%（53–55 → 32–38 t/s）；而 	oken_embd 仅做行查表拷贝，放 RAM 几乎无 Decode 惩罚。
-  - 适用场景：DeepSeek 等大词表模型（	oken_embd 与 output.weight 各占数百 MiB~数 GiB），后续可将 --dense-placement 扩展为支持 EMBD:<dev>,HEAD:<dev>（或 C2_EMBD / C2_HEAD）独立放置。
+- [x] **7.3 C2 细拆（`token_embd` 放 RAM、`output.weight` 留 VRAM）**
+  - 已落地：`--dense-placement` 与 `--draft-dense-placement` 支持 `EMBD:<dev>` 与 `HEAD:<dev>` 独立覆写（未指定时回退 `C2`/`GLOBAL` → `CPU`，100% 向后兼容）；`llama-model.cpp` `dev_input` 改走 `route_b_embd_device`，`route_b_inject.cpp` 对单文件与 `v2/v3-chunk` 均完成分流。
+  - 全模型实测（`CUDA0` + `Vulkan0`）：
+    - **DeepSeek-V4-Flash (`v3chunk`, `CUDA0`)**：`token_embd` 落 `STREAMMOE_DENSE0`、`output.weight` 留 `CUDA0`，净省 **`1,010.00 MiB` VRAM**（`14,013.81 -> 13,003.81 MiB`），输出逐字一致。
+    - **Qwen4-35B-A3B (`CUDA0`)**：净省 **`272.82 MiB` VRAM**（`2,597.14 -> 2,324.32 MiB`），答案正确且无 Decode 暴跌。
+    - **OLMoE-1B-7B (`CUDA0` & `Vulkan0`)**：两后端均净省 **`55.27 MiB` VRAM**（`296.62 -> 241.35 MiB`），`CUDA0` `71.0 vs 70.6 t/s`、`Vulkan0` `17.7 vs 17.9 t/s`。
+    - **Gemma 4 26B-A4B (`CUDA0`, tied embeddings)**：输出 100% 逐字一致且 `output` 稳留 `CUDA0`；因词表与输出头共享权重（`TENSOR_DUPLICATED`），拆分会在 CPU 额外加载 748 MiB 副本、VRAM 持平（`2,459.27 MiB`），tied 模型推荐直接用 `C2:<dev>`。
 
 ## 阶段 8：跨模型性能排查与后端完善（待办）
 

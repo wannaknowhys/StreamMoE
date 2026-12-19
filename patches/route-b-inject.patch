@@ -293,7 +293,7 @@ index 992d0602b..2bf01c63d 100644
  #include "llama-mmap.h"
 +#ifdef STREAM_MOE_ROUTE_B
 +#include "tsc_timer.h"
-+namespace stream_moe { const char * route_b_dense_device(const char * spec, int il, int n_layer_all); const char * route_b_kv_device(const char * spec, int il, int n_layer_all); }
++namespace stream_moe { const char * route_b_dense_device(const char * spec, int il, int n_layer_all); const char * route_b_embd_device(const char * spec); const char * route_b_kv_device(const char * spec, int il, int n_layer_all); }
 +#endif
  #include "llama-cparams.h"
  #include "llama-model-loader.h"
@@ -362,7 +362,7 @@ index 992d0602b..2bf01c63d 100644
          if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
              LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
              return {cpu_dev, &pimpl->cpu_buft_list};
-@@ -1960,19 +1998,52 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1960,19 +1998,67 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          return {dev, &pimpl->gpu_buft_list.at(dev)};
      };
  
@@ -409,7 +409,22 @@ index 992d0602b..2bf01c63d 100644
 +    // on different devices and the whole head is split.
 +#ifdef STREAM_MOE_ROUTE_B
 +    if (params.dense_placement) {
-+        pimpl->dev_input = pimpl->dev_output;
++        const char * edn = stream_moe::route_b_embd_device(params.dense_placement);
++        if (edn && std::string(edn) != "CPU") {
++            ggml_backend_dev_t found = nullptr;
++            for (const auto & d : devices) {
++                if (std::string(edn) == ggml_backend_dev_name(d.dev)) {
++                    found = d.dev;
++                    break;
++                }
++            }
++            if (!found) {
++                throw std::runtime_error(format("RouteB: EMBD placement device '%s' not in model devices", edn));
++            }
++            pimpl->dev_input = { found, &pimpl->gpu_buft_list.at(found) };
++        } else {
++            pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
++        }
 +    } else
 +#endif
 +    {

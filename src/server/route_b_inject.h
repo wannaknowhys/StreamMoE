@@ -48,16 +48,19 @@ LLAMA_API bool route_b_fill_dense(const char* tensor_name, struct ggml_tensor* t
 LLAMA_API void route_b_arm_warmup(const void* key);
 
 // Dense placement (docs/DENSE_PLACEMENT.md, Phase 1a). `spec` is
-// "C1:<dev>,C2:<dev>" (GLOBAL = C2 alias; RAM/CPU = host). Called from the
-// vendored common.cpp / llama-model.cpp while building/loading the model.
+// "C1:<dev>,C2:<dev>[,EMBD:<dev>][,HEAD:<dev>][,KV:<dev>]" (GLOBAL = C2 alias;
+// EMBD/HEAD override input token_embd and output head separately, falling back
+// to C2/GLOBAL; RAM/CPU = host). Called from vendored common.cpp / llama-model.cpp.
 //   validate : parse and check every named device exists; false on error.
 //   uses_gpu : true if any named device is not RAM/CPU.
 //   device   : device name for layer `il` (C1) or the output layer
-//              (`il == n_layer_all`, C2); "CPU" when unset. The returned
-//              pointer is stable until the next call on the same thread.
+//              (`il == n_layer_all`, HEAD -> C2 -> GLOBAL); "CPU" when unset.
+//   embd     : device name for input layer (EMBD -> C2 -> GLOBAL); "CPU" when unset.
+//   The returned pointer is stable until the next call on the same thread.
 LLAMA_API bool         route_b_dense_placement_validate(const char* spec);
 LLAMA_API bool         route_b_dense_placement_uses_gpu(const char* spec);
 LLAMA_API const char * route_b_dense_device(const char* spec, int il, int n_layer_all);
+LLAMA_API const char * route_b_embd_device(const char* spec);
 LLAMA_API const char * route_b_kv_device(const char* spec, int il, int n_layer_all);
 
 // Format per-request StreamMoE pool hit-rate / stall / round delta since last

@@ -74,7 +74,7 @@ struct model_pool_t {
     std::unique_ptr<ple_cache>            ple;                  // bounded RAM + DIO PLE cache
     ggml_backend_buffer_type_t            dense_buft = nullptr; // v2-chunk dense buft
     std::unordered_map<std::string, std::vector<src_seg_t>> dense_srcs; // name -> strip segments (v2 chunk)
-    llama_model_tensor_buft_override      overrides[6] = {};    // expert + ple + C1 + C2 + dense + terminator
+    llama_model_tensor_buft_override      overrides[8] = {};    // expert + ple + C1 + embd + head + dense + terminator
     // Device pools beyond the CPU-RAM scheduler (M1+): allocated up front in
     // route_b_setup, same point as the RAM scheduler. Every block is a whole
     // group of slot-aligned expert runs (an expert weight is never split); a
@@ -513,25 +513,21 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
                 }
             }
         }
-        ggml_backend_buffer_type_t c1 = nullptr;
-        ggml_backend_buffer_type_t c2 = nullptr;
+        ggml_backend_buffer_type_t c1   = nullptr;
+        ggml_backend_buffer_type_t head = nullptr;
+        ggml_backend_buffer_type_t embd = nullptr;
         if (dense_placement && *dense_placement) {
-            // Take over ALL dense tensors (docs/DEVICE_DENSE_CLOSURE.md SS3.5):
-            // C1 ("blk.*") and C2 (everything else) go to their --dense-placement
-            // device's buft, so every weight is exactly where the plan says.
-            // Applies to both single-file and v2/v3-chunk (route_b_fill_dense
-            // reads strip segments via DIO and uploads via ggml_backend_tensor_set).
             auto dev_buft = [](const char * dn) -> ggml_backend_buffer_type_t {
                 if (!dn || !*dn || std::strcmp(dn, "CPU") == 0) return nullptr;
                 ggml_backend_dev_t d = ggml_backend_dev_by_name(dn);
                 return d ? ggml_backend_dev_buffer_type(d) : nullptr;
             };
-            c1 = dev_buft(route_b_dense_device(dense_placement, 0, 1));
-            c2 = dev_buft(route_b_dense_device(dense_placement, 1, 1));
-            if (c1) pool->overrides[oi++] = { "^blk\\.", c1 };
-            if (c2) pool->overrides[oi++] = { "^(?!blk\\.)", c2 };
+            c1   = dev_buft(route_b_dense_device(dense_placement, 0, 1));
+            head = dev_buft(route_b_dense_device(dense_placement, 1, 1));
+            embd = dev_buft(route_b_embd_device(dense_placement));
         }
-        if (pool->topo->incomplete && (!c1 || !c2)) {
+        const bool need_dense_buft = pool->topo->incomplete && (!c1 || !head || !embd);
+        if (need_dense_buft) {
             // v2/v3-chunk fallback for dense tensors remaining on host/RAM:
             // route them to dense_buft so llama.cpp skips its tensor_info read
             // and route_b fills them from dense.srcs after load.
@@ -540,6 +536,22 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
                 std::fprintf(stderr, "route B: dense buft unavailable\n");
                 return nullptr;
             }
+        }
+        if (dense_placement && *dense_placement) {
+            // Take over dense tensors via overrides when C1/C2 are uniform, or
+            // for v2/v3-chunk where every dense tensor must match an override buft.
+            // On single-file models with split EMBD != HEAD, omit the broad
+            // "^(?!blk\.)" override so llama-model.cpp's dev_input / dev_output
+            // split handles both untied and TENSOR_DUPLICATED tied embeddings cleanly.
+            if (c1) pool->overrides[oi++] = { "^blk\\.", c1 };
+            if (embd == head) {
+                if (head) pool->overrides[oi++] = { "^(?!blk\\.)", head };
+            } else if (pool->topo->incomplete) {
+                pool->overrides[oi++] = { "^token_embd\\.", embd ? embd : pool->dense_buft };
+                if (head) pool->overrides[oi++] = { "^(?!blk\\.)", head };
+            }
+        }
+        if (need_dense_buft) {
             pool->overrides[oi++] = { "^(?!.*_exps\\.weight)", pool->dense_buft };
         }
 
@@ -707,7 +719,7 @@ LLAMA_API bool route_b_dense_placement_validate(const char* spec) {
         ggml_backend_load_all();
     }
     std::string dev;
-    for (const char* key : { "C1", "C2", "GLOBAL", "KV" }) {
+    for (const char* key : { "C1", "C2", "GLOBAL", "EMBD", "HEAD", "KV" }) {
         if (!placement_lookup(spec, key, dev)) continue;
         if (placement_is_host(dev)) continue;
         if (!ggml_backend_dev_by_name(dev.c_str())) {
@@ -721,7 +733,7 @@ LLAMA_API bool route_b_dense_placement_validate(const char* spec) {
 
 LLAMA_API bool route_b_dense_placement_uses_gpu(const char* spec) {
     std::string dev;
-    for (const char* key : { "C1", "C2", "GLOBAL", "KV" }) {
+    for (const char* key : { "C1", "C2", "GLOBAL", "EMBD", "HEAD", "KV" }) {
         if (!placement_lookup(spec, key, dev)) continue;
         if (!placement_is_host(dev)) return true;
     }
@@ -732,8 +744,24 @@ LLAMA_API const char* route_b_dense_device(const char* spec, int il, int n_layer
     static thread_local std::string out;
     out.clear();
     const bool is_output = (il == n_layer_all);
-    if (!placement_lookup(spec, is_output ? "C2" : "C1", out) && is_output) {
-        placement_lookup(spec, "GLOBAL", out);   // C2 alias
+    if (is_output) {
+        if (!placement_lookup(spec, "HEAD", out) &&
+            !placement_lookup(spec, "C2", out)) {
+            placement_lookup(spec, "GLOBAL", out);   // C2 alias
+        }
+    } else {
+        placement_lookup(spec, "C1", out);
+    }
+    if (placement_is_host(out)) return "CPU";
+    return out.c_str();
+}
+
+LLAMA_API const char* route_b_embd_device(const char* spec) {
+    static thread_local std::string out;
+    out.clear();
+    if (!placement_lookup(spec, "EMBD", out) &&
+        !placement_lookup(spec, "C2", out)) {
+        placement_lookup(spec, "GLOBAL", out);       // C2 alias
     }
     if (placement_is_host(out)) return "CPU";
     return out.c_str();
