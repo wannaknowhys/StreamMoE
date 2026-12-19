@@ -72,6 +72,9 @@
         if (!expert_backend) {
             return {};
         }
+        if (moe_cache_size > 0 || moe_cache_fit || moe_cache_cpu_share > 0.0f) {
+            return "--expert-backend cannot be combined with --moe-cache, --moe-cache-fit, or --moe-cache-cpu-share.";
+        }
         std::string options;
         for (const auto & option : route_b_placement_options) {
             if (!options.empty()) {

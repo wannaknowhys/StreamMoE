@@ -33,3 +33,11 @@
 - Build: `build.bat llamalibs StreamMoE` succeeded ([155/155]).
 - Smoke test: DeepSeek-V4-Flash v3c (CUDA0:1024,RAM:24576) + DSpark Q8_0 (`-ngld 0`, `--temp 0`) generated coherent output with 80.00% draft acceptance (16/20, mean len 3.67), verifying #34398, #34207, #34431, #34340.
 
+
+### Batch 2 Execution Log (2026-12-19, -> c000059b9)
+- Applied patches: `route-b-inject.patch` applied cleanly (0 rejects); resolved 4 rejects in `streammoe-macros.patch` (`CMakeLists.txt`, `ggml-vulkan.cpp`, `llama-context.h`, `llama-context.cpp`).
+- Guarded #34202 (`sched_shareable()`) with `model.route_b_enabled() || use_dual_sched()` so Route-B cached chains and MTP dual-sched never thrash shared compute buffers.
+- Added `--moe-cache` / `--moe-cache-fit` / `--moe-cache-cpu-share` mutual exclusion to `patches/route-b/common/stmoe_routeb_common_params.frag` (`route_b_placement_error()`).
+- Build: `build.bat llamalibs StreamMoE` succeeded ([509/509]).
+- Verification: `--expert-backend --moe-cache-fit` rejected cleanly (exit 1); DeepSeek-V4-Flash v3c + DSpark Q8_0 (`-ngld 0`, `--temp 0`) produced bit-exact greedy output with 80.00% acceptance (16/20, mean len 3.67).
+
