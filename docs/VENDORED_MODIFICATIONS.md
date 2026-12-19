@@ -1,7 +1,7 @@
 # 对 llama.cpp 的修改汇总 (VENDORED_MODIFICATIONS.md)
 
 > 记录对 vendored `third_party/llama.cpp` 的全部改动（子仓库本身永不 commit；改动靠 `patches/` 下 3 份 patch + 主仓库 frag 复现）。
-> 基线：`3a4d30417`（当前工作区共 33 个修改文件 + 1 个未跟踪新增文件 `src/tsc_timer.h`）。
+> 基线：`3a4d30417`（当前工作区共 37 个涉及文件；语义不变量与机械映射见 [docs/contracts/README.md](contracts/README.md) 与 [docs/contracts/PATCH_MAP.md](contracts/PATCH_MAP.md)，由 `scripts/patch_map.py` 校验）。
 
 ## Patch 栈总览
 

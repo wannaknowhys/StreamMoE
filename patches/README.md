@@ -74,7 +74,7 @@ git -C third_party/llama.cpp apply patches\streammoe-macros.patch patches\tsc_ti
 - 验证：临时 worktree 检出 HEAD → 按序 apply → 与工作区逐字节一致（2026-10-09：新 3 patch 栈 24 文件逐字节一致，见 `temp/patch_replay_new` 方法）。
 - 叠加纪律（README 旧版铁律沿用）：在已有 patch 基础上改代码前先 commit 父仓库 + 快照
   `git -C third_party/llama.cpp diff > temp/patch_backup_<date>/working-tree-full.patch`。
-- 每次 vendored 改动收尾：重生成受影响 patch → 临时 worktree apply 验证逐字节一致 → commit。
+- 每次 vendored 改动收尾：重生成受影响 patch → `python scripts/patch_map.py --update && python scripts/patch_map.py --check` 更新契约索引（见 `docs/contracts/`）→ 临时 worktree apply 验证逐字节一致 → commit。
 
 ## 构建变体（tag → features → 输出）
 
