@@ -81,6 +81,7 @@
 
 ## 阶段 8：跨模型性能排查与后端完善（待办）
 
-- [ ] **8.1 Gemma 4 26B-A4B Decoding 性能排查**
-  - 现象：在 `CUDA0:8192,RAM:16384` + `--ple-cache 256` 正确性回归中，`short_math` 首轮 Decode TG 仅 `22.1 t/s`（低于 vanilla `-ngl 18` 的 `24.7 t/s`），而紧随其后的 `long_prefill` 轮 Decode TG 升至 `42.3 t/s`（显著高于 vanilla 的 `23.7 t/s`）。
-  - 待查方向：通过 `nsys` 与路由/PLE 统计定位短上下文 / 冷启动 Decode 阶段 TG 偏低的原因（专家池预热与命中率、PLE cache 冷读开销、或混合 GPU/CPU 调度/sync 开销），并与 Qwen4 稳态 Decode 路径对比。
+- [x] **8.1 Gemma 4 26B-A4B Decoding 性能排查（已结案，无软件瓶颈）**
+  - **结论**：首轮 `short_math` `22.1–26.6 t/s` 根因为**冷启动 SSD Miss**（服务启动 `0.11s` 即接请求，后台预热仅 `34/3840` 专家，`nsys` Turn 1 GPU Idle `40.9%`，其中 `31.0% / 1213 ms` 为 SSD DIO 阻塞）；模型本身无 `per_layer_token_embd.weight`，`--ple-cache` 自动忽略。
+  - **热态实测（`CUDA0:8192,RAM:16384`，3-turn）**：Turn 3 稳态裸跑 **`47.7 t/s`（`20.96 ms/tok`）**（vanilla `-ngl 18` 仅 `23.7–24.7 t/s`），`nsys` 下 `39.7 t/s`，**GPU Kernel 占 `82.4%`、GPU Active `87.4%`、GPU Idle 仅 `12.6%`（`3.18 ms/tok`）**，CUDA Graph 覆盖 `1284.1 / 1303` kernels/tok；主要耗时在 P100 硬件算力/带宽（Dense Attn+FFN `24.4%`、MoE `21.2%`、262K LM Head `9.2%`、密集 `rms_norm_f32` `6.5%`）。
+  - **附：Pre-pin 下一层 + GPU 路由 IDs 映射算子消同步点评估（暂不立项）**：Gemma 4 热态理论上限 `+3.1%–6.5%`（Qwen4 `draft-mtp` Decode 仅 `1.0%–2.3%` / 总墙钟 `<0.3%`）；受混合卸载 $p^k$ 整层全命中概率（`0.915^8 ≈ 49%` / `0.95^20 ≈ 36%`）与 Pascal（P100 `sm_60`）缺少 CUDA Graph Conditional Nodes 限制，实际净收益仅约 `+1.5%–3.5%`，跨 CUDA/Vulkan 维护成本过高，仅适合未来纯 VRAM（`>=98%` 命中）+ Ampere+ 场景复议。
