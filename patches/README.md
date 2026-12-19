@@ -7,7 +7,7 @@
 
 ## 总览（2026-09-03 重构后）
 
-- **vendored HEAD = 纯上游 `3a4d30417`**；工作区 = 3 patch 全 apply 态。
+- **vendored HEAD = 纯上游 `f863e4313`**；工作区 = 3 patch 全 apply 态。
 - **frag（内容片段）全部在主仓库** `patches/<phase>/...`（单一来源，普通文件随主仓库 commit）：
   - `patches/route-b/common/`：route-b 的 common 层 frag（含 `stmoe_routeb_vk_hostmap.frag`、`stmoe_routeb_vk_dma.frag`、`stmoe_routeb_cuda_dma.frag` —— Vulkan / CUDA 宿主映射与异步 DMA 通过 `stmoe_backend_ext` C ABI 导出）+ server-context spec 打印 2 frag
   - `patches/prefill-export/common/`：prefill 的 common 层 4 frag
@@ -53,7 +53,7 @@
 - `ggml/src/ggml-alloc.c`（`ggml_gallocr_needs_realloc` 补齐 `graph->leafs` 尺寸校验，修复 Qwen4 QSA `kpool` 扩容导致 MTP leaf 缓冲越界覆写）
 - `ggml/src/ggml-backend.cpp`（未引用 leaf 回退 CPU）
 - `ggml/src/ggml-vulkan/vulkan-shaders/soft_max_large2.comp` / `soft_max_large3.comp`（归约 bug 修复）
-- **基线验真（2026-12-12）**：干净 worktree `3a4d30417` 按序 apply 三份 patch（共 33 修改 + 1 新增文件），与工作区逐字节一致。2026-12-13 更新 `ggml-cuda.cu` Pascal CUDA Graph 门槛后在临时 worktree 重放验证干净应用，与工作区经 CRLF 规范化后逐字节一致。
+- **基线验真（2026-12-19）**：完成上游 4 批次变基（`3a4d30417` → `f863e4313`，376 commits，见 `docs/REBASE_PLAN_f863e4313.md`）。干净 worktree `f863e4313` 按序 apply 三份 patch（共 36 修改 + 1 新增文件，patch 间零文件重叠）0 报错通过，且 `python scripts/patch_map.py --check` 通过。
 
 ### Phase 2b（已消除，2026-10-09）
 

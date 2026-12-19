@@ -342,10 +342,10 @@ index e57a2c3ee..f2c01d7da 100644
          return (void *)ggml_backend_cuda_comm_init;
      }
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 66e8b45cd..f8448dc3a 100644
+index 16413d33a..cf12f3be6 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -17893,8 +17893,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -18861,8 +18861,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
              }
          }
  
@@ -357,7 +357,7 @@ index 66e8b45cd..f8448dc3a 100644
          bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
                        (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                        (i + ctx->num_additional_fused_ops >= last_node) ||
-@@ -19646,6 +19647,13 @@ static ggml_backend_feature * ggml_backend_vk_get_features(ggml_backend_reg_t re
+@@ -20669,6 +20670,13 @@ static ggml_backend_feature * ggml_backend_vk_get_features(ggml_backend_reg_t re
      return features + 1;
  }
  
@@ -371,7 +371,7 @@ index 66e8b45cd..f8448dc3a 100644
  static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
      UNUSED(reg);
      if (strcmp(name, "ggml_backend_get_features") == 0) {
-@@ -19677,6 +19685,11 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+@@ -20700,6 +20708,11 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
      if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
          return (void *) ggml_backend_vk_fusion_set_enabled;
      }
@@ -460,7 +460,7 @@ index 1638cd8db..ed1f2dad3 100644
 +# StreamMoE route-B engine sources live in the parent repo (no-op when building standalone without it).
 +include(${CMAKE_CURRENT_SOURCE_DIR}/../../../src/cmake/stmoe_routeb_sources.cmake OPTIONAL)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index fb62b9804..32f040727 100644
+index e8300fe6f..5caaea135 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,4 +1,7 @@
@@ -481,7 +481,7 @@ index fb62b9804..32f040727 100644
  #include "llama-model.h"
  #include "llama-moe-cache.h"
  #include "llama-ext.h"
-@@ -213,7 +219,11 @@ llama_context::llama_context(
+@@ -214,7 +220,11 @@ llama_context::llama_context(
      cparams.yarn_beta_fast          = params.yarn_beta_fast   >= 0.0f ? params.yarn_beta_fast   : hparams.yarn_beta_fast;
      cparams.yarn_beta_slow          = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
      cparams.embeddings              = params.embeddings;
@@ -493,7 +493,7 @@ index fb62b9804..32f040727 100644
      cparams.embeddings_nextn_masked = false;
      cparams.offload_kqv             = params.offload_kqv;
      cparams.no_perf                 = params.no_perf;
-@@ -241,6 +251,10 @@ llama_context::llama_context(
+@@ -242,6 +252,10 @@ llama_context::llama_context(
      cparams.cb_eval           = params.cb_eval;
      cparams.cb_eval_user_data = params.cb_eval_user_data;
  
@@ -504,7 +504,7 @@ index fb62b9804..32f040727 100644
      cparams.ctx_other = nullptr;
  
      // kept for every architecture, cparams.ctx_other only for the ones that read the parent's state
-@@ -681,6 +695,10 @@ llama_context::~llama_context() {
+@@ -682,6 +696,10 @@ llama_context::~llama_context() {
      // the MoE cache reads its counters from the devices
      moe_cache.reset();
  
@@ -515,7 +515,7 @@ index fb62b9804..32f040727 100644
      // the children allocate their graphs in the compute buffers of this context, they must be freed first
      GGML_ASSERT(ctx_children.empty());
  
-@@ -842,10 +860,28 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+@@ -843,10 +861,28 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
  }
  
  void llama_context::sched_new(const sched_params & params) {
@@ -544,7 +544,7 @@ index fb62b9804..32f040727 100644
          return;
      }
  
-@@ -867,6 +903,18 @@ void llama_context::sched_new(const sched_params & params) {
+@@ -868,6 +904,18 @@ void llama_context::sched_new(const sched_params & params) {
      ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
      ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
  
@@ -563,7 +563,7 @@ index fb62b9804..32f040727 100644
      if (parent != nullptr) {
          sched_child = true;
  
-@@ -918,6 +966,12 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
+@@ -919,6 +967,12 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
  
  // what sched_shared_parent needs of each of the two contexts
  bool llama_context::sched_shareable() const {
@@ -576,7 +576,7 @@ index fb62b9804..32f040727 100644
      // also without allocations, where the MoE cache only tells what it would keep in the compute buffers
      if (moe_cache && moe_cache->borrow_size(nullptr) > 0) {
          return false;
-@@ -1010,6 +1064,9 @@ void llama_context::sched_reserve() {
+@@ -1011,6 +1065,9 @@ void llama_context::sched_reserve() {
      LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
  
      gf_res_prev_active = nullptr;
@@ -586,7 +586,7 @@ index fb62b9804..32f040727 100644
  
      gf_res_reserve->set_max_nodes(max_nodes);
      gf_res_reserve->reset();
-@@ -1136,6 +1193,19 @@ void llama_context::sched_reserve() {
+@@ -1137,6 +1194,19 @@ void llama_context::sched_reserve() {
          n_input_tensors_tg = this->n_input_tensors;
      }
  
@@ -606,7 +606,7 @@ index fb62b9804..32f040727 100644
      // reserve again with pp graph to avoid ggml-alloc reallocations during inference
      {
          // TODO: the worst case graph is not always reached for `n_seqs > 1`
-@@ -1200,6 +1270,11 @@ void llama_context::synchronize() {
+@@ -1201,6 +1271,11 @@ void llama_context::synchronize() {
      }
  
      ggml_backend_sched_synchronize(sched.get());
@@ -618,7 +618,7 @@ index fb62b9804..32f040727 100644
  
      // FIXME: if multiple single tokens are evaluated without a synchronization,
      // the stats will be added to the prompt evaluation stats
-@@ -1303,6 +1378,9 @@ bool llama_context::memory_update(bool optimize) {
+@@ -1304,6 +1379,9 @@ bool llama_context::memory_update(bool optimize) {
              res->reset();
          }
          gf_res_prev_active = nullptr;
@@ -628,7 +628,7 @@ index fb62b9804..32f040727 100644
  
          // the memory update graphs use the compute buffer without the MoE cache banks
          if (moe_cache) {
-@@ -2124,6 +2202,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2125,6 +2203,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -642,7 +642,7 @@ index fb62b9804..32f040727 100644
      auto * res = get_gf_res_prev();
      auto * gf  = res->get_gf();
  
-@@ -2132,12 +2217,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2133,12 +2218,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
      const auto gparams = graph_params(res, ubatch, mctx, gtype);
  
      // the graph is no longer allocated if a context that shares the compute buffers reallocated them
@@ -663,7 +663,7 @@ index fb62b9804..32f040727 100644
          res->reset();
  
          ggml_backend_sched_reset(sched.get());
-@@ -2160,6 +2253,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2161,6 +2254,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -678,7 +678,7 @@ index fb62b9804..32f040727 100644
          if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
-@@ -2171,8 +2272,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2172,8 +2273,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          }
  
          gf_res_prev_active = res;
@@ -702,7 +702,7 @@ index fb62b9804..32f040727 100644
      // set the input data for the input tensors
      {
          //const auto t_start_us = ggml_time_us();
-@@ -2458,7 +2574,15 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -2459,7 +2575,15 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
      return false; // all sequences use backend sampling
  }
  
@@ -718,7 +718,7 @@ index fb62b9804..32f040727 100644
      if (!memory) {
          LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
          return encode(batch_inp);
-@@ -2686,6 +2810,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2687,6 +2811,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
      }
  
@@ -738,7 +738,7 @@ index fb62b9804..32f040727 100644
      do {
          const auto & ubatch = mctx->get_ubatch();
  
-@@ -2835,6 +2972,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2836,6 +2973,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          // [TAG_EXTRACT_TARGET_EMBEDDINGS]
          bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
  
@@ -749,7 +749,7 @@ index fb62b9804..32f040727 100644
          // extract nextn embeddings before
          // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
          {
-@@ -2871,6 +3012,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2872,6 +3013,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
              copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
              copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
@@ -757,7 +757,7 @@ index fb62b9804..32f040727 100644
          }
  
          n_outputs_prev += n_outputs;
-@@ -3359,6 +3501,9 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3360,6 +3502,9 @@ ggml_cgraph * llama_context::graph_reserve(
          res->reset();
      }
      gf_res_prev_active = nullptr;
@@ -767,7 +767,7 @@ index fb62b9804..32f040727 100644
  
      // store the n_outputs as it is, and restore it afterwards
      // TODO: not sure if needed, might simplify in the future by removing this
-@@ -3378,6 +3523,9 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3379,6 +3524,9 @@ ggml_cgraph * llama_context::graph_reserve(
      res->reset();
  
      auto * gf = model.build_graph(gparams);
@@ -777,7 +777,7 @@ index fb62b9804..32f040727 100644
  
      // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
      if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
-@@ -3490,6 +3638,10 @@ ggml_status llama_context::graph_compute(
+@@ -3491,6 +3639,10 @@ ggml_status llama_context::graph_compute(
  
      copy_experts.reset();
  
@@ -788,7 +788,7 @@ index fb62b9804..32f040727 100644
      auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
-@@ -3599,12 +3751,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3600,12 +3752,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
  }
  
  llm_graph_cb llama_context::graph_get_cb() const {
@@ -807,7 +807,7 @@ index fb62b9804..32f040727 100644
  
          // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
          // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
-@@ -4589,6 +4747,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+@@ -4590,6 +4748,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
              ggml_backend_t             backend = backend_ptr.get();
              ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
              ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
@@ -819,7 +819,7 @@ index fb62b9804..32f040727 100644
          }
      }
      return ret;
-@@ -4752,9 +4915,15 @@ void llama_context::opt_epoch_iter(
+@@ -4753,9 +4916,15 @@ void llama_context::opt_epoch_iter(
  
              // the optimizer graph is allocated outside sched, so the next decode must rebuild
              gf_res_prev_active = nullptr;
@@ -835,7 +835,7 @@ index fb62b9804..32f040727 100644
  
              struct ggml_context * ctx_compute_opt;
              {
-@@ -4869,6 +5038,9 @@ llama_context_params llama_context_default_params() {
+@@ -4870,6 +5039,9 @@ llama_context_params llama_context_default_params() {
          /*.yarn_orig_ctx               =*/ 0,
          /*.cb_eval                     =*/ nullptr,
          /*.cb_eval_user_data           =*/ nullptr,
@@ -845,7 +845,7 @@ index fb62b9804..32f040727 100644
          /*.type_k                      =*/ GGML_TYPE_F16,
          /*.type_v                      =*/ GGML_TYPE_F16,
          /*.moe_cache_size              =*/ 0,
-@@ -4892,6 +5064,9 @@ llama_context_params llama_context_default_params() {
+@@ -4893,6 +5065,9 @@ llama_context_params llama_context_default_params() {
  llama_context * llama_init_from_model(
                   llama_model * model,
          llama_context_params   params) {
@@ -855,7 +855,7 @@ index fb62b9804..32f040727 100644
      if (!model) {
          LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
          return nullptr;
-@@ -5524,6 +5699,30 @@ int llama_context::decode(const llama_batch & batch_inp) {
+@@ -5525,6 +5700,30 @@ int llama_context::decode(const llama_batch & batch_inp) {
      return decode(*compat.batch_ext);
  }
  

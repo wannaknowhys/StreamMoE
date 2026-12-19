@@ -115,7 +115,7 @@ index 129bb6da5..ba78ff550 100644
      GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
  
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index fb7f01a68..e17ec6997 100644
+index cb00a9f8a..b200c75e9 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
 @@ -90,8 +90,12 @@ llama_memory_recurrent::llama_memory_recurrent(
