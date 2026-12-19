@@ -2,14 +2,14 @@
 // routed expert, in decode order. Written once at destruction to
 // <LLM_EXPORT_DIR>/expert_history.bin ("EXPHIST1"). Read by tools/simulate_cache.js
 // to evaluate cache policies / pool sizes without re-running the model.
-// STREAM_MOE_TEMP: graph-eval-callback export capture (LLM_EXPORT_DIR).
+// STREAM_MOE_TENSOR_DUMP: graph-eval-callback export capture (LLM_EXPORT_DIR).
 static bool moe_export_eval_cb(ggml_tensor * t, bool ask, void * ud) {
     llama_context * ctx = (llama_context *) ud;
     if (ctx->export_prev_cb_eval) {
         if (!ctx->export_prev_cb_eval(t, ask, ctx->export_prev_cb_eval_ud)) return false;
     }
     if (ask) {
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
         // The per-node byte dump wants every node computed on its own.
         if (std::getenv("STREAM_MOE_TMP_CB_HASH") || std::getenv("STREAM_MOE_TMP_BIN_DIR")) return true;
 #endif
@@ -21,7 +21,7 @@ static bool moe_export_eval_cb(ggml_tensor * t, bool ask, void * ud) {
                 && std::strstr(t->src[0]->name, "_exps")) return true;
         return false;
     }
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
     // Route-B whole-layer diagnostic (env-gated, permanent): dump every node's
     // full bytes right after it is computed. STREAM_MOE_TMP_BIN_DIR enables it;
     // ubatch subdirectories avoid overwriting across decodes. Used for offline
@@ -301,7 +301,7 @@ void llama_context::export_prefill_final() {
             }
         }
     }
-    // STREAM_MOE_TEMP: top-4 logits + logsumexp per output row, then sampled
+    // STREAM_MOE_TENSOR_DUMP: top-4 logits + logsumexp per output row, then sampled
     // token ids (decode). Appended after KV so PREFEXP1 readers stay compatible.
     {
         const uint32_t n_top4 = (uint32_t) export_lse_pos.size();

@@ -81,7 +81,7 @@ index 69d18b223..b22028229 100644
  
              dev_name = ggml_backend_dev_name(dev);
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 129bb6da5..ba78ff550 100644
+index 129bb6da5..39242084b 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -213,8 +213,17 @@ llama_kv_cache::llama_kv_cache(
@@ -107,7 +107,7 @@ index 129bb6da5..ba78ff550 100644
      return layers[ikv].k;
  }
  
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_kv_def.frag"
 +#endif
 +

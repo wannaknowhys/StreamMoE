@@ -33,10 +33,10 @@ ifeq ($(TAG),StreamMoE)
 STREAM_MOE_FEATURES ?= route_b
 STREAM_MOE_DL ?= ON
 else ifeq ($(TAG),StreamMoE_dump)
-STREAM_MOE_FEATURES ?= route_b,prefill_export
+STREAM_MOE_FEATURES ?= route_b,tensor_dump
 STREAM_MOE_DL ?= ON
 else ifeq ($(TAG),upstream_dump)
-STREAM_MOE_FEATURES ?= prefill_export
+STREAM_MOE_FEATURES ?= tensor_dump
 STREAM_MOE_DL ?= OFF
 else
 STREAM_MOE_FEATURES ?= route_b

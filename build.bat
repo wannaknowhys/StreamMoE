@@ -76,44 +76,28 @@ rem   main                  -> alias for StreamMoE (below)
 rem   StreamMoE             -> route_b + vulkan + cuda dynamic backend DLLs
 rem                            (GGML_BACKEND_DL=ON, GGML_CPU_ALL_VARIANTS=ON,
 rem                            NO prefill export - flagship dialogue / serving)
-rem   upstream_dump         -> prefill_export   (prefill export, no vulkan baseline)
-rem   upstream_vulkan_dump  -> prefill_export   (prefill export + vulkan, for Vulkan0 comparison)
-rem   StreamMoE_dump        -> route_b,prefill_export + vulkan + cuda dynamic
+rem   upstream_dump         -> tensor_dump   (prefill export, no vulkan baseline)
+rem   upstream_vulkan_dump  -> tensor_dump   (prefill export + vulkan, for Vulkan0 comparison)
+rem   StreamMoE_dump        -> route_b,tensor_dump + vulkan + cuda dynamic
 rem                            backend DLLs (full StreamMoE export; vs upstream_dump)
 rem   StreamMoE_cuda        -> route_b + vulkan + cuda (dual-backend tag: the
 rem                            CUDA0 device-pool path via async DMA; the P100
 rem                            runs CUDA because TCC hides it from Vulkan)
-rem   StreamMoE_latest      -> StreamMoE_dump + STREAM_MOE_LATEST (in-progress
 rem                            features default ON, NO diagnostics). The build to
 rem                            run when reproducing a feature bug.
-rem   StreamMoE_dump_dbg    -> StreamMoE_latest + STREAM_MOE_TEMP (diagnostic
 rem                            dumps/prints compiled in). Same as latest, only the
 rem                            dbg dump/print differ.
 set STREAM_MOE_FEATURES=
 if "%TAG%"=="main"                 set STREAM_MOE_FEATURES=route_b
 if "%TAG%"=="StreamMoE"            set STREAM_MOE_FEATURES=route_b
-if "%TAG%"=="upstream_dump"        set STREAM_MOE_FEATURES=prefill_export
-if "%TAG%"=="upstream_vulkan_dump" set STREAM_MOE_FEATURES=prefill_export
-if "%TAG%"=="StreamMoE_dump"       set STREAM_MOE_FEATURES=route_b,prefill_export
-if "%TAG%"=="StreamMoE_latest"     set STREAM_MOE_FEATURES=route_b,prefill_export
-if "%TAG%"=="StreamMoE_dump_dbg"   set STREAM_MOE_FEATURES=route_b,prefill_export
+if "%TAG%"=="upstream_dump"        set STREAM_MOE_FEATURES=tensor_dump
+if "%TAG%"=="upstream_vulkan_dump" set STREAM_MOE_FEATURES=tensor_dump
+if "%TAG%"=="StreamMoE_dump"       set STREAM_MOE_FEATURES=route_b,tensor_dump
 if "%TAG%"=="StreamMoE_cuda"       set STREAM_MOE_FEATURES=route_b
 rem ---- in-progress compile-time feature switches --------------------------
-rem   STREAM_MOE_LATEST = the "latest features" macro: in-progress features (e.g.
-rem   compact interval packing) default ON. Set by the StreamMoE_latest and
-rem   StreamMoE_dump_dbg tags. Per AGENTS.md 15 a landed feature is never rolled
 rem   back to green; a failing regression means "the feature is broken", not
 rem   "gate it off". Production StreamMoE_dump stays stable (feature off).
-rem   STREAM_MOE_TEMP = temporary diagnostic code (dumps/prints; see
-rem   PROJECT_STRUCTURE.md §10). All diagnostics are #ifdef STREAM_MOE_TEMP and
-rem   must stay gated; only StreamMoE_dump_dbg compiles them in.
-set STREAM_MOE_LATEST_FLAG=
-if "%TAG%"=="StreamMoE_latest"     set STREAM_MOE_LATEST_FLAG=-DSTREAM_MOE_LATEST
-if "%TAG%"=="StreamMoE_dump_dbg"   set STREAM_MOE_LATEST_FLAG=-DSTREAM_MOE_LATEST
-set STREAM_MOE_TEMP_FLAG=
-if "%TAG%"=="StreamMoE_dump_dbg"   set STREAM_MOE_TEMP_FLAG=-DSTREAM_MOE_TEMP
 rem ---- build type by tag ----
-rem   StreamMoE_latest / StreamMoE_dump_dbg use RelWithDebInfo (clang-cl: /O2 /Ob1
 rem   /Zi + /debug link) = production optimization + MSVC-compatible PDB.
 rem   Timing/numerics stay ~Release (reproducible async/scheduler hangs), and the
 rem   PDB allows a debugger (lldb / VS) to attach and symbolicate. Deliberately NOT
@@ -121,24 +105,18 @@ rem   Debug: /Od would shift async/DIO timing and CMake try_compile would add /R
 rem   (the clang-cl ASan conflict of the `asan` branch); RelWithDebInfo keeps both
 rem   concerns off.
 set STREAM_MOE_BUILD_TYPE=Release
-if "%TAG%"=="StreamMoE_latest"     set STREAM_MOE_BUILD_TYPE=RelWithDebInfo
-if "%TAG%"=="StreamMoE_dump_dbg"   set STREAM_MOE_BUILD_TYPE=RelWithDebInfo
 rem ---- CPU arch + backend by tag ----
 rem   main -> StreamMoE: dynamic multi-DLL build (BUILD_SHARED_LIBS=ON,
 rem         GGML_BACKEND_DL=ON, GGML_NATIVE=OFF, GGML_CPU_ALL_VARIANTS=ON):
 rem         official runtime-dispatched ggml-cpu-*.dll + ggml-vulkan.dll + ggml-cuda.dll.
 rem   upstream_dump: static prefill export, no vulkan (clean upstream baseline).
 rem   upstream_vulkan_dump: static vulkan backend for Vulkan0 comparison.
-rem   StreamMoE_dump: dynamic multi-DLL export build (route_b,prefill_export +
+rem   StreamMoE_dump: dynamic multi-DLL export build (route_b,tensor_dump +
 rem         ggml-cpu-*.dll + ggml-vulkan.dll + ggml-cuda.dll); runs default to CPU
 rem         unless --dense-placement / --moe-expert-pools / -ngl is given.
-rem   StreamMoE_dump_dbg: dynamic multi-DLL diagnostic build (RelWithDebInfo +
-rem         STREAM_MOE_LATEST + STREAM_MOE_TEMP + ggml-cpu-*.dll + ggml-vulkan.dll + ggml-cuda.dll).
-rem   StreamMoE_latest / StreamMoE_cuda: static builds (-march=znver3).
 set STREAM_MOE_DL=OFF
 if "%TAG%"=="StreamMoE"          set STREAM_MOE_DL=ON
 if "%TAG%"=="StreamMoE_dump"     set STREAM_MOE_DL=ON
-if "%TAG%"=="StreamMoE_dump_dbg" set STREAM_MOE_DL=ON
 set STREAM_MOE_SHARED=OFF
 set STREAM_MOE_BACKEND_DL=OFF
 set STREAM_MOE_NATIVE=ON
@@ -155,8 +133,6 @@ if "%STREAM_MOE_DL%"=="ON" set STREAM_MOE_MSVC_RT=MultiThreadedDLL
 set GGML_VULKAN_DEFAULT=OFF
 if "%STREAM_MOE_DL%"=="ON"          set GGML_VULKAN_DEFAULT=ON
 if "%TAG%"=="upstream_vulkan_dump" set GGML_VULKAN_DEFAULT=ON
-if "%TAG%"=="StreamMoE_latest"     set GGML_VULKAN_DEFAULT=ON
-if "%TAG%"=="StreamMoE_dump_dbg"   set GGML_VULKAN_DEFAULT=ON
 if "%TAG%"=="StreamMoE_cuda"       set GGML_VULKAN_DEFAULT=ON
 rem env GGML_VULKAN=OFF still overrides (e.g. to rebuild a CPU-only StreamMoE_dump
 rem for an IDENTICAL baseline regression - see baseline_regression/README.md).
@@ -212,7 +188,6 @@ if exist "%LLAMA_BUILD%\CMakeCache.txt" (
     -DLLAMA_CURL=OFF -DGGML_CCACHE=OFF -DGGML_OPENMP=ON -DGGML_NATIVE=%STREAM_MOE_NATIVE% -DGGML_CPU_ALL_VARIANTS=%STREAM_MOE_CPU_VARIANTS% ^
     -DGGML_VULKAN=%GGML_VULKAN% -DGGML_CUDA=%GGML_CUDA% -DGGML_HIP=%GGML_HIP% ^
     -DGGML_METAL=%GGML_METAL% -DGGML_SYCL=%GGML_SYCL% ^
-    -DCMAKE_C_FLAGS="-Wno-cast-qual %STREAM_MOE_CPU_FLAGS%" -DCMAKE_CXX_FLAGS="-Wno-cast-qual /EHsc %STREAM_MOE_CPU_FLAGS% %STREAM_MOE_LATEST_FLAG% %STREAM_MOE_TEMP_FLAG%" ^
     -DSTREAM_MOE_FEATURES="%STREAM_MOE_FEATURES%" ^
     -DOpenMP_C_FLAGS=-Xclang;-fopenmp -DOpenMP_CXX_FLAGS=-Xclang;-fopenmp ^
     -DOpenMP_C_LIB_NAMES=libomp -DOpenMP_CXX_LIB_NAMES=libomp ^
@@ -433,7 +408,6 @@ if not exist "!CUDA_HOST_COMPILER!" (
 )
 if "%CUDA_ARCHS%"=="" (
     set "STREAM_MOE_PORTABLE_CUDA=OFF"
-    if /i "%STREAM_MOE_DL%"=="ON" if /i not "%TAG%"=="StreamMoE_dump_dbg" set "STREAM_MOE_PORTABLE_CUDA=ON"
     if /i "!STREAM_MOE_PORTABLE_CUDA!"=="ON" (
         set "CUDA_ARCHS=50-virtual;60-real;61-virtual;70-virtual;75-virtual;80-virtual;86-real;89-real;90-virtual"
         echo !CUDA_TOOLKIT_ROOT! | findstr /R /C:"v12\.8" /C:"v12\.9" >nul && set "CUDA_ARCHS=!CUDA_ARCHS!;120a-real"
@@ -463,10 +437,6 @@ echo   llamalibs StreamMoE      - flagship: route-B + vulkan, NO prefill export
 echo                             (build\StreamMoE; llama-cli dialogue / serving)
 echo   llamalibs upstream_dump  - prefill-only export (build\upstream_dump)
 echo   llamalibs StreamMoE_dump - route-B + prefill export (build\StreamMoE_dump)
-echo   llamalibs StreamMoE_latest - latest features ON, no diagnostics
-echo                                (build\StreamMoE_latest)
-echo   llamalibs StreamMoE_dump_dbg - latest features + STREAM_MOE_TEMP diagnostic
-echo                                code (build\StreamMoE_dump_dbg; debug only)
 echo   llamalibs StreamMoE_cuda     - route-B + vulkan + cuda dual-backend tag
 echo                                (build\StreamMoE_cuda; CUDA0 device pool via async DMA)
 echo   build.bat convert        - build C++ converter (build^<tag^>\bin\stream_moe_convert.exe)

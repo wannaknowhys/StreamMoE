@@ -1,12 +1,12 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 2321b6fb7..730327ef8 100644
+index 2321b6fb7..edfc48c64 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -2,6 +2,25 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit
  project("llama.cpp" C CXX)
  include(CheckIncludeFileCXX)
  
-+# StreamMoE features. The dispatcher sets -DSTREAM_MOE_FEATURES=route_b[,prefill_export]
++# StreamMoE features. The dispatcher sets -DSTREAM_MOE_FEATURES=route_b[,tensor_dump]
 +# (feature macros are NOT passed via CMAKE_CXX_FLAGS). Applied to the whole build so
 +# any file/target that later grows #ifdef STREAM_MOE_* code is never silently skipped.
 +# Feature frags live in the parent repo (patches/<phase>/...) and are reachable through
@@ -15,13 +15,13 @@ index 2321b6fb7..730327ef8 100644
 +    if(STREAM_MOE_FEATURES MATCHES "route_b")
 +        add_compile_definitions(STREAM_MOE_ROUTE_B)
 +    endif()
-+    if(STREAM_MOE_FEATURES MATCHES "prefill_export")
-+        add_compile_definitions(STREAM_MOE_PREFILL_EXPORT)
++    if(STREAM_MOE_FEATURES MATCHES "tensor_dump" OR STREAM_MOE_FEATURES MATCHES "prefill_export")
++        add_compile_definitions(STREAM_MOE_TENSOR_DUMP)
 +    endif()
 +    include_directories(
 +        ${CMAKE_CURRENT_SOURCE_DIR}/../../patches/route-b/common
-+        ${CMAKE_CURRENT_SOURCE_DIR}/../../patches/prefill-export/common
-+        ${CMAKE_CURRENT_SOURCE_DIR}/../../patches/prefill-export/include)
++        ${CMAKE_CURRENT_SOURCE_DIR}/../../patches/tensor-dump/common
++        ${CMAKE_CURRENT_SOURCE_DIR}/../../patches/tensor-dump/include)
 +endif()
 +
 +
@@ -29,7 +29,7 @@ index 2321b6fb7..730327ef8 100644
  set(LLAMA_VERSION_MAJOR 1)
  set(LLAMA_VERSION_MINOR 2)
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 15c6fd6d9..14a636b0d 100644
+index 15c6fd6d9..da67e1e89 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -810,6 +810,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
@@ -67,7 +67,7 @@ index 15c6fd6d9..14a636b0d 100644
                                     string_format("error: unknown value for --flash-attn: '%s'\n", value.c_str()));
                             }
                         }).set_env("LLAMA_ARG_FLASH_ATTN"));
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_args.frag"
 +#endif
 +#ifdef STREAM_MOE_ROUTE_B
@@ -77,7 +77,7 @@ index 15c6fd6d9..14a636b0d 100644
          {"-p", "--prompt"}, "PROMPT",
          "prompt to start generation with; for system message, use -sys",
 diff --git a/common/common.cpp b/common/common.cpp
-index 7fd7cb119..51f0f4953 100644
+index 7fd7cb119..45443987d 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -13,7 +13,9 @@
@@ -105,7 +105,7 @@ index 7fd7cb119..51f0f4953 100644
      cparams.flash_attn_type   = params.flash_attn_type;
      cparams.cb_eval           = params.cb_eval;
      cparams.cb_eval_user_data = params.cb_eval_user_data;
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_ctx.frag"
 +#endif
 +#ifdef STREAM_MOE_ROUTE_B
@@ -115,7 +115,7 @@ index 7fd7cb119..51f0f4953 100644
      cparams.no_perf           = params.no_perf;
      cparams.op_offload        = !params.no_op_offload;
 diff --git a/common/common.h b/common/common.h
-index 57c1e6f95..890cacc65 100644
+index 57c1e6f95..de0ea45bb 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -306,7 +306,11 @@ struct common_params_sampling {
@@ -134,7 +134,7 @@ index 57c1e6f95..890cacc65 100644
  struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
  
  struct common_params {
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_common_params.frag"
 +#endif
      int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
@@ -384,14 +384,14 @@ index 16413d33a..cf12f3be6 100644
  }
  
 diff --git a/include/llama.h b/include/llama.h
-index a827f525c..e16e47e13 100644
+index a827f525c..0b8d3791b 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -12,6 +12,10 @@
  #include <stdio.h>
  #include <stdbool.h>
  
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_llama_includes.frag"
 +#endif
 +
@@ -413,7 +413,7 @@ index a827f525c..e16e47e13 100644
          ggml_backend_sched_eval_callback cb_eval;
          void * cb_eval_user_data;
  
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_llama_params.frag"
 +#endif
 +
@@ -424,7 +424,7 @@ index a827f525c..e16e47e13 100644
  
      // Frees all allocated memory
      LLAMA_API void llama_free(struct llama_context * ctx);
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_llama_apis.frag"
 +#endif
  
@@ -460,12 +460,12 @@ index 1638cd8db..ed1f2dad3 100644
 +# StreamMoE route-B engine sources live in the parent repo (no-op when building standalone without it).
 +include(${CMAKE_CURRENT_SOURCE_DIR}/../../../src/cmake/stmoe_routeb_sources.cmake OPTIONAL)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index e8300fe6f..5caaea135 100644
+index e8300fe6f..cebea9be8 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,4 +1,7 @@
  #include "llama-context.h"
-+#if defined(STREAM_MOE_PREFILL_EXPORT) || defined(STREAM_MOE_ROUTE_B)
++#if defined(STREAM_MOE_TENSOR_DUMP) || defined(STREAM_MOE_ROUTE_B)
 +#include "stmoe_prefill_lctx_top_includes.frag"
 +#endif
  
@@ -485,7 +485,7 @@ index e8300fe6f..5caaea135 100644
      cparams.yarn_beta_fast          = params.yarn_beta_fast   >= 0.0f ? params.yarn_beta_fast   : hparams.yarn_beta_fast;
      cparams.yarn_beta_slow          = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
      cparams.embeddings              = params.embeddings;
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_ctor_embd.frag"
 +#else
      cparams.embeddings_nextn        = false;
@@ -497,7 +497,7 @@ index e8300fe6f..5caaea135 100644
      cparams.cb_eval           = params.cb_eval;
      cparams.cb_eval_user_data = params.cb_eval_user_data;
  
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_ctor_cb.frag"
 +#endif
 +
@@ -508,7 +508,7 @@ index e8300fe6f..5caaea135 100644
      // the MoE cache reads its counters from the devices
      moe_cache.reset();
  
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_dtor.frag"
 +#endif
 +
@@ -667,7 +667,7 @@ index e8300fe6f..5caaea135 100644
              return nullptr;
          }
  
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_process.frag"
 +#endif
 +
@@ -706,12 +706,12 @@ index e8300fe6f..5caaea135 100644
      return false; // all sequences use backend sampling
  }
  
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_export_body.frag"
 +#endif
 +
  int llama_context::decode(const llama_batch_ext & batch_inp) {
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_decode_head.frag"
 +#endif
 +
@@ -742,7 +742,7 @@ index e8300fe6f..5caaea135 100644
          // [TAG_EXTRACT_TARGET_EMBEDDINGS]
          bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
  
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_decode_tail.frag"
 +#endif
 +
@@ -839,7 +839,7 @@ index e8300fe6f..5caaea135 100644
          /*.yarn_orig_ctx               =*/ 0,
          /*.cb_eval                     =*/ nullptr,
          /*.cb_eval_user_data           =*/ nullptr,
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_default_params.frag"
 +#endif
          /*.type_k                      =*/ GGML_TYPE_F16,
@@ -849,45 +849,25 @@ index e8300fe6f..5caaea135 100644
  llama_context * llama_init_from_model(
                   llama_model * model,
          llama_context_params   params) {
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_init_timer.frag"
 +#endif
      if (!model) {
          LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
          return nullptr;
-@@ -5525,6 +5700,30 @@ int llama_context::decode(const llama_batch & batch_inp) {
+@@ -5525,6 +5700,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
      return decode(*compat.batch_ext);
  }
  
 +#ifdef STREAM_MOE_ROUTE_B
-+void llama_context::ple_prefetch_tokens(const llama_token * tokens, int32_t n_tokens, int32_t n_past, bool only_if_idle) {
-+    if (!model.per_layer_tok_embd || !tokens || n_tokens <= 0 || n_past >= n_tokens) {
-+        return;
-+    }
-+    const int32_t n_ub = (int32_t) std::max<uint32_t>(1u, cparams.n_ubatch);
-+    std::vector<int32_t> ids;
-+    std::vector<size_t>  wave_counts;
-+    if (model.ple_compute_row_ids(tokens, n_tokens, n_past, n_ub, ids, wave_counts)) {
-+        stream_moe::stream_moe_prefetch_ple_prompt_waves(
-+                model.per_layer_tok_embd, ids.data(), wave_counts.data(), wave_counts.size(), only_if_idle);
-+    }
-+}
-+
-+void llama_ple_prefetch_tokens(
-+        llama_context     * ctx,
-+        const llama_token * tokens,
-+        int32_t             n_tokens,
-+        int32_t             n_past) {
-+    if (!ctx) return;
-+    ctx->ple_prefetch_tokens(tokens, n_tokens, n_past, /*only_if_idle=*/false);
-+}
++#include "stmoe_routeb_lctx_ple_prefetch.frag"
 +#endif
 +
  ///
  
  int32_t llama_encode(
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 3a6bb23ae..8f699e96e 100644
+index 3a6bb23ae..18183b22f 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -170,6 +170,9 @@ struct llama_context {
@@ -930,106 +910,42 @@ index 3a6bb23ae..8f699e96e 100644
      llm_graph_result_ptr gf_res_reserve;
  
      llm_graph_result * gf_res_prev_active = nullptr;
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_lctx_fields.frag"
 +#endif
  
      // host buffer for the model output (logits and embeddings)
      ggml_backend_buffer_ptr buf_output;
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index bf14ad6f2..5c87b7750 100644
+index bf14ad6f2..45c62b8bf 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -168,6 +168,9 @@ public:
  
      std::vector<uint32_t> get_layer_ids() const;
      ggml_tensor * get_k_storage(int32_t il) const;
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_kv_decl.frag"
 +#endif
  
      const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
  
 diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
-index fcfc24f5d..78dc264c9 100644
+index fcfc24f5d..11558fdea 100644
 --- a/src/models/deepseek41.cpp
 +++ b/src/models/deepseek41.cpp
-@@ -279,6 +279,74 @@ void llama_model_deepseek41::engram_hash(int e, const llama_ubatch & ubatch, con
+@@ -279,6 +279,10 @@ void llama_model_deepseek41::engram_hash(int e, const llama_ubatch & ubatch, con
      }
  }
  
 +#ifdef STREAM_MOE_ROUTE_B
-+bool llama_model_deepseek41::ple_compute_row_ids(
-+        const llama_token * tokens,
-+        int32_t             n_tokens,
-+        int32_t             n_past,
-+        int32_t             n_ubatch,
-+        std::vector<int32_t> & out_ids,
-+        std::vector<size_t>  & out_wave_counts) const {
-+    if (!per_layer_tok_embd || hparams.ple_n_heads == 0 || !tokens || n_ubatch <= 0 || engram_token_map.empty()) {
-+        return false;
-+    }
-+    if (n_past < 0) n_past = 0;
-+    if (n_past >= n_tokens) return false;
-+
-+    int n_engram = 0;
-+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
-+        if (hparams.is_ple(il)) ++n_engram;
-+    }
-+    if (n_engram == 0) return false;
-+
-+    const int64_t n_gram = hparams.ple_ngram_size;
-+    const int64_t n_head = hparams.ple_heads_per_ngram;
-+    const int64_t n_cols = hparams.ple_n_heads;
-+    const int64_t pad    = engram_token_map[hparams.engram_pad_id];
-+    const int32_t n_eval = n_tokens - n_past;
-+
-+    const auto cid = [&](llama_token t) -> int64_t {
-+        return t < 0 || t >= (llama_token) engram_token_map.size() ? DSV41_ENGRAM_DEAD : engram_token_map[t];
-+    };
-+
-+    out_ids.clear();
-+    out_ids.reserve((size_t) n_eval * (size_t) n_cols * (size_t) n_engram);
-+    out_wave_counts.clear();
-+    out_wave_counts.reserve((((size_t) n_eval + (size_t) n_ubatch - 1) / (size_t) n_ubatch) * (size_t) n_engram);
-+
-+    std::vector<uint64_t> toks(n_gram);
-+    for (int32_t u0 = n_past; u0 < n_tokens; u0 += n_ubatch) {
-+        const int32_t u1 = std::min(u0 + n_ubatch, n_tokens);
-+        for (int e = 0; e < n_engram; ++e) {
-+            const uint64_t * mult   = hparams.ple_layer_multipliers.data() + (size_t) e * n_gram;
-+            const uint32_t * primes = hparams.ple_head_vocab_sizes.data()  + (size_t) e * n_cols;
-+            const uint32_t * offs   = hparams.ple_head_offsets.data()      + (size_t) e * n_cols;
-+            const size_t wave_start = out_ids.size();
-+            for (int32_t p = u0; p < u1; ++p) {
-+                int64_t c = (tokens[p] == LLAMA_TOKEN_NULL) ? DSV41_ENGRAM_DEAD : cid(tokens[p]);
-+                bool blocked = (c == DSV41_ENGRAM_DEAD);
-+                toks[0] = blocked ? pad : c;
-+                for (int64_t s = 1; s < n_gram; ++s) {
-+                    c = (p - s < 0) ? DSV41_ENGRAM_DEAD : cid(tokens[p - s]);
-+                    blocked = blocked || (c == DSV41_ENGRAM_DEAD);
-+                    toks[s] = blocked ? pad : c;
-+                }
-+                uint64_t rolling = toks[0] * mult[0];
-+                for (int64_t o = 1; o < n_gram; ++o) {
-+                    rolling ^= toks[o] * mult[o];
-+                    for (int64_t h = 0; h < n_head; ++h) {
-+                        const int64_t col = (o - 1) * n_head + h;
-+                        out_ids.push_back((int32_t) (rolling % primes[col] + offs[col]));
-+                    }
-+                }
-+            }
-+            out_wave_counts.push_back(out_ids.size() - wave_start);
-+        }
-+    }
-+    return !out_wave_counts.empty();
-+}
++#include "stmoe_routeb_ple_deepseek41.frag"
 +#endif
 +
  static std::vector<uint8_t> pruning_helper(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context * mctx, int64_t keep_window) {
      const auto & output_pos = mctx->get_output_pos();
      if (!output_pos.empty()) {
-@@ -1011,7 +1079,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
+@@ -1011,7 +1015,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
          ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
          rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
          cb(rows, "engram_rows", il);
@@ -1040,55 +956,28 @@ index fcfc24f5d..78dc264c9 100644
      }
      ggml_tensor * engram_keep = nullptr;
 diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
-index 6692e6eec..60adf3a0d 100644
+index 6692e6eec..0e3d8c3fc 100644
 --- a/src/models/gemma4.cpp
 +++ b/src/models/gemma4.cpp
-@@ -441,7 +441,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+@@ -441,7 +441,11 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
          }
          cur = build_norm(cur,
                  model.layers[il].ffn_post_norm, nullptr,
--                LLM_NORM_RMS, -1);
++#ifdef STREAM_MOE_ROUTE_B
 +                LLM_NORM_RMS, il);
++#else
+                 LLM_NORM_RMS, -1);
++#endif
          cb(cur, "ffn_post_norm", il);
  
          // residual connection
-@@ -700,3 +700,37 @@ int64_t llm_graph_input_gemma4_prune::max_outputs_per_slice(const llama_ubatch &
+@@ -700,3 +704,7 @@ int64_t llm_graph_input_gemma4_prune::max_outputs_per_slice(const llama_ubatch &
      }
      return res;
  }
 +
 +#ifdef STREAM_MOE_ROUTE_B
-+bool llama_model_gemma4::ple_compute_row_ids(
-+        const llama_token * tokens,
-+        int32_t             n_tokens,
-+        int32_t             n_past,
-+        int32_t             n_ubatch,
-+        std::vector<int32_t> & out_ids,
-+        std::vector<size_t>  & out_wave_counts) const {
-+    if (!per_layer_tok_embd || !tokens || n_ubatch <= 0) {
-+        return false;
-+    }
-+    if (n_past < 0) n_past = 0;
-+    if (n_past >= n_tokens) return false;
-+
-+    const int32_t n_eval = n_tokens - n_past;
-+    const int64_t n_rows = per_layer_tok_embd->ne[1];
-+    out_ids.clear();
-+    out_ids.reserve((size_t) n_eval);
-+    out_wave_counts.clear();
-+    out_wave_counts.reserve(((size_t) n_eval + (size_t) n_ubatch - 1) / (size_t) n_ubatch);
-+
-+    for (int32_t u0 = n_past; u0 < n_tokens; u0 += n_ubatch) {
-+        const int32_t u1 = std::min(u0 + n_ubatch, n_tokens);
-+        const size_t wave_start = out_ids.size();
-+        for (int32_t p = u0; p < u1; ++p) {
-+            const llama_token t = tokens[p];
-+            out_ids.push_back((t >= 0 && t < n_rows) ? (int32_t) t : 0);
-+        }
-+        out_wave_counts.push_back(out_ids.size() - wave_start);
-+    }
-+    return !out_wave_counts.empty();
-+}
++#include "stmoe_routeb_ple_gemma4.frag"
 +#endif
 diff --git a/src/models/models.h b/src/models/models.h
 index b1468afb2..6b53d676a 100644
@@ -1129,7 +1018,7 @@ index b1468afb2..6b53d676a 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index f485d91a0..016690d27 100644
+index f485d91a0..8eacf7445 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -522,8 +522,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
@@ -1143,66 +1032,12 @@ index f485d91a0..016690d27 100644
      }
  
      ggml_tensor * inpL = build_inp_embd(model.tok_embd);
-@@ -1718,6 +1720,64 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1718,6 +1720,10 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
      ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
  }
  
 +#ifdef STREAM_MOE_ROUTE_B
-+bool llama_model_qwen4exp::ple_compute_row_ids(
-+        const llama_token * tokens,
-+        int32_t             n_tokens,
-+        int32_t             n_past,
-+        int32_t             n_ubatch,
-+        std::vector<int32_t> & out_ids,
-+        std::vector<size_t>  & out_wave_counts) const {
-+    if (!per_layer_tok_embd || hparams.ple_n_heads == 0 || !tokens || n_ubatch <= 0) {
-+        return false;
-+    }
-+    if (n_past < 0) n_past = 0;
-+    if (n_past >= n_tokens) return false;
-+
-+    const llama_token img_tok = hparams.ple_image_token_id != 0
-+        ? (llama_token) hparams.ple_image_token_id
-+        : (llama_token) hparams.ple_eos_token_id;
-+    const int64_t n_gram   = hparams.ple_ngram_size;
-+    const int64_t n_heads  = hparams.ple_n_heads;
-+    const int64_t per_gram = hparams.ple_heads_per_ngram;
-+    const int64_t eos      = hparams.ple_eos_token_id;
-+    const int32_t n_eval   = n_tokens - n_past;
-+
-+    out_ids.clear();
-+    out_ids.reserve((size_t) n_eval * (size_t) n_heads);
-+    out_wave_counts.clear();
-+    out_wave_counts.reserve(((size_t) n_eval + (size_t) n_ubatch - 1) / (size_t) n_ubatch);
-+
-+    int64_t ctx[LLAMA_MAX_PLE_NGRAM];
-+    for (int32_t u0 = n_past; u0 < n_tokens; u0 += n_ubatch) {
-+        const int32_t u1 = std::min(u0 + n_ubatch, n_tokens);
-+        const size_t wave_start = out_ids.size();
-+        for (int32_t p = u0; p < u1; ++p) {
-+            ctx[0] = (tokens[p] == LLAMA_TOKEN_NULL) ? img_tok : tokens[p];
-+            bool cut = false;
-+            for (int64_t s = 1; s < n_gram; ++s) {
-+                const llama_token t = (cut || p - s < 0) ? LLAMA_TOKEN_NULL : tokens[p - s];
-+                cut = cut || t < 0 || t == eos;
-+                ctx[s] = cut ? eos : t;
-+            }
-+            for (int64_t n = 2; n <= n_gram; ++n) {
-+                uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-+                for (int64_t j = 1; j < n; ++j) {
-+                    mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-+                }
-+                const int64_t base = (n - 2) * per_gram;
-+                for (int64_t g = 0; g < per_gram; ++g) {
-+                    const int64_t h_i = base + g;
-+                    out_ids.push_back((int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]));
-+                }
-+            }
-+        }
-+        out_wave_counts.push_back(out_ids.size() - wave_start);
-+    }
-+    return !out_wave_counts.empty();
-+}
++#include "stmoe_routeb_ple_qwen4exp.frag"
 +#endif
 +
  // Read a conv history out of its own recurrent row and write the new tail back.
@@ -1237,7 +1072,7 @@ index 3fc319a7d..eac7bf678 100644
      // these are absolute timestamps (in us)
      // note: must be signed - they are subtracted before the later ones are set
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7907794b1..4c145235c 100644
+index 7907794b1..0daefcd31 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -24,6 +24,9 @@
@@ -1276,7 +1111,7 @@ index 7907794b1..4c145235c 100644
          params_base.n_outputs_max = output_limits.total;
          params_base.n_outputs_max_per_seq = output_limits.per_seq;
  
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_server_nout.frag"
 +#endif
          const bool has_mmproj = !params.mmproj.path.empty();
@@ -1313,14 +1148,14 @@ index 7907794b1..4c145235c 100644
              // add accepted tokens to the prompt
              slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index 2c112c2e0..bda7c7d0c 100644
+index 2c112c2e0..f83753f0b 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
 @@ -210,6 +210,9 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
      ctx_http.post("/chat/completions",         ex_wrapper(routes.post_chat_completions));
      ctx_http.post("/v1/chat/completions",      ex_wrapper(routes.post_chat_completions));
      ctx_http.post("/v1/chat/completions/control", ex_wrapper(routes.post_control));
-+#if defined(STREAM_MOE_PREFILL_EXPORT) || defined(STREAM_MOE_ROUTE_B)
++#if defined(STREAM_MOE_TENSOR_DUMP) || defined(STREAM_MOE_ROUTE_B)
 +#include "stmoe_prefill_server_shutdown.frag"
 +#endif
      ctx_http.post("/v1/responses",             ex_wrapper(routes.post_responses_oai));
@@ -1330,12 +1165,12 @@ index 2c112c2e0..bda7c7d0c 100644
  // instance
  //
  
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_server_body.frag"
 +#endif
 +
  static int server_run_instance(common_params & params, server_role & role, common_models_handler & models_handler, const server_run_opts & opts) {
-+#ifdef STREAM_MOE_PREFILL_EXPORT
++#ifdef STREAM_MOE_TENSOR_DUMP
 +#include "stmoe_prefill_server_entry.frag"
 +#endif
 +

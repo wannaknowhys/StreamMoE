@@ -19,7 +19,7 @@
 
 - **Upstream Anchor**: Root `CMakeLists.txt` (`STREAM_MOE_FEATURES`), `src/CMakeLists.txt` (`stmoe_routeb_sources.cmake OPTIONAL`), `ggml/src/ggml-cpu/CMakeLists.txt` (Clang `-mavxvnni`).
 - **StreamMoE Invariant**:
-  1. `-DSTREAM_MOE_FEATURES=route_b[,prefill_export]` defines `STREAM_MOE_ROUTE_B` / `STREAM_MOE_PREFILL_EXPORT` globally via `add_compile_definitions` and adds `patches/route-b/common`, `patches/prefill-export/common`, `patches/prefill-export/include` to global include directories.
+  1. `-DSTREAM_MOE_FEATURES=route_b[,tensor_dump]` defines `STREAM_MOE_ROUTE_B` / `STREAM_MOE_TENSOR_DUMP` globally via `add_compile_definitions` and adds `patches/route-b/common`, `patches/tensor-dump/common`, `patches/tensor-dump/include` to global include directories.
   2. When `STREAM_MOE_FEATURES` is empty, the build is equivalent to pure upstream `llama.cpp`.
   3. Parent-repo engine sources (`src/cmake/stmoe_routeb_sources.cmake`) compile directly into the `llama` target so Windows DLL builds (`BUILD_SHARED_LIBS=ON`, `GGML_BACKEND_DL=ON`) have no circular link dependencies.
   4. Clang CPU multi-variant builds (`GGML_CPU_ALL_VARIANTS=ON`) receive `-mavxvnni` for `GGML_AVX_VNNI`.
@@ -39,6 +39,6 @@
 - **StreamMoE Invariant**:
   - `src/tsc_timer.h` provides zero-overhead-when-disabled `sm_tmr::timer` gated by `STREAM_MOE_TMR`.
   - `tools/server/server-common.*` exposes `n_call_accept` and `draft_hits` JSON fields.
-  - `tools/server/server.cpp` wires `prefill_export` prefill-only mode and clean shutdown.
+  - `tools/server/server.cpp` wires `tensor_dump` prefill-only mode and clean shutdown.
 - **Breakage Mode on Upstream Change**: Refactors to `llama_model_init_from_user` or `server_task_result` JSON serialization break compilation or drop timing fields.
 - **Verification**: Build `llama-server` and run smoke request with `STREAM_MOE_TMR=1`.

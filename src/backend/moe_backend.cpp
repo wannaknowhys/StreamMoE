@@ -282,7 +282,7 @@ ggml_backend_t moe_dev_init_backend(ggml_backend_dev_t dev, const char*) {
             LOG_ERROR("stream_moe: scratch arena alloc failed");
             return GGML_STATUS_FAILED;
         }
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
         if (std::getenv("STREAM_MOE_TMP_DUMP")) {
             const size_t est = estimate_scratch(nodes.data(), static_cast<int>(nodes.size()));
             std::fprintf(stderr, "[tmp] graph_compute: n_nodes=%d est=%zuMB arena=%zuMB\n",

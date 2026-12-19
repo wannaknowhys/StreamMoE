@@ -12,7 +12,7 @@ When rebasing `third_party/llama.cpp` onto a newer upstream commit, most severe 
 - [gpu-dma-and-ext.md](gpu-dma-and-ext.md) — CUDA & Vulkan `stmoe_backend_ext` C ABI, async DMA, host-mapped memory, command buffer / CUDA Graph assumptions, and Vulkan softmax shader fixes.
 - [context-and-speculative.md](context-and-speculative.md) — `llama_context` lifecycle/graph hooks, speculative/DSpark draft isolation, compute buffer sharing boundaries, and server slot statistics.
 - [loader-and-ple.md](loader-and-ple.md) — Model loader Route-B ownership, mmap suppression for MoE, virtual `STREAMMOE_PLE` / Engram lazy tensor interception, and wave prefetching.
-- [build-and-tooling.md](build-and-tooling.md) — CMake feature macro propagation, parent-repo engine compilation, CLI/preset tracking, `tsc_timer`, and `prefill_export` server wiring.
+- [build-and-tooling.md](build-and-tooling.md) — CMake feature macro propagation, parent-repo engine compilation, CLI/preset tracking, `tsc_timer`, and `tensor_dump` server wiring.
 
 ## Tooling
 

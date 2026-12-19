@@ -667,7 +667,7 @@ private:
     // Minimum (shard_idx, file_read_start) across an expert's read plan for DIO elevator sorting.
     std::pair<uint32_t, uint64_t> expert_disk_key(uint32_t layer, uint32_t expert) const;
 
-    // ---- exit-time leak check (STREAM_MOE_TEMP / dbg tag only) ----
+    // ---- exit-time leak check (STREAM_MOE_TENSOR_DUMP / dbg tag only) ----
     // Called from ~expert_scheduler (after stop(), before pool free) to audit
     // every slot's refcount + state. Any slot with refcount > 0 or an abnormal
     // leftover state (EVICTING / IO_INFLIGHT / FAILED) is printed to stdout as

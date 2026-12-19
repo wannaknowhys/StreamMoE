@@ -35,6 +35,6 @@
 ### 4. Prefill Export KV Storage Accessor
 
 - **Upstream Anchor**: `stmoe_prefill_kv_decl.frag` / `stmoe_prefill_kv_def.frag` in `src/llama-kv-cache.h` / `.cpp`.
-- **StreamMoE Invariant**: `STREAM_MOE_PREFILL_EXPORT` exposes read-only `get_v_storage` accessors without altering standard KV cache layout.
+- **StreamMoE Invariant**: `STREAM_MOE_TENSOR_DUMP` exposes read-only `get_v_storage` accessors without altering standard KV cache layout.
 - **Breakage Mode on Upstream Change**: Renaming internal KV layer vectors (`v_l`) breaks `StreamMoE_dump` compilation.
 - **Verification**: Build `StreamMoE_dump` target and run `scripts/verify_prefill.bat`.

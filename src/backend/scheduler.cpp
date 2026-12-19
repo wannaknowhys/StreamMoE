@@ -10,11 +10,11 @@
 #include <cstdlib>
 
 // Per-expert / per-event diagnostics (move, load, alloc, evict, pin ticks) are
-// temporary debug output: compiled only under STREAM_MOE_TEMP (the
+// temporary debug output: compiled only under STREAM_MOE_TENSOR_DUMP (the
 // StreamMoE_dump_dbg tag). Without the macro the argument expression is not
 // even evaluated (no ostringstream cost). ring-full (:691) intentionally stays
 // a plain LOG_DEBUG - it is a real retry traceback worth having in any build.
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
 #define SCHED_DIAG(msg) LOG_DEBUG(msg)
 #else
 #define SCHED_DIAG(msg) do { } while (0)
@@ -23,7 +23,7 @@
 namespace stream_moe {
 
 expert_scheduler::~expert_scheduler() {
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
     // Quiesce before the exit audit: a prefetch DIO load or a cross-pool move
     // may still be in flight. Sleep FIRST (still registered - the worker thread
     // keeps draining this pool's completions + moves, settling them to READY +
@@ -38,7 +38,7 @@ expert_scheduler::~expert_scheduler() {
         std::fclose(ids_dump_fp_);
         ids_dump_fp_ = nullptr;
     }
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
     // Exit-time slot leak audit: after stop() the scheduler thread is gone and
     // llama contexts (which hold the exec pins) are already destroyed, so every
     // slot refcount should be 0. Any residual pin or abnormal leftover state is
@@ -477,7 +477,7 @@ bool expert_scheduler::submit_move(uint32_t layer, uint32_t expert,
         }
         t.cols.push_back(cp);
     }
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
     if (std::getenv("STREAM_MOE_TMP_CHAIN_DEBUG"))
         std::fprintf(stderr, "[move] L%u E%u pool %u->%u bytes=%zu\n", layer, expert, src_pool, dst_pool,
                      (size_t) ssp->cols.size() * (ssp->cols.empty() ? 0 : ssp->cols[0].stride));
@@ -1261,7 +1261,7 @@ int32_t expert_scheduler::alloc_or_evict(uint32_t layer, uint32_t expert, uint32
                   << " NO evictable victim (all pinned/fresh)");
         return -1; // all slots pinned/in-flight
     }
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
     if (std::getenv("STREAM_MOE_TMP_CHAIN_DEBUG"))
         std::fprintf(stderr, "[evict] need L%u E%u pool%u victim L%u E%u\n", layer, expert, pool, v_layer, v_expert);
 #endif
@@ -3434,7 +3434,7 @@ int32_t expert_scheduler::pin_layer(uint32_t layer, const uint64_t* needed, batc
         return static_cast<int32_t>(want);
     }
 
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
     if (std::getenv("STREAM_MOE_TMP_CHAIN_DEBUG"))
         std::fprintf(stderr, "[pin] L%u want=%u hit=%u miss=%u\n", layer, want, n_hit, n_missing);
 #endif

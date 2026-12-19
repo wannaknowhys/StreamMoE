@@ -21,7 +21,7 @@
     uint32_t                export_token_seq = 0; // global token seq across decode calls (all computed tokens, incl. speculative candidates)
     void export_expert_history_final();
 
-    // STREAM_MOE_TEMP: graph-eval-callback export. When LLM_EXPORT_DIR is set,
+    // STREAM_MOE_TENSOR_DUMP: graph-eval-callback export. When LLM_EXPORT_DIR is set,
     // cparams.cb_eval is replaced by moe_export_eval_cb (original kept) which
     // captures per-token top-4 logits + logsumexp, embd/hidden, and routing ids
     // at the moment each node finishes computing (no post-decode pull).

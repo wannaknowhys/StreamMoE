@@ -332,7 +332,7 @@ struct route_b_chain_state_t {
     bool relays_index_dirty = true;
     std::vector<ggml_tensor*> relay_views;
     ggml_context * relay_ctx = nullptr;
-#if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
+#if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_TENSOR_DUMP)
     std::vector<const ggml_tensor*> export_retained;
 #endif
     std::map<int, moe_layer_exec_t> layer_exec;
@@ -475,7 +475,7 @@ void build_layer_plans(const std::vector<uint8_t> * in_closure_nodes = nullptr) 
             if (down[i]) plan.tail.push_back(lns[i]);
             else         plan.head.push_back(lns[i]);
         }
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
         if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG")) {
             size_t outside = 0;
             for (const auto * cn : (ex ? ex->compute : std::vector<ggml_tensor*>{})) {
@@ -717,6 +717,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         }
     }
 
+#ifdef STREAM_MOE_TENSOR_DUMP
     if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG")) {
         size_t c1_b = 0, cN_b = 0, c1_max = 0;
         int c1_n = 0, cN_n = 0;
@@ -737,6 +738,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                         nd->name ? nd->name : "?", tl_nlayer[sid], tl_max_cons[sid], ggml_nbytes(nd));
         }
     }
+#endif
 
     // ---- carry split: cross-1 (double-buffered pipeline) + cross-N (retained)
     std::vector<int> c1_ids, cN_ids;
@@ -747,7 +749,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         if (tl_max_cons[sid] - tl_nlayer[sid] <= 1) c1_ids.push_back(sid);
         else                                        cN_ids.push_back(sid);
     }
-#if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
+#if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_TENSOR_DUMP)
     for (const ggml_tensor * t : g_export_retained) {
         const int * idp = node_idx.find_ptr(t);
         if (!idp || tl_nlayer[*idp] < 0) continue;
@@ -1031,9 +1033,13 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         tl_last_val.assign(N, 0);
         tl_last_ep.assign(N, 0);
     }
+#ifdef STREAM_MOE_TENSOR_DUMP
     const char * cp_env = std::getenv("STREAM_MOE_TMP_COMPACT_PACK");
     const bool use_compact_pack = !(cp_env && cp_env[0] == '0');
-#ifdef STREAM_MOE_TEMP
+#else
+    const bool use_compact_pack = true;
+#endif
+#ifdef STREAM_MOE_TENSOR_DUMP
     const bool compact_debug = std::getenv("STREAM_MOE_TMP_COMPACT_DEBUG") != nullptr;
 #endif
     std::vector<ggml_tensor*> cns;
@@ -1336,7 +1342,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                 mut->result_bytes = lb;
                 mut->layout_ok = true;
             }
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
             if (compact_debug && unit.closure_layer == 0) {
                 for (size_t k = 0; k < cns.size(); ++k)
                     fprintf(stderr, "[cpack] b%d L0 %-24s start=%d end=%d off=%lld sz=%zu ptr=%p\n",
@@ -1780,7 +1786,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                              nd->name ? nd->name : "?", ggml_op_name(nd->op), dstr);
             }
             std::fflush(stderr);
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
             if (std::getenv("STREAM_MOE_TMP_AUDIT_CONTINUE")) {
                 std::fprintf(stderr, "[route_b_audit] (continuing: STREAM_MOE_TMP_AUDIT_CONTINUE)\n");
             } else
@@ -1801,6 +1807,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         g_node_dev.set(t, did);
     });
 
+#ifdef STREAM_MOE_TENSOR_DUMP
     if (std::getenv("STREAM_MOE_TMP_DUMP_PLAN")) {
         fprintf(stderr, "==== per-device plan (%zu device(s), %zu unit(s)) ====\n", g_plans.size(), units.size());
         for (auto & kv : g_plans) {
@@ -1831,6 +1838,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                     r.src ? ggml_op_name(r.src->op) : "?");
         }
     }
+#endif
     // second pass: nodes whose output aliases another tensor (view/in-place)
     for (auto & kv : g_layer_nodes) {
         for (auto * nd : kv.second) {
@@ -1852,7 +1860,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         for (const route_b_relay_t & r : g_relays) {
             if (r.src) st().use_count.set(r.src, kPinnedUseCount);
         }
-#if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
+#if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_TENSOR_DUMP)
         for (const ggml_tensor * t : g_export_retained) {
             if (t) st().use_count.set(t, kPinnedUseCount);
         }
@@ -1866,7 +1874,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     g_arena_closure_size = hostp.scratch_size;
     if (!g_arena) return;
     char * base = static_cast<char*>(ggml_backend_buffer_get_base(g_arena));
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
     if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG")) {
         for (auto & kv : g_layer_nodes)
             for (auto * nd : kv.second) {
@@ -1885,6 +1893,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             }
     }
 #endif
+#ifdef STREAM_MOE_TENSOR_DUMP
     if (std::getenv("STREAM_MOE_TMP_DUMP_PLAN")) {
         fprintf(stderr, "==== arena plan (host): carry1=%zu carryN=%zu scratch=%zu total=%zu ====\n",
                 hostp.carry1_size, hostp.carryN_size, hostp.scratch_size, g_arena_cap);
@@ -1926,10 +1935,13 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         }
         fflush(stderr);
     }
+#endif
+#ifdef STREAM_MOE_TENSOR_DUMP
     if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG"))
         fprintf(stderr, "[route_b_verify] arena: n_tok=%lld carry1=%zu carryN=%zu scratch=%zu need=%zu cap=%zu bytes (carry=%zu nodes)\n",
                 (long long) n_tok, hostp.carry1_size, hostp.carryN_size, hostp.scratch_size,
                 hostp.need, g_arena_cap, carry_ids.size());
+#endif
 }
 }
 
@@ -2106,7 +2118,7 @@ int32_t route_b_global_use_count(const ggml_tensor * t) {
     return p ? *p : -1;
 }
 
-#if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
+#if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_TENSOR_DUMP)
 void route_b_set_export_retained(const std::vector<const ggml_tensor*> & ts) {
     g_export_retained.clear();
     for (const ggml_tensor * t : ts) {
@@ -2326,13 +2338,17 @@ void route_b_prepare_compute() {
 
 void route_b_begin_ubatch() {
     route_b_ensure_plan_bindings();
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
     ++g_dump_ubatch;
 #endif
 }
 
 void route_b_dump_node_bin(int layer, const char * name, const char * op,
                            int type, int64_t ne0, int64_t ne1, const void * data, size_t nb) {
+#ifndef STREAM_MOE_TENSOR_DUMP
+    (void)layer; (void)name; (void)op; (void)type; (void)ne0; (void)ne1; (void)data; (void)nb;
+    return;
+#else
     const char * dir = std::getenv("STREAM_MOE_TMP_BIN_DIR");
     if (!dir || !*dir || !name || !data || nb == 0) return;
     std::string nm = name;
@@ -2354,6 +2370,7 @@ void route_b_dump_node_bin(int layer, const char * name, const char * op,
                      layer, name, op ? op : "?", type, (long long) ne0, (long long) ne1, nb);
         std::fclose(m);
     }
+#endif
 }
 
 namespace {
@@ -2578,7 +2595,9 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
             }
         }
     }
+#ifdef STREAM_MOE_TENSOR_DUMP
     if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG")) verify_layer_consumers(gf);
+#endif
     {
         std::map<int, std::vector<ggml_tensor*>> & all = g_layer_nodes_all;
         static thread_local std::vector<int> tl_all_layer;
@@ -2807,7 +2826,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     }
     // Build the per-layer plans (head/tail/moe) from the capture.
     build_layer_plans(&tl_in_closure);
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
     if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG"))
         fprintf(stderr, "[route_b_verify] official layer recorded for %zu/%d nodes\n",
                 g_official_layer.size(), gf->n_nodes);
@@ -3007,7 +3026,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     for (auto * v : g_relay_views) {
         if (v) ggml_backend_sched_set_tensor_backend(sched, v, our_backend);
     }
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
     if (getenv("STREAM_MOE_CAP_DUMP")) {
         fprintf(stderr, "\n=== [cap-dump] result-buffer layout (interval, node-level) ===\n");
         size_t gmax = 0;
@@ -3363,9 +3382,11 @@ static int name_layer_suffix(const char * name) {
                 if (lay[c] >= 0) { cl = lay[c]; break; }
             }
             if (cl >= 0 && lay[i] != cl) {
+#ifdef STREAM_MOE_TENSOR_DUMP
                 if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG"))
                     fprintf(stderr, "[route_b_verify] out-ids narrowing '%s' L%d -> consumer L%d\n",
                             nd->name ? nd->name : "?", lay[i], cl);
+#endif
                 lay[i] = cl;
             }
         }
@@ -3486,7 +3507,7 @@ bool moe_chain_verify_graph(ggml_cgraph * gf) {
             (g_even_max + g_odd_max) / (1024 * 1024));
 #endif
 
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
     // Whole-graph structural dump (STREAM_MOE_TMP_GRAPH_DUMP=1). One line per
     // compute node and per leaf (weight/input), with the assigned buft when the
     // tensor already has a buffer (weights do; compute nodes get theirs later at
@@ -3515,7 +3536,7 @@ bool moe_chain_verify_graph(ggml_cgraph * gf) {
     }
 #endif
 
-#ifdef STREAM_MOE_TEMP
+#ifdef STREAM_MOE_TENSOR_DUMP
     // Whole-layer capture dump (ROUTE_B_LAYER_OWNERSHIP.md L1,
     // STREAM_MOE_TMP_LAYER_DUMP=1): per-layer node counts and every cross-layer
     // consumer edge. A layer's output (e.g. l_out-L) is expected to have exactly

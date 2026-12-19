@@ -145,7 +145,7 @@ const void * route_b_active_chain_key();
 // during layout_arena (-1 if unknown, or a high sentinel when externally pinned).
 int32_t route_b_global_use_count(const struct ggml_tensor * t);
 
-#if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_PREFILL_EXPORT)
+#if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_TENSOR_DUMP)
 // Prefill export: tensors the export reads after graph compute (via the sched
 // eval callback). Whole-layer ownership reuses arena slots inside a layer, so
 // that post-split read can land on an overwritten slot; layout_arena keeps these

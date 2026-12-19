@@ -1,4 +1,4 @@
-    // STREAM_MOE_TEMP: when exporting, replace cb_eval with the graph-eval
+    // STREAM_MOE_TENSOR_DUMP: when exporting, replace cb_eval with the graph-eval
     // capture callback (original kept and chained). Captures embd/hidden/top-4
     // logits/routing ids right after each node computes.
     export_dir = params.export_dir;
