@@ -31,7 +31,7 @@ namespace {
 
 constexpr size_t stmoe_vk_ring_bytes = 64u * 1024u * 1024u;
 constexpr size_t stmoe_vk_ring_align = 256u;
-constexpr size_t stmoe_vk_max_tokens = 64u;
+constexpr size_t stmoe_vk_max_tokens = 512u;
 
 uint8_t g_stmoe_vk_dma_failed_sentinel = 0;
 

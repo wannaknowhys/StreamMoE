@@ -1282,15 +1282,30 @@ static std::vector<const route_b_relay_t*> select_relays(
                 }
             }
 
+            auto tensor_dev_key = [](const ggml_tensor * t) -> std::string {
+                if (!t) return "";
+                if (const char * dn = route_b_node_device(t)) {
+                    if (dn[0] != '\0') return dn;
+                }
+                const ggml_tensor * root = t;
+                while (root && root->view_src) root = root->view_src;
+                if (root && root->buffer && root->buffer->buft) {
+                    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(root->buffer->buft)) {
+                        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                            const char * dn = ggml_backend_dev_name(dev);
+                            if (dn) return dn;
+                        }
+                    }
+                }
+                return "";
+            };
             const ggml_tensor * match_t = s.incoming ? r.dst : r.src;
-            const char * d = route_b_node_device(match_t);
-            const std::string key = d ? d : "";
+            const std::string key = tensor_dev_key(match_t);
             if (key != s.dev) continue;
 
             if (s.graph_nodes && relay_src_in_set(r.src, s.graph_nodes)) continue;
             if (s.incoming) {
-                const char * sd = route_b_node_device(r.src);
-                const std::string src_key = sd ? sd : "";
+                const std::string src_key = tensor_dev_key(r.src);
                 if (s.flushed_devs && s.flushed_devs->count(src_key)) continue;
             }
 
@@ -1707,7 +1722,36 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
     // copy an uncomputed producer prematurely.
     std::unordered_set<const ggml_tensor*> pending_nodes;
     pending_nodes.reserve(list.size() * 2);
-    for (const auto * nd : list) if (nd) pending_nodes.insert(nd);
+    std::unordered_map<const ggml_tensor*, int> pending_mut_counts;
+    for (const auto * nd : list) {
+        if (!nd) continue;
+        pending_nodes.insert(nd);
+        if (!is_alias_op(nd) && nd->view_src) {
+            const ggml_tensor * root = nd->view_src;
+            while (root && root->view_src) root = root->view_src;
+            if (root) {
+                pending_mut_counts[root]++;
+                pending_nodes.insert(root);
+            }
+        }
+    }
+    auto mark_seg_flushed = [&](const std::vector<ggml_tensor*> & flushed) {
+        for (const auto * nd : flushed) {
+            if (!nd) continue;
+            pending_nodes.erase(nd);
+            if (!is_alias_op(nd) && nd->view_src) {
+                const ggml_tensor * root = nd->view_src;
+                while (root && root->view_src) root = root->view_src;
+                if (root) {
+                    auto it = pending_mut_counts.find(root);
+                    if (it != pending_mut_counts.end() && --it->second <= 0) {
+                        pending_mut_counts.erase(it);
+                        pending_nodes.erase(root);
+                    }
+                }
+            }
+        }
+    };
 
     // Track nodes belonging to the tail portion in fused execution.
     std::unordered_set<const ggml_tensor*> tail_nodes;
@@ -1814,7 +1858,7 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
             run_incoming_copies(cur_dev, !seg.empty(), seg_has_tail, seg_has_head);
             const enum ggml_status st = flush_segment(seg, cur_dev);
             if (st != GGML_STATUS_SUCCESS) return st;
-            for (const auto * nd : seg) pending_nodes.erase(nd);
+            mark_seg_flushed(seg);
             run_boundary_copies(cur_dev, seg_has_tail, seg_has_head);
             flushed_devs.insert(cur_dev);
             seg.clear();
@@ -1836,7 +1880,7 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
         run_incoming_copies(cur_dev, !seg.empty(), seg_has_tail, seg_has_head);
         const enum ggml_status st = flush_segment(seg, cur_dev);
         if (st != GGML_STATUS_SUCCESS) return st;
-        for (const auto * nd : seg) pending_nodes.erase(nd);
+        mark_seg_flushed(seg);
         run_boundary_copies(cur_dev, seg_has_tail, seg_has_head);
     }
     return GGML_STATUS_SUCCESS;

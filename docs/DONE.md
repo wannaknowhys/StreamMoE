@@ -69,3 +69,14 @@
 - [x] **C1 按层区间放置（Phase 1b，`L<a>[-<b>]:<dev>`）**（Phase 2 动态 C1 迁移确认不具性价比，不再排期）
   - 在 `src/server/route_b_inject.cpp` 实现 `L<a>:<dev>` / `L<a>-<b>:<dev>` 解析（兼容 `LAYER` / `OUTPUT` 别名，后者覆盖前者，严格校验非法区间与未知 key），并将 `model_pool_t::overrides` 改为动态 `std::vector` + `std::deque<std::string>`，按目标设备生成 `^blk\.(...)\.` 正则覆盖，单文件模型与 `v2/v3-chunk` 模型及 `--draft-dense-placement` 均原生生效。
   - 验证：OLMoE `L0-7:CUDA0,L8-15:Vulkan0,EMBD:RAM,HEAD:CUDA0`（RC=0，`18.4 t/s`）、非法区间 `L20-10` 报错拦截（RC=1）、DeepSeek-V4-Flash `v3c` `L0-21:CUDA0,L22-42:Vulkan0,EMBD:RAM,HEAD:CUDA0,KV:RAM` + `RAM:71680,CUDA0:6144`（CUDA0 dense `7121.73 MiB` + 专家池 `6132 MiB`，Vulkan0 dense `5882.07 MiB`，RAM `EMBD 1010.00 MiB`，RC=0）。
+
+## 阶段 6：DeepSeek-V4-Flash `KV:RAM` 与混合设备池 Bug 修复（2026-12-19）
+
+- [x] **Bug-1 / Bug-2：`KV:RAM` + `dspark` 投机解码乱码与 `KV:RAM` + `-ctk q8_0 -ctv q8_0 -fa on` 崩坏**
+  - **根因**：(1) DeepSeek-V4 L2+ 的 fixed-SWA `kv_hca`（`cache_k_l*`）驻留 `CUDA0`，而 non-SWA `kv_csa`/`kv_lid` 驻留 `CPU`（`KV:RAM`）；`minigraph_exec.cpp` 中 `topo_segment_execute` 的 `pending_nodes` 未追踪原地写算子（`SET_ROWS`/`CPY`）修改的底层 KV buffer，且 `select_relays` 未解析常驻 buffer 真实设备，导致 `cache_k_l*` 在 `SET_ROWS` 写入当前 token 前就被提前 relay 到 `CPU`；(2) `route_b_chain.cpp` 的 `F_CROSS_UNIT` 扫描误跳过所有 `nd->view_src != nullptr` 节点（含 `SET_ROWS`/`CPY`）。
+  - **修复**：`minigraph_exec.cpp` 新增 `pending_mut_counts` 并在 `select_relays` 中回退解析 `buft` 真实设备；`route_b_chain.cpp` 改为仅跳过 `chain_is_alias_op(nd)`。
+  - **验证**（默认 `COMPACT_PACK=1`）：`KV:RAM + q8_0 + -fa on` 与 `KV:RAM + CPU dspark (n_max=3)` 均与全量基准 **100% 逐字一致**，`dspark` 接受率恢复至 `66.0% (31/47)`（`mean len = 2.94`，`acc/pos = 0.875 / 0.625 / 0.438`，`3.14 t/s`）。
+- [x] **Bug-3：混合设备专家池 `CUDA0 DMA token pool exhausted`**
+  - **根因**：`stmoe_routeb_cuda_dma.frag` 中 `stmoe_cuda_max_tokens_per_dev = 128u`（单专家 3 列，>42 并发加载即耗尽退回同步 fallback）；`stmoe_routeb_vk_dma.frag` 中 `stmoe_vk_max_tokens = 64u`。
+  - **修复**：上调至 `1024u`（CUDA）与 `512u`（Vulkan）。
+  - **验证**：方案 C（`L0-30:CUDA0,L31-42:Vulkan0` + `CUDA0:3072,RAM:71680`）全程 `DMA_WARNS = 0`。

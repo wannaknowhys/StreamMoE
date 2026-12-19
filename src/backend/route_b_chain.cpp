@@ -824,7 +824,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     // Mark cross-unit consumers in O(E) with zero heap allocations (replaces map<tensor*, set<int>>).
     for (int i = 0; i < N; ++i) {
         const ggml_tensor * nd = gf->nodes[i];
-        if (nd->view_src) continue;
+        if (chain_is_alias_op(nd)) continue;
         const int cu = tl_unit_of[i];
         if (cu < 0) continue;
         for (int s = 0; s < GGML_MAX_SRC; ++s) {

@@ -30,7 +30,7 @@ namespace {
 
 constexpr size_t stmoe_cuda_bounce_cap = 64u * 1024u * 1024u;
 constexpr size_t stmoe_cuda_bounce_align = 128u;
-constexpr size_t stmoe_cuda_max_tokens_per_dev = 128u;
+constexpr size_t stmoe_cuda_max_tokens_per_dev = 1024u;
 
 uint8_t g_stmoe_cuda_dma_failed_sentinel = 0;
 
