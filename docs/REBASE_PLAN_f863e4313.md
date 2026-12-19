@@ -1,0 +1,35 @@
+# Upstream Rebase Plan: `3a4d30417` -> `f863e4313` (376 commits)
+
+- **Start baseline**: `3a4d30417` (`opencl: improve decomposed FA and bin FA selection (#34148)`)
+- **Target commit**: `f863e4313` (`CUDA: MMQ re-quant of q2_k to q8_0 on load (#35103)`)
+- **Governance**: [docs/contracts/README.md](contracts/README.md) & `scripts/patch_map.py --check`
+- **Backup**: `temp/patch_backup_20261219/working-tree-full.patch`
+
+## Batch Schedule & Verification Matrix
+
+| Batch | Target Commit | Commit Range | Key Upstream Changes | Targeted Verification | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Batch 1** | `f294bd888` | `#1..#186` | `#34398` scheduler grow in-place, `#34207` CUDA `hc_pre`, `#34725` CUDA `common.cuh` split, `#34431`/`#34340` DSpark GELU & sampler drop, `gemma4.cpp` norm fix upstreamed | Build `StreamMoE` (CUDA+Vulkan DLL); run unit tests + CUDA/DSpark decode smoke | Pending |
+| **Batch 2** | `c000059b9` | `#187..#321` | `#34202`+`#34863` draft/target shared compute buffers, `#33473`/`#34267`/`#34318` upstream `moe-cache` & `--moe-cache-fit`, `#34462` `deepseek41.cpp` NextN | Test `#34202` (GPU target + CPU draft & same-device Route-B draft); verify `--moe-cache*` mutual exclusion | Pending |
+| **Batch 3** | `8f3abefc7` | `#322..#368` | `#35070` `create_memory` moved to model classes, `#34768` CUDA MXFP4 few-row MMQ, `#26460` FA-disabled KV cache recreate | Audit `dev_layer(` across `src/models/`; verify `KV:CPU`/`KV:CUDA0` + `--no-kv-offload`; measure `#34768` P100 MXFP4 decode | Pending |
+| **Batch 4** | `f863e4313` | `#369..#376` | `#27183` Vulkan device-lost, `#34011` Vulkan cmdbuf capture/reuse, `#33745` Vulkan fused MoE kernels, `#34878` Vulkan BF16, `#35103` CUDA `q2_k` | RX 590 (`Vulkan0`) Route-B decode/prefill with eviction + `GGML_VK_DISABLE_GRAPH_REPLAY=1` A/B; clean worktree 3-patch byte-for-byte replay + `patch_map.py --check` | Pending |
+
+## Execution Log
+
+### Batch 1 (`3a4d30417` -> `f294bd888`)
+- Pending.
+
+### Batch 2 (`f294bd888` -> `c000059b9`)
+- Pending.
+
+### Batch 3 (`c000059b9` -> `8f3abefc7`)
+- Pending.
+
+### Batch 4 (`8f3abefc7` -> `f863e4313`)
+- Pending.
+
+### Batch 1 Execution Log (2026-12-19, -> f294bd888)
+- Applied patches: `gemma4.cpp` norm hunk upstreamed (dropped from `route-b-inject.patch`); `dflash.cpp` F32 acc hunk restored; `models.h` `ple_compute_row_ids` moved into `llama_model_qwen4exp`; split `llama-kv-cache.cpp` and `llama-model.h` cleanly into `route-b-inject.patch` (zero file overlap between patches).
+- Build: `build.bat llamalibs StreamMoE` succeeded ([155/155]).
+- Smoke test: DeepSeek-V4-Flash v3c (CUDA0:1024,RAM:24576) + DSpark Q8_0 (`-ngld 0`, `--temp 0`) generated coherent output with 80.00% draft acceptance (16/20, mean len 3.67), verifying #34398, #34207, #34431, #34340.
+

@@ -26,17 +26,17 @@
 | `src/llama-context.cpp` | `streammoe-macros.patch` | 28 | `stmoe_prefill_lctx_top_includes.frag`, `stmoe_routeb_lctx_includes.frag`, `stmoe_prefill_ctor_embd.frag`, `stmoe_prefill_ctor_cb.frag`, `stmoe_prefill_dtor.frag`, `stmoe_prefill_process.frag`, `stmoe_routeb_lctx_process.frag`, `stmoe_prefill_export_body.frag`, `stmoe_prefill_decode_head.frag`, `stmoe_prefill_decode_tail.frag`, `stmoe_routeb_lctx_reserve.frag`, `stmoe_routeb_lctx_begingraph.frag`, `stmoe_routeb_lctx_cb.frag`, `stmoe_routeb_lctx_encode.frag`, `stmoe_prefill_default_params.frag`, `stmoe_prefill_init_timer.frag` | [context-and-speculative.md](context-and-speculative.md) |
 | `src/llama-context.h` | `streammoe-macros.patch` | 4 | `stmoe_prefill_lctx_fields.frag` | [context-and-speculative.md](context-and-speculative.md) |
 | `src/llama-kv-cache-dsv4.cpp` | `route-b-inject.patch` | 1 | - | [placement-and-memory.md](placement-and-memory.md) |
-| `src/llama-kv-cache.cpp` | `streammoe-macros.patch`, `route-b-inject.patch` | 3 | `stmoe_prefill_kv_def.frag` | [placement-and-memory.md](placement-and-memory.md) |
+| `src/llama-kv-cache.cpp` | `route-b-inject.patch` | 2 | `stmoe_prefill_kv_def.frag` | [placement-and-memory.md](placement-and-memory.md) |
 | `src/llama-kv-cache.h` | `streammoe-macros.patch` | 1 | `stmoe_prefill_kv_decl.frag` | [placement-and-memory.md](placement-and-memory.md) |
 | `src/llama-memory-recurrent.cpp` | `route-b-inject.patch` | 1 | - | [placement-and-memory.md](placement-and-memory.md) |
 | `src/llama-model-loader.cpp` | `route-b-inject.patch` | 6 | - | [loader-and-ple.md](loader-and-ple.md) |
 | `src/llama-model-loader.h` | `route-b-inject.patch` | 1 | - | [loader-and-ple.md](loader-and-ple.md) |
 | `src/llama-model.cpp` | `route-b-inject.patch` | 8 | - | [placement-and-memory.md](placement-and-memory.md) |
-| `src/llama-model.h` | `streammoe-macros.patch`, `route-b-inject.patch` | 3 | - | [placement-and-memory.md](placement-and-memory.md) |
+| `src/llama-model.h` | `route-b-inject.patch` | 2 | - | [placement-and-memory.md](placement-and-memory.md) |
 | `src/llama.cpp` | `route-b-inject.patch` | 2 | - | [build-and-tooling.md](build-and-tooling.md) |
 | `src/models/deepseek41.cpp` | `streammoe-macros.patch` | 2 | - | [loader-and-ple.md](loader-and-ple.md) |
 | `src/models/dflash.cpp` | `route-b-inject.patch` | 1 | - | [context-and-speculative.md](context-and-speculative.md) |
-| `src/models/gemma4.cpp` | `streammoe-macros.patch`, `route-b-inject.patch` | 3 | - | [loader-and-ple.md](loader-and-ple.md) |
+| `src/models/gemma4.cpp` | `streammoe-macros.patch` | 2 | - | [loader-and-ple.md](loader-and-ple.md) |
 | `src/models/models.h` | `streammoe-macros.patch` | 3 | - | [loader-and-ple.md](loader-and-ple.md) |
 | `src/models/qwen4exp.cpp` | `streammoe-macros.patch` | 2 | - | [loader-and-ple.md](loader-and-ple.md) |
 | `src/tsc_timer.h` | `tsc_timer.patch` | 1 | - | [build-and-tooling.md](build-and-tooling.md) |
