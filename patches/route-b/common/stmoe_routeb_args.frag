@@ -42,8 +42,8 @@
         }
     ));
     add_opt(common_arg(
-        {"--dense-placement"}, "<C1:dev,C2:dev[,EMBD:dev][,HEAD:dev][,KV:dev]>",
-        "StreamMoE: MAIN model dense placement (docs/DENSE_PLACEMENT.md). C1 = per-layer dense "
+        {"--dense-placement"}, "<C1:dev,C2:dev[,L<a>[-<b>]:dev...][,EMBD:dev][,HEAD:dev][,KV:dev]>",
+        "StreamMoE: MAIN model dense placement (docs/DENSE_PLACEMENT.md). C1/LAYER = default per-layer dense, L<a>[-<b>] = per-layer/range override "
         "(all layers; KV cache follows C1 unless KV:dev is set), C2 = global dense default "
         "(alias GLOBAL), EMBD = input token_embd override, HEAD = output/head override. "
         "dev = RAM | CPU | Vulkan0 | CUDA0 | ... Empty = all dense on CPU. Standard llama.cpp "
@@ -54,7 +54,7 @@
         }
     ));
     add_opt(common_arg(
-        {"--draft-dense-placement"}, "<C1:dev,C2:dev>",
+        {"--draft-dense-placement"}, "<C1:dev,C2:dev[,L<a>[-<b>]:dev...][,EMBD:dev][,HEAD:dev][,KV:dev]>",
         "StreamMoE: DRAFT model dense placement (e.g. C1:Vulkan0,C2:Vulkan0 or C1:CUDA0,C2:CUDA0). "
         "Works with or without --draft-expert-pools under --expert-backend; KV cache follows C1.",
         [](common_params & params, const std::string & value) {

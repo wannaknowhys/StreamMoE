@@ -48,8 +48,8 @@ LLAMA_API bool route_b_fill_dense(const char* tensor_name, struct ggml_tensor* t
 // so warmup never competes with route_b_fill_dense for SSD bandwidth. Idempotent.
 LLAMA_API void route_b_arm_warmup(const void* key);
 
-// Dense placement (docs/DENSE_PLACEMENT.md, Phase 1a). `spec` is
-// "C1:<dev>,C2:<dev>[,EMBD:<dev>][,HEAD:<dev>][,KV:<dev>]" (GLOBAL = C2 alias;
+// Dense placement (docs/DENSE_PLACEMENT.md, Phase 1a/1b). `spec` is
+// "C1:<dev>,C2:<dev>[,L<a>[-<b>]:<dev>...][,EMBD:<dev>][,HEAD:<dev>][,KV:<dev>]" (LAYER = C1, GLOBAL = C2, OUTPUT = HEAD;
 // EMBD/HEAD override input token_embd and output head separately, falling back
 // to C2/GLOBAL; RAM/CPU = host). Called from vendored common.cpp / llama-model.cpp.
 //   validate : parse and check every named device exists; false on error.

@@ -4,8 +4,6 @@
 
 ## 工程与功能待办
 
-- [ ] **C1 按层区间放置与动态迁移（Phase 1b/2）**
-  - 按层区间表（`L<a>-<b>:<dev>`）与动态 C1 迁移（需 managed C1 weight pool，见 `docs/DENSE_PLACEMENT.md` §5/§8）。
 - [ ] **KV 多副本 / 按层分片（远期）**
   - 长增长 O(`n_ctx`) KV 已支持经 `--dense-placement ...,KV:<dev>` 独立放置；hot 层留 VRAM、冷层落 RAM 的细粒度按层分片作为远期可选优化保留。
 

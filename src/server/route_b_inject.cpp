@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <deque>
 #include <vector>
 #include <unordered_map>
 
@@ -74,7 +75,8 @@ struct model_pool_t {
     std::unique_ptr<ple_cache>            ple;                  // bounded RAM + DIO PLE cache
     ggml_backend_buffer_type_t            dense_buft = nullptr; // v2-chunk dense buft
     std::unordered_map<std::string, std::vector<src_seg_t>> dense_srcs; // name -> strip segments (v2 chunk)
-    llama_model_tensor_buft_override      overrides[8] = {};    // expert + ple + C1 + embd + head + dense + terminator
+    std::deque<std::string>                       override_patterns; // stable storage for per-layer C1 regexes
+    std::vector<llama_model_tensor_buft_override> overrides;         // expert + ple + C1(s) + embd + head + dense + terminator
     // Device pools beyond the CPU-RAM scheduler (M1+): allocated up front in
     // route_b_setup, same point as the RAM scheduler. Every block is a whole
     // group of slot-aligned expert runs (an expert weight is never split); a
@@ -206,7 +208,7 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
     for (const auto& p : g_pools) {
         if (p->model_path == model_path) {
             route_b_activate_state(p->buft);
-            return p->overrides; // already initialized
+            return p->overrides.data(); // already initialized
         }
     }
 
@@ -474,8 +476,7 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
         stream_moe_backend_bind_scheduler(pool->buft, pool->sched.get());
         stream_moe_backend_set_threads(threads);
 
-        pool->overrides[0] = { ".*_exps\\.weight", pool->buft };
-        int oi = 1;
+        pool->overrides.push_back({ ".*_exps\\.weight", pool->buft });
         if (ple_cache_spec && *ple_cache_spec) {
             size_t ple_bytes = 0;
             bool ple_enabled = false;
@@ -510,26 +511,52 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
                     }
                     stream_moe_backend_bind_ple_cache(pool->ple_buft, pool->ple.get());
                     pool->dense_srcs.erase("per_layer_token_embd.weight");
-                    pool->overrides[oi++] = { "^per_layer_token_embd\\.weight$", pool->ple_buft };
+                    pool->overrides.push_back({ "^per_layer_token_embd\\.weight$", pool->ple_buft });
                 } else {
                     std::fprintf(stderr, "route B: --ple-cache ignored (model has no per_layer_token_embd.weight)\n");
                 }
             }
         }
-        ggml_backend_buffer_type_t c1   = nullptr;
-        ggml_backend_buffer_type_t head = nullptr;
-        ggml_backend_buffer_type_t embd = nullptr;
+        const uint32_t n_layers = std::max<uint32_t>(1u, pool->topo->n_layer);
+        std::vector<std::pair<ggml_backend_buffer_type_t, std::vector<uint32_t>>> c1_gpu_groups;
+        bool any_c1_host = false;
+        bool c1_uniform  = true;
+        ggml_backend_buffer_type_t first_c1 = nullptr;
+        ggml_backend_buffer_type_t head     = nullptr;
+        ggml_backend_buffer_type_t embd     = nullptr;
         if (dense_placement && *dense_placement) {
             auto dev_buft = [](const char * dn) -> ggml_backend_buffer_type_t {
                 if (!dn || !*dn || std::strcmp(dn, "CPU") == 0) return nullptr;
                 ggml_backend_dev_t d = ggml_backend_dev_by_name(dn);
                 return d ? ggml_backend_dev_buffer_type(d) : nullptr;
             };
-            c1   = dev_buft(route_b_dense_device(dense_placement, 0, 1));
-            head = dev_buft(route_b_dense_device(dense_placement, 1, 1));
+            for (uint32_t il = 0; il < n_layers; ++il) {
+                ggml_backend_buffer_type_t lb = dev_buft(
+                    route_b_dense_device(dense_placement, static_cast<int>(il), static_cast<int>(n_layers)));
+                if (il == 0) first_c1 = lb;
+                else if (lb != first_c1) c1_uniform = false;
+                if (!lb) {
+                    any_c1_host = true;
+                } else {
+                    bool found = false;
+                    for (auto& g : c1_gpu_groups) {
+                        if (g.first == lb) {
+                            g.second.push_back(il);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        c1_gpu_groups.push_back({ lb, { il } });
+                    }
+                }
+            }
+            head = dev_buft(route_b_dense_device(dense_placement, static_cast<int>(n_layers), static_cast<int>(n_layers)));
             embd = dev_buft(route_b_embd_device(dense_placement));
+        } else {
+            any_c1_host = true;
         }
-        const bool need_dense_buft = pool->topo->incomplete && (!c1 || !head || !embd);
+        const bool need_dense_buft = pool->topo->incomplete && (any_c1_host || !head || !embd);
         if (need_dense_buft) {
             // v2/v3-chunk fallback for dense tensors remaining on host/RAM:
             // route them to dense_buft so llama.cpp skips its tensor_info read
@@ -542,28 +569,44 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
         }
         if (dense_placement && *dense_placement) {
             // Take over dense tensors via overrides when C1/C2 are uniform, or
-            // for v2/v3-chunk where every dense tensor must match an override buft.
+            // per-device regexes when C1 is split across layers (Phase 1b).
             // On single-file models with split EMBD != HEAD, omit the broad
             // "^(?!blk\.)" override so llama-model.cpp's dev_input / dev_output
             // split handles both untied and TENSOR_DUPLICATED tied embeddings cleanly.
-            if (c1) pool->overrides[oi++] = { "^blk\\.", c1 };
+            if (c1_uniform) {
+                if (!c1_gpu_groups.empty()) {
+                    pool->overrides.push_back({ "^blk\\.", c1_gpu_groups[0].first });
+                }
+            } else {
+                for (const auto& g : c1_gpu_groups) {
+                    std::string pat = "^blk\\.(";
+                    for (size_t i = 0; i < g.second.size(); ++i) {
+                        if (i > 0) pat.push_back('|');
+                        pat += std::to_string(g.second[i]);
+                    }
+                    pat += ")\\.";
+                    pool->override_patterns.push_back(std::move(pat));
+                    pool->overrides.push_back({ pool->override_patterns.back().c_str(), g.first });
+                }
+            }
             if (embd == head) {
-                if (head) pool->overrides[oi++] = { "^(?!blk\\.)", head };
+                if (head) pool->overrides.push_back({ "^(?!blk\\.)", head });
             } else if (pool->topo->incomplete) {
-                pool->overrides[oi++] = { "^token_embd\\.", embd ? embd : pool->dense_buft };
-                if (head) pool->overrides[oi++] = { "^(?!blk\\.)", head };
+                pool->overrides.push_back({ "^token_embd\\.", embd ? embd : pool->dense_buft });
+                if (head) pool->overrides.push_back({ "^(?!blk\\.)", head });
             }
         }
         if (need_dense_buft) {
-            pool->overrides[oi++] = { "^(?!.*_exps\\.weight)", pool->dense_buft };
+            pool->overrides.push_back({ "^(?!.*_exps\\.weight)", pool->dense_buft });
         }
+        pool->overrides.push_back({ nullptr, nullptr });
 
         std::fprintf(stderr, "route B: expert pool active (model '%s'), %.1f GB cap, %u slots%s\n",
                      model_path, (pool_bytes / (1024.0 * 1024.0 * 1024.0)), pool->sched->num_slots(),
                      pool->topo->incomplete ? ", v2-chunk dense takeover" : "");
 
         g_pools.push_back(std::move(pool));
-        return g_pools.back()->overrides;
+        return g_pools.back()->overrides.data();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "route B: setup failed: %s\n", e.what());
         return nullptr;
@@ -682,35 +725,79 @@ bool placement_key_eq(const char* a, const char* b, size_t n) {
     return true;
 }
 
-// Parse one "KEY:VALUE" item out of "K1:V1,K2:V2,...". Returns false when the
-// key is absent (out untouched). Whitespace around key/value is trimmed.
-bool placement_lookup(const char* spec, const char* key, std::string& out) {
-    if (!spec) return false;
-    const size_t klen = std::strlen(key);
+bool placement_key_is(const char* ks, const char* ke, const char* lit) {
+    const size_t n = std::strlen(lit);
+    return static_cast<size_t>(ke - ks) == n && placement_key_eq(ks, lit, n);
+}
+
+// Parse "L<a>" or "L<a>-<b>" (case-insensitive 'L', inclusive 0-based indices).
+bool placement_parse_layer_range(const char* ks, const char* ke, int& lo, int& hi) {
+    if (ke - ks < 2) return false;
+    if (ks[0] != 'L' && ks[0] != 'l') return false;
+    auto parse_uint = [](const char*& p, const char* end, int& val) -> bool {
+        if (p >= end || *p < '0' || *p > '9') return false;
+        int64_t acc = 0;
+        while (p < end && *p >= '0' && *p <= '9') {
+            acc = acc * 10 + (*p - '0');
+            if (acc > 100000) return false;
+            ++p;
+        }
+        val = static_cast<int>(acc);
+        return true;
+    };
+    const char* p = ks + 1;
+    if (!parse_uint(p, ke, lo)) return false;
+    if (p == ke) {
+        hi = lo;
+        return true;
+    }
+    if (*p != '-') return false;
+    ++p;
+    if (!parse_uint(p, ke, hi) || p != ke) return false;
+    return lo <= hi;
+}
+
+template <typename Fn>
+bool placement_for_each(const char* spec, Fn&& fn) {
+    if (!spec) return true;
     const char* p = spec;
     while (*p) {
         while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+        if (!*p) break;
         const char* end = std::strchr(p, ',');
         if (!end) end = p + std::strlen(p);
         const char* colon = p;
         while (colon < end && *colon != ':') ++colon;
-        if (colon < end) {
-            const char* ks = p;
-            const char* ke = colon;
-            while (ks < ke && (*ks == ' ' || *ks == '\t')) ++ks;
-            while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t')) --ke;
-            if (static_cast<size_t>(ke - ks) == klen && placement_key_eq(ks, key, klen)) {
-                const char* ds = colon + 1;
-                const char* de = end;
-                while (ds < de && (*ds == ' ' || *ds == '\t')) ++ds;
-                while (de > ds && (de[-1] == ' ' || de[-1] == '\t')) --de;
-                out.assign(ds, de);
-                return true;
-            }
+        const char* ks = p;
+        const char* ke = colon;
+        while (ks < ke && (*ks == ' ' || *ks == '\t')) ++ks;
+        while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t')) --ke;
+        if (colon >= end || ks >= ke) {
+            if (!fn(ks, ke, nullptr, nullptr)) return false;
+        } else {
+            const char* ds = colon + 1;
+            const char* de = end;
+            while (ds < de && (*ds == ' ' || *ds == '\t')) ++ds;
+            while (de > ds && (de[-1] == ' ' || de[-1] == '\t')) --de;
+            if (!fn(ks, ke, ds, de)) return false;
         }
         p = end;
     }
-    return false;
+    return true;
+}
+
+// Parse one "KEY:VALUE" item out of "K1:V1,K2:V2,...". Returns false when the
+// key is absent (out untouched). Last matching item wins.
+bool placement_lookup(const char* spec, const char* key, std::string& out) {
+    bool found = false;
+    placement_for_each(spec, [&](const char* ks, const char* ke, const char* ds, const char* de) {
+        if (ds && placement_key_is(ks, ke, key)) {
+            out.assign(ds, de);
+            found = true;
+        }
+        return true;
+    });
+    return found;
 }
 
 bool placement_is_host(const std::string& dev) {
@@ -724,26 +811,52 @@ LLAMA_API bool route_b_dense_placement_validate(const char* spec) {
     if (ggml_backend_reg_count() == 0) {
         ggml_backend_load_all();
     }
-    std::string dev;
-    for (const char* key : { "C1", "C2", "GLOBAL", "EMBD", "HEAD", "KV" }) {
-        if (!placement_lookup(spec, key, dev)) continue;
-        if (placement_is_host(dev)) continue;
-        if (!ggml_backend_dev_by_name(dev.c_str())) {
-            std::fprintf(stderr, "route B: --dense-placement device '%s' (key %s) not found\n",
-                         dev.c_str(), key);
+    bool ok = true;
+    placement_for_each(spec, [&](const char* ks, const char* ke, const char* ds, const char* de) {
+        if (!ds) {
+            std::fprintf(stderr, "route B: --dense-placement malformed item '%.*s' (expected KEY:DEV)\n",
+                         static_cast<int>(ke - ks), ks);
+            ok = false;
             return false;
         }
-    }
-    return true;
+        int lo = 0, hi = 0;
+        const bool known =
+            placement_key_is(ks, ke, "C1") || placement_key_is(ks, ke, "LAYER") ||
+            placement_key_is(ks, ke, "C2") || placement_key_is(ks, ke, "GLOBAL") ||
+            placement_key_is(ks, ke, "EMBD") ||
+            placement_key_is(ks, ke, "HEAD") || placement_key_is(ks, ke, "OUTPUT") ||
+            placement_key_is(ks, ke, "KV") ||
+            placement_parse_layer_range(ks, ke, lo, hi);
+        if (!known) {
+            std::fprintf(stderr, "route B: --dense-placement unknown or invalid key '%.*s'\n",
+                         static_cast<int>(ke - ks), ks);
+            ok = false;
+            return false;
+        }
+        std::string dev(ds, de);
+        if (placement_is_host(dev)) return true;
+        if (!ggml_backend_dev_by_name(dev.c_str())) {
+            std::fprintf(stderr, "route B: --dense-placement device '%s' (key %.*s) not found\n",
+                         dev.c_str(), static_cast<int>(ke - ks), ks);
+            ok = false;
+            return false;
+        }
+        return true;
+    });
+    return ok;
 }
 
 LLAMA_API bool route_b_dense_placement_uses_gpu(const char* spec) {
-    std::string dev;
-    for (const char* key : { "C1", "C2", "GLOBAL", "EMBD", "HEAD", "KV" }) {
-        if (!placement_lookup(spec, key, dev)) continue;
-        if (!placement_is_host(dev)) return true;
-    }
-    return false;
+    if (!spec || !*spec) return false;
+    bool uses = false;
+    placement_for_each(spec, [&](const char* /*ks*/, const char* /*ke*/, const char* ds, const char* de) {
+        if (ds && !placement_is_host(std::string(ds, de))) {
+            uses = true;
+            return false;
+        }
+        return true;
+    });
+    return uses;
 }
 
 LLAMA_API const char* route_b_dense_device(const char* spec, int il, int n_layer_all) {
@@ -752,11 +865,28 @@ LLAMA_API const char* route_b_dense_device(const char* spec, int il, int n_layer
     const bool is_output = (il == n_layer_all);
     if (is_output) {
         if (!placement_lookup(spec, "HEAD", out) &&
+            !placement_lookup(spec, "OUTPUT", out) &&
             !placement_lookup(spec, "C2", out)) {
             placement_lookup(spec, "GLOBAL", out);   // C2 alias
         }
     } else {
-        placement_lookup(spec, "C1", out);
+        std::string c1_def;
+        std::string layer_ov;
+        bool has_layer_ov = false;
+        placement_for_each(spec, [&](const char* ks, const char* ke, const char* ds, const char* de) {
+            if (!ds) return true;
+            if (placement_key_is(ks, ke, "C1") || placement_key_is(ks, ke, "LAYER")) {
+                c1_def.assign(ds, de);
+            } else {
+                int lo = 0, hi = 0;
+                if (placement_parse_layer_range(ks, ke, lo, hi) && il >= lo && il <= hi) {
+                    layer_ov.assign(ds, de);
+                    has_layer_ov = true;
+                }
+            }
+            return true;
+        });
+        out = has_layer_ov ? layer_ov : c1_def;
     }
     if (placement_is_host(out)) return "CPU";
     return out.c_str();

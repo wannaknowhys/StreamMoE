@@ -66,3 +66,6 @@
     - `D:`（满速 ~3.48 GB/s）：1 MiB 在 QD=4 达 3.30 GB/s（95%）、QD=8 达 3.42 GB/s；4 MiB / 16 MiB 在 QD=4 即打满 3.47 GB/s；QD=64 带宽零增长但 4 MiB P99 延迟从 6.13 ms 恶化至 124.49 ms（20×）。
     - `N:`（满速 ~1.81 GB/s）：1 MiB 在 QD=8~16 饱和（1.74–1.81 GB/s）；4 MiB / 16 MiB 在 QD=4~8 即饱和（1.75–1.81 GB/s）；QD=64 4 MiB P99 延迟恶化至 213.11 ms。
   - **代码并发限制核查结论**：`async_dio_engine_win` 底层无硬上限（`max_in_flight_` 未使用）；调度器通过 `max_in_flight_`（64–512）、预取 BBR `ssd_pf_cap_`（初值 8、上限 48）及预热 `wave_cap`（4–12）分层控流，与实测 QD=4~8 带宽拐点完全吻合，无需调高并发上限。
+- [x] **C1 按层区间放置（Phase 1b，`L<a>[-<b>]:<dev>`）**（Phase 2 动态 C1 迁移确认不具性价比，不再排期）
+  - 在 `src/server/route_b_inject.cpp` 实现 `L<a>:<dev>` / `L<a>-<b>:<dev>` 解析（兼容 `LAYER` / `OUTPUT` 别名，后者覆盖前者，严格校验非法区间与未知 key），并将 `model_pool_t::overrides` 改为动态 `std::vector` + `std::deque<std::string>`，按目标设备生成 `^blk\.(...)\.` 正则覆盖，单文件模型与 `v2/v3-chunk` 模型及 `--draft-dense-placement` 均原生生效。
+  - 验证：OLMoE `L0-7:CUDA0,L8-15:Vulkan0,EMBD:RAM,HEAD:CUDA0`（RC=0，`18.4 t/s`）、非法区间 `L20-10` 报错拦截（RC=1）、DeepSeek-V4-Flash `v3c` `L0-21:CUDA0,L22-42:Vulkan0,EMBD:RAM,HEAD:CUDA0,KV:RAM` + `RAM:71680,CUDA0:6144`（CUDA0 dense `7121.73 MiB` + 专家池 `6132 MiB`，Vulkan0 dense `5882.07 MiB`，RAM `EMBD 1010.00 MiB`，RC=0）。
