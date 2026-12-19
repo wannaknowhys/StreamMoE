@@ -79,3 +79,8 @@
   - 背景：实测 Qwen4-35B-A3B 下整块 C2:RAM 可省 675 MiB VRAM（支持 P100 跑满 12 GiB 专家池），但因 LM Head (output.weight) 落到 CPU，Decode TG 下降约 30%（53–55 → 32–38 t/s）；而 	oken_embd 仅做行查表拷贝，放 RAM 几乎无 Decode 惩罚。
   - 适用场景：DeepSeek 等大词表模型（	oken_embd 与 output.weight 各占数百 MiB~数 GiB），后续可将 --dense-placement 扩展为支持 EMBD:<dev>,HEAD:<dev>（或 C2_EMBD / C2_HEAD）独立放置。
 
+## 阶段 8：跨模型性能排查与后端完善（待办）
+
+- [ ] **8.1 Gemma 4 26B-A4B Decoding 性能排查**
+  - 现象：在 `CUDA0:8192,RAM:16384` + `--ple-cache 256` 正确性回归中，`short_math` 首轮 Decode TG 仅 `22.1 t/s`（低于 vanilla `-ngl 18` 的 `24.7 t/s`），而紧随其后的 `long_prefill` 轮 Decode TG 升至 `42.3 t/s`（显著高于 vanilla 的 `23.7 t/s`）。
+  - 待查方向：通过 `nsys` 与路由/PLE 统计定位短上下文 / 冷启动 Decode 阶段 TG 偏低的原因（专家池预热与命中率、PLE cache 冷读开销、或混合 GPU/CPU 调度/sync 开销），并与 Qwen4 稳态 Decode 路径对比。

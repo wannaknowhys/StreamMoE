@@ -1557,8 +1557,13 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                     plan.buf_gen     = ab.gen;
                     for (size_t r = 0; r < REG_COUNT; ++r) {
                         if (ab.grants[r].dev_buf && ab.grants[r].size > 0) {
-                            plan.regions[r].buf      = static_cast<ggml_backend_buffer_t>(ab.grants[r].dev_buf);
-                            plan.regions[r].base     = reinterpret_cast<char *>(ab.grants[r].base_ptr);
+                            // Use ggml_backend_buffer_get_base(buf) + base_off rather than grant.base_ptr:
+                            // on host-mapped Vulkan (ReBAR) subpools, sp.base is the CPU host-map pointer,
+                            // whereas ggml-vulkan computes tensor offsets relative to vk_ptr_base.
+                            ggml_backend_buffer_t rbuf = static_cast<ggml_backend_buffer_t>(ab.grants[r].dev_buf);
+                            char * rbase = static_cast<char *>(ggml_backend_buffer_get_base(rbuf));
+                            plan.regions[r].buf      = rbuf;
+                            plan.regions[r].base     = rbase ? (rbase + ab.grants[r].base_off) : nullptr;
                             plan.regions[r].base_off = ab.grants[r].base_off;
                             plan.regions[r].size     = ab.grants[r].size;
                             if (!plan.buf) plan.buf = plan.regions[r].buf;
@@ -2143,8 +2148,11 @@ static void route_b_ensure_plan_bindings() {
                 plan.buf        = nullptr;
                 for (size_t r = 0; r < REG_COUNT; ++r) {
                     if (ab.grants[r].dev_buf && ab.grants[r].size > 0) {
-                        plan.regions[r].buf      = static_cast<ggml_backend_buffer_t>(ab.grants[r].dev_buf);
-                        plan.regions[r].base     = reinterpret_cast<char *>(ab.grants[r].base_ptr);
+                        // Use ggml_backend_buffer_get_base(buf) + base_off (see borrow binding above).
+                        ggml_backend_buffer_t rbuf = static_cast<ggml_backend_buffer_t>(ab.grants[r].dev_buf);
+                        char * rbase = static_cast<char *>(ggml_backend_buffer_get_base(rbuf));
+                        plan.regions[r].buf      = rbuf;
+                        plan.regions[r].base     = rbase ? (rbase + ab.grants[r].base_off) : nullptr;
                         plan.regions[r].base_off = ab.grants[r].base_off;
                         plan.regions[r].size     = ab.grants[r].size;
                         if (!plan.buf) plan.buf = plan.regions[r].buf;
