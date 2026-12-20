@@ -21,10 +21,10 @@ index d8d9e97f8..ee590288b 100644
          self.dir_model = dir_model
          self.ftype = ftype
 diff --git a/conversion/deepseek41.py b/conversion/deepseek41.py
-index 9a03b9912..3ba4bf3d2 100644
+index 9a03b9912..4fad4d108 100644
 --- a/conversion/deepseek41.py
 +++ b/conversion/deepseek41.py
-@@ -238,6 +238,10 @@ class DeepseekV41Model(DeepseekV4Model):
+@@ -238,27 +238,68 @@ class DeepseekV41Model(DeepseekV4Model):
          name = self.format_tensor_name(gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD)
          n_rows = sum(p[2] for p in parts)
  
@@ -32,23 +32,54 @@ index 9a03b9912..3ba4bf3d2 100644
 +        if mode == "auto":
 +            mode = "f32" if self._f32 else "mxfp8"
 +
++        def _st_span(path: Path, tname: str) -> tuple[int, int]:
++            import struct
++            with open(path, "rb") as f:
++                hlen = struct.unpack("<Q", f.read(8))[0]
++                hdr = json.loads(f.read(hlen).decode("utf-8"))
++            off0, off1 = hdr[tname]["data_offsets"]
++            return 8 + hlen + off0, off1 - off0
++
          def chunks() -> Iterable[np.ndarray]:
-             from safetensors import safe_open
+-            from safetensors import safe_open
++            n_blks = dim // 32
++            chunk_rows = 1 << 18
              for wn, sn, rows, wpart, spart in parts:
-@@ -246,19 +250,32 @@ class DeepseekV41Model(DeepseekV4Model):
-                     for r0 in range(0, rows, 1 << 18):
-                         q = ws[r0:r0 + (1 << 18)].view(torch.uint8).reshape(-1, 32)
-                         e = ss[r0:r0 + (1 << 18)].view(torch.uint8).reshape(-1, 1)
+-                with safe_open(wpart, framework="pt") as fw, safe_open(spart, framework="pt") as fs:
+-                    ws, ss = fw.get_slice(wn), fs.get_slice(sn)
+-                    for r0 in range(0, rows, 1 << 18):
+-                        q = ws[r0:r0 + (1 << 18)].view(torch.uint8).reshape(-1, 32)
+-                        e = ss[r0:r0 + (1 << 18)].view(torch.uint8).reshape(-1, 1)
 -                        _e8m0_check(e.numpy(), sn)
 -                        v = (q.view(torch.float8_e4m3fn).float() * torch.exp2(e.float() - 127)).reshape(-1, dim)
 -                        yield (v if self._f32 else v.bfloat16()).view(torch.uint8).numpy()
 -        qt = gguf.GGMLQuantizationType.F32 if self._f32 else gguf.GGMLQuantizationType.BF16
 -        data = cast(np.ndarray, _StreamedBytes((n_rows, dim * (4 if self._f32 else 2)), chunks))
++                w_off, w_len = _st_span(wpart, wn)
++                s_off, s_len = _st_span(spart, sn)
++                if w_len != rows * dim or s_len != rows * n_blks:
++                    raise ValueError(f"{wn}: unexpected raw byte span ({w_len}, {s_len})")
++                # Use sequential file reads instead of safetensors mmap to avoid Windows/SMB >90 GiB mmap AVs
++                with open(wpart, "rb") as fw, open(spart, "rb") as fs:
++                    fw.seek(w_off)
++                    fs.seek(s_off)
++                    rem = rows
++                    while rem > 0:
++                        nr = min(rem, chunk_rows)
++                        rem -= nr
++                        wb = fw.read(nr * dim)
++                        sb = fs.read(nr * n_blks)
++                        if len(wb) != nr * dim or len(sb) != nr * n_blks:
++                            raise IOError(f"{wn}: short read ({len(wb)}/{nr * dim}, {len(sb)}/{nr * n_blks})")
++                        q_np = np.frombuffer(wb, dtype=np.uint8).reshape(-1, 32)
++                        e_np = np.frombuffer(sb, dtype=np.uint8).reshape(-1, 1)
 +                        if mode == "mxfp8":
-+                            yield torch.cat((e, q), dim=1).contiguous().numpy()
++                            yield np.ascontiguousarray(np.concatenate((e_np, q_np), axis=1))
 +                        else:
-+                            _e8m0_check(e.numpy(), sn)
-+                            v = (q.view(torch.float8_e4m3fn).float() * torch.exp2(e.float() - 127)).reshape(-1, dim)
++                            _e8m0_check(e_np, sn)
++                            q_t = torch.from_numpy(q_np.copy()).view(torch.float8_e4m3fn).float()
++                            e_t = torch.from_numpy(e_np.copy()).float()
++                            v = (q_t * torch.exp2(e_t - 127)).reshape(-1, dim)
 +                            yield (v if mode == "f32" else v.bfloat16()).view(torch.uint8).numpy()
 +
 +        if mode == "mxfp8":

@@ -15,7 +15,7 @@
 | `common/speculative.cpp` | `streammoe-macros.patch` | 4 | `stmoe_routeb_spec_top.frag`, `stmoe_routeb_spec_body.frag`, `stmoe_routeb_spec_draft.frag` | [context-and-speculative.md](context-and-speculative.md) |
 | `common/speculative.h` | `streammoe-macros.patch` | 1 | `stmoe_routeb_spec_stats_decl.frag` | [context-and-speculative.md](context-and-speculative.md) |
 | `conversion/base.py` | `mxfp8.patch` | 2 | - | [mxfp8.md](mxfp8.md) |
-| `conversion/deepseek41.py` | `mxfp8.patch` | 2 | - | [mxfp8.md](mxfp8.md) |
+| `conversion/deepseek41.py` | `mxfp8.patch` | 1 | - | [mxfp8.md](mxfp8.md) |
 | `convert_hf_to_gguf.py` | `mxfp8.patch` | 2 | - | [mxfp8.md](mxfp8.md) |
 | `ggml/include/ggml.h` | `mxfp8.patch` | 1 | - | [mxfp8.md](mxfp8.md) |
 | `ggml/src/ggml-alloc.c` | `route-b-inject.patch` | 1 | - | [scheduler-and-alloc.md](scheduler-and-alloc.md) |
