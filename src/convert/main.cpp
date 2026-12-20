@@ -67,6 +67,8 @@ int main(int argc, char** argv) {
             else if (a == "--format") format = next();
             else if (a == "--chunks") opts.chunks = std::atoi(next().c_str());
             else if (a == "--ratio") opts.ratio = parse_ratio(next());
+            else if (a == "--exclude-ple") opts.exclude_ple = true;
+            else if (a == "--only-ple") opts.only_ple = true;
             else throw std::runtime_error("unknown arg: " + a);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[convert] %s\n", e.what());
@@ -75,13 +77,21 @@ int main(int argc, char** argv) {
     }
     if (model.empty() || out.empty()) {
         std::fprintf(stderr,
-            "usage: stream_moe_convert -m <model> -o <out> [--format v2|v3|v3chunk] [--chunks N] [--ratio a:b:c]\n");
+            "usage: stream_moe_convert -m <model> -o <out> [--format v2|v3|v3chunk] [--chunks N] [--ratio a:b:c] [--exclude-ple|--only-ple]\n");
+        return 2;
+    }
+    if (opts.exclude_ple && opts.only_ple) {
+        std::fprintf(stderr, "[convert] --exclude-ple and --only-ple are mutually exclusive\n");
         return 2;
     }
     if (format == "v2") opts.target = convert_opts_t::target_t::V2;
     else if (format == "v3") opts.target = convert_opts_t::target_t::V3;
     else if (format == "v3chunk") opts.target = convert_opts_t::target_t::V3_CHUNK;
     else { std::fprintf(stderr, "[convert] --format must be v2|v3|v3chunk\n"); return 2; }
+    if (opts.only_ple && opts.target == convert_opts_t::target_t::V2) {
+        std::fprintf(stderr, "[convert] --only-ple requires --format v3 or v3chunk\n");
+        return 2;
+    }
 
     try {
         const std::vector<std::string> paths = split_semicolon(model);

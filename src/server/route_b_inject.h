@@ -35,7 +35,8 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
     const char* dense_placement,
     bool warmup = true,
     const char* ple_cache = nullptr,
-    bool preload = false);
+    bool preload = false,
+    const std::vector<std::string>& ple_files = {});
 
 // Fill a dense tensor from its GGUF source segments via the shared DIO engine
 // (route B owns loading, all models). Called by the llama.cpp loader for every
@@ -72,5 +73,8 @@ LLAMA_API size_t route_b_format_perf_delta(char* buf, size_t buf_sz);
 // native expert_used_count, fill `out_override` with `<arch>.expert_used_count`
 // and return true. Returns false when no override is needed.
 LLAMA_API bool route_b_flex_kv_override(const char* model_path, llama_model_kv_override* out_override);
+
+// Last fatal setup error from route_b_setup() (empty on success or dense no-op).
+LLAMA_API const char * route_b_last_error();
 
 } // namespace stream_moe

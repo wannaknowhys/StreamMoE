@@ -146,6 +146,21 @@
         }
     ));
     add_opt(common_arg(
+        {"--ple-file"}, "PATHS",
+        "StreamMoE: external PLE/Engram GGUF file(s) (semicolon- or comma-joined; supports original 00002 shard, ple-v3, or ple-v3 chunks)",
+        [](common_params & params, const std::string & value) {
+            params.ple_files.clear();
+            size_t start = 0;
+            while (start <= value.size()) {
+                size_t sep = value.find_first_of(";,", start);
+                std::string tok = value.substr(start, sep == std::string::npos ? std::string::npos : sep - start);
+                if (!tok.empty()) params.ple_files.push_back(tok);
+                if (sep == std::string::npos) break;
+                start = sep + 1;
+            }
+        }
+    ));
+    add_opt(common_arg(
         {"--prompt-log"}, "PATH",
         "StreamMoE: append every /v1/chat/completions request body to this file",
         [](common_params & params, const std::string & value) {

@@ -16,6 +16,7 @@
     std::string dense_placement;
     std::string draft_dense_placement;
     std::string ple_cache;            // bounded RAM + DIO PLE/Engram row cache (e.g. RAM:2048)
+    std::vector<std::string> ple_files; // external PLE GGUF file(s): original 00002, ple-v3, or ple-v3 chunks
 
     std::vector<std::string> route_b_placement_options;
     std::vector<std::string> route_b_draft_placement_options;
@@ -68,6 +69,9 @@
         }
         if (!ple_cache.empty() && !expert_backend) {
             return "--ple-cache requires --expert-backend.";
+        }
+        if (!ple_files.empty() && !expert_backend) {
+            return "--ple-file requires --expert-backend.";
         }
         if (!expert_backend) {
             return {};

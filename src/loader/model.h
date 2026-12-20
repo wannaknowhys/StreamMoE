@@ -79,6 +79,7 @@ struct model_t {
     uint32_t n_expert     = 0;
     uint32_t n_expert_used = 0;
     bool     incomplete   = false; // chunk (incomplete=1)
+    bool     external_ple = false; // per_layer_token_embd.weight data lives in an external GGUF
 
     std::vector<std::string> files;      // source file paths, indexed by src_seg.file
     std::vector<uint64_t>    data_offs;  // per-file GGUF data-area offset (header end, aligned)

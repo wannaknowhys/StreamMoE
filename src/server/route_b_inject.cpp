@@ -192,8 +192,11 @@ size_t vram_alloc_group(model_pool_t* pool, const std::string& dev, ggml_backend
 
 std::vector<std::unique_ptr<model_pool_t>> g_pools;
 std::shared_ptr<async_dio_engine> g_shared_dio;   // one IOCP engine for all pools
+std::string g_route_b_last_error;
 
 } // namespace
+
+LLAMA_API const char * route_b_last_error() { return g_route_b_last_error.c_str(); }
 
 LLAMA_API llama_model_tensor_buft_override* route_b_setup(
     const char* model_path,
@@ -203,7 +206,9 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
     const char* dense_placement,
     bool warmup,
     const char* ple_cache_spec,
-    bool preload) {
+    bool preload,
+    const std::vector<std::string>& ple_files) {
+    g_route_b_last_error.clear();
     sm_tmr::timer _t("route_b_setup");
     for (const auto& p : g_pools) {
         if (p->model_path == model_path) {
@@ -228,12 +233,24 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
     }
 
     try {
-        // v2-chunk: full strip file list = main -m file + extra files
+        // Partition extra_files into main v2/v3-chunk strips vs auto-detected standalone PLE GGUFs.
         std::vector<std::string> paths;
+        std::vector<std::string> auto_ple_files;
         paths.reserve(1 + extra_files.size());
         paths.push_back(model_path);
-        for (const auto& f : extra_files) paths.push_back(f);
+        for (const auto& f : extra_files) {
+            if (is_standalone_ple_gguf(f)) {
+                auto_ple_files.push_back(f);
+            } else {
+                paths.push_back(f);
+            }
+        }
         model_t m = parse_model(paths);
+        if (m.external_ple && ple_files.empty() && auto_ple_files.empty()) {
+            g_route_b_last_error = "route B: model has stream_moe.external_ple=1 but no external PLE was supplied (pass --ple-file or include PLE in --expert-files)";
+            std::fprintf(stderr, "%s\n", g_route_b_last_error.c_str());
+            return nullptr;
+        }
         pool->topo = std::make_unique<moe_model_topology_t>(build_topology(m, paths[0]));
         if (pool->topo->n_expert == 0) {
             std::fprintf(stderr, "route B: dense model - expert backend is a no-op\n");
@@ -477,28 +494,88 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
         stream_moe_backend_set_threads(threads);
 
         pool->overrides.push_back({ ".*_exps\\.weight", pool->buft });
-        if (ple_cache_spec && *ple_cache_spec) {
-            size_t ple_bytes = 0;
-            bool ple_enabled = false;
-            std::string ple_err;
-            if (!parse_ple_cache_spec(ple_cache_spec, ple_bytes, ple_enabled, ple_err)) {
-                std::fprintf(stderr, "route B: %s\n", ple_err.c_str());
-                return nullptr;
+        // Resolve external PLE source: explicit --ple-file takes precedence over
+        // standalone PLE GGUFs auto-detected inside --expert-files.
+        std::vector<std::string> resolved_ple_files;
+        if (!ple_files.empty()) {
+            resolved_ple_files = ple_files;
+            if (!auto_ple_files.empty()) {
+                std::fprintf(stderr, "route B: both --ple-file and PLE in --expert-files given; using --ple-file\n");
+            }
+        } else if (!auto_ple_files.empty()) {
+            resolved_ple_files = auto_ple_files;
+        }
+
+        const bool has_ext_ple_files = !resolved_ple_files.empty();
+        if (m.external_ple && !has_ext_ple_files) {
+            g_route_b_last_error = "route B: model has stream_moe.external_ple=1 but no external PLE was supplied (pass --ple-file or include PLE in --expert-files)";
+            std::fprintf(stderr, "%s\n", g_route_b_last_error.c_str());
+            return nullptr;
+        }
+
+        const bool want_ple = (ple_cache_spec && *ple_cache_spec) || has_ext_ple_files || m.external_ple;
+        if (want_ple) {
+            size_t ple_bytes = 2048ull * 1024ull * 1024ull;
+            bool ple_enabled = true;
+            if (ple_cache_spec && *ple_cache_spec) {
+                std::string ple_err;
+                if (!parse_ple_cache_spec(ple_cache_spec, ple_bytes, ple_enabled, ple_err)) {
+                    std::fprintf(stderr, "route B: %s\n", ple_err.c_str());
+                    return nullptr;
+                }
+                if (!ple_enabled && (has_ext_ple_files || m.external_ple)) {
+                    std::fprintf(stderr, "route B: external PLE requires --ple-cache enabled\n");
+                    return nullptr;
+                }
+            } else {
+                std::fprintf(stderr, "route B: external PLE active without --ple-cache; defaulting to RAM:2048\n");
             }
             if (ple_enabled) {
                 const dense_tensor_t* ple_dt = nullptr;
                 for (const auto& dt : m.dense) {
                     if (dt.name == "per_layer_token_embd.weight") { ple_dt = &dt; break; }
                 }
-                if (ple_dt && ple_dt->ne[0] > 0 && ple_dt->ne[1] > 0 && !ple_dt->srcs.empty()) {
+                if (!ple_dt || ple_dt->ne[0] <= 0 || ple_dt->ne[1] <= 0) {
+                    if (has_ext_ple_files) {
+                        std::fprintf(stderr, "route B: external PLE supplied but model has no per_layer_token_embd.weight\n");
+                        return nullptr;
+                    }
+                    std::fprintf(stderr, "route B: --ple-cache ignored (model has no per_layer_token_embd.weight)\n");
+                } else {
                     ple_cache_config_t pcfg;
                     pcfg.budget_bytes = ple_bytes;
                     pcfg.n_rows       = static_cast<uint64_t>(ple_dt->ne[1]);
                     pcfg.ne0          = ple_dt->ne[0];
-                    pcfg.type         = static_cast<ggml_type>(ple_dt->type);
-                    pcfg.row_bytes    = ggml_row_size(pcfg.type, pcfg.ne0);
-                    pcfg.srcs         = ple_dt->srcs;
-                    pcfg.shard_paths  = m.files;
+                    if (has_ext_ple_files) {
+                        external_ple_t ext = parse_external_ple(resolved_ple_files);
+                        if (ext.ne[0] != ple_dt->ne[0] || ext.ne[1] != ple_dt->ne[1]) {
+                            g_route_b_last_error = "route B: external PLE shape mismatch";
+                            std::fprintf(stderr, "route B: external PLE shape mismatch: got [%lld, %lld], model expects [%lld, %lld]\n",
+                                         (long long)ext.ne[0], (long long)ext.ne[1],
+                                         (long long)ple_dt->ne[0], (long long)ple_dt->ne[1]);
+                            return nullptr;
+                        }
+                        if (ext.type != ple_dt->type) {
+                            std::fprintf(stderr, "route B: external PLE type override: %s (model header: %s)\n",
+                                         ggml_type_name(static_cast<ggml_type>(ext.type)),
+                                         ggml_type_name(static_cast<ggml_type>(ple_dt->type)));
+                        }
+                        pcfg.type        = static_cast<ggml_type>(ext.type);
+                        pcfg.row_bytes   = ggml_row_size(pcfg.type, pcfg.ne0);
+                        pcfg.srcs        = std::move(ext.srcs);
+                        pcfg.shard_paths = std::move(ext.shard_paths);
+                        std::fprintf(stderr, "route B: bound external PLE (%zu shard(s), %s, %llu rows)\n",
+                                     pcfg.shard_paths.size(), ggml_type_name(pcfg.type),
+                                     (unsigned long long)pcfg.n_rows);
+                    } else if (!ple_dt->srcs.empty()) {
+                        pcfg.type        = static_cast<ggml_type>(ple_dt->type);
+                        pcfg.row_bytes   = ggml_row_size(pcfg.type, pcfg.ne0);
+                        pcfg.srcs        = ple_dt->srcs;
+                        pcfg.shard_paths = m.files;
+                    } else {
+                        std::fprintf(stderr, "route B: per_layer_token_embd.weight has no source segments\n");
+                        return nullptr;
+                    }
                     pool->ple = std::make_unique<ple_cache>();
                     if (!pool->ple->init(pcfg)) {
                         std::fprintf(stderr, "route B: PLE cache init failed\n");
@@ -512,8 +589,6 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
                     stream_moe_backend_bind_ple_cache(pool->ple_buft, pool->ple.get());
                     pool->dense_srcs.erase("per_layer_token_embd.weight");
                     pool->overrides.push_back({ "^per_layer_token_embd\\.weight$", pool->ple_buft });
-                } else {
-                    std::fprintf(stderr, "route B: --ple-cache ignored (model has no per_layer_token_embd.weight)\n");
                 }
             }
         }
@@ -608,7 +683,8 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
         g_pools.push_back(std::move(pool));
         return g_pools.back()->overrides.data();
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "route B: setup failed: %s\n", e.what());
+        g_route_b_last_error = std::string("route B: setup failed: ") + e.what();
+        std::fprintf(stderr, "%s\n", g_route_b_last_error.c_str());
         return nullptr;
     }
 }

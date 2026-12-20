@@ -110,8 +110,13 @@ void set_str_arr(gguf_context* dst, const char* key, const std::vector<std::stri
 }
 
 // ---------- tensor ordering ----------
+static bool is_ple_name(const std::string& name) {
+    return name == "per_layer_token_embd.weight";
+}
+
 struct item_t {
     bool is_expert = false;
+    bool is_external_ple = false;
     const dense_tensor_t*  d = nullptr;
     const expert_tensor_t* e = nullptr;
     uint64_t size = 0;
@@ -120,10 +125,15 @@ struct item_t {
     int32_t type = 0;
 };
 
-std::vector<item_t> order_items(const model_t& model, convert_opts_t::target_t target) {
+std::vector<item_t> order_items(const model_t& model, convert_opts_t::target_t target, bool exclude_ple) {
     std::vector<item_t> items;
     items.reserve(model.dense.size() + model.expert.size());
+    const dense_tensor_t* ext_ple = nullptr;
     auto push_dense = [&](const dense_tensor_t& d) {
+        if (exclude_ple && is_ple_name(d.name)) {
+            ext_ple = &d;
+            return;
+        }
         item_t it; it.is_expert = false; it.d = &d; it.size = d.size;
         it.name = d.name.c_str(); it.ne = d.ne; it.type = d.type;
         items.push_back(it);
@@ -155,6 +165,13 @@ std::vector<item_t> order_items(const model_t& model, convert_opts_t::target_t t
         it.name = e.name.c_str(); it.ne = e.ne; it.type = e.type;
         items.push_back(it);
     }
+    if (ext_ple) {
+        // Keep tensor_info at the very end so llama.cpp sees PLE in graph build
+        // while zero bytes are written for it in the main V3/V3C file.
+        item_t it; it.is_expert = false; it.is_external_ple = true; it.d = ext_ple; it.size = ext_ple->size;
+        it.name = ext_ple->name.c_str(); it.ne = ext_ple->ne; it.type = ext_ple->type;
+        items.push_back(it);
+    }
     return items;
 }
 
@@ -176,15 +193,17 @@ struct plan_t {
     std::vector<uint64_t> block_off, block_size;
     std::vector<std::vector<size_t>> layer_experts; // model.expert indices per layer
     uint64_t blocks_start = 0;
+    bool has_external_ple = false;
 };
 
 void add_section(std::vector<uint64_t>& flat, uint32_t layer, uint64_t off, uint64_t size) {
     flat.push_back(layer); flat.push_back(off); flat.push_back(size);
 }
 
-plan_t build_plan(const model_t& model, convert_opts_t::target_t target) {
+plan_t build_plan(const model_t& model, convert_opts_t::target_t target, bool exclude_ple) {
     plan_t p;
-    p.items = order_items(model, target);
+    p.items = order_items(model, target, exclude_ple);
+    for (const auto& it : p.items) if (it.is_external_ple) p.has_external_ple = true;
 
     // logical offsets: gguf pads each tensor to alignment
     p.off.resize(p.items.size());
@@ -237,7 +256,7 @@ plan_t build_plan(const model_t& model, convert_opts_t::target_t target) {
     // v3 category sections + block start
     uint64_t real_end = 0;
     for (size_t i = 0; i < p.items.size(); ++i)
-        if (!p.items[i].is_expert) real_end = std::max(real_end, p.off[i] + p.items[i].size);
+        if (!p.items[i].is_expert && !p.items[i].is_external_ple) real_end = std::max(real_end, p.off[i] + p.items[i].size);
     p.blocks_start = sm_align_up(real_end, ALIGN);
     // rebase blocks to start after the dense sections
     for (auto& o : p.block_off) o += p.blocks_start;
@@ -248,7 +267,7 @@ plan_t build_plan(const model_t& model, convert_opts_t::target_t target) {
         uint64_t g_first = UINT64_MAX, g_last = 0;
         for (size_t i = 0; i < p.items.size(); ++i) {
             const auto& it = p.items[i];
-            if (it.is_expert || it.d->category != tensor_category_t::DENSE_GLOBAL) continue;
+            if (it.is_expert || it.is_external_ple || it.d->category != tensor_category_t::DENSE_GLOBAL) continue;
             g_first = std::min(g_first, p.off[i]);
             g_last = std::max(g_last, p.off[i] + it.size);
         }
@@ -354,6 +373,9 @@ gguf_context* make_header(const model_t& model, const plan_t& p, bool is_v3,
         set_u64_arr(dst, "stream_moe.expert_branch_counts", bcounts);
     }
     gguf_set_val_u32(dst, "stream_moe.branch_align", 1);
+    if (p.has_external_ple) {
+        gguf_set_val_u32(dst, "stream_moe.external_ple", 1);
+    }
     if (chunk_slices) {
         gguf_set_val_u32(dst, "stream_moe.chunk_no", static_cast<uint32_t>(chunk_no));
         gguf_set_val_u32(dst, "stream_moe.chunk_total", static_cast<uint32_t>(chunk_total));
@@ -435,15 +457,15 @@ void do_fill(const std::string& out, uint64_t data_offset,
 }
 
 // ---------- v2 / v3 single-file ----------
-void write_single(const model_t& model, const std::string& out, convert_opts_t::target_t target) {
-    const plan_t p = build_plan(model, target);
+void write_single(const model_t& model, const std::string& out, convert_opts_t::target_t target, bool exclude_ple) {
+    const plan_t p = build_plan(model, target, exclude_ple);
     write_header_to(model, p, target != convert_opts_t::target_t::V2, out, nullptr, 0, 0);
     const uint64_t data_offset = sm_align_up(file_size(out), ALIGN);
 
     std::vector<copy_op_t> ops;
     for (size_t i = 0; i < p.items.size(); ++i) {
         const auto& it = p.items[i];
-        if (it.is_expert) continue;
+        if (it.is_expert || it.is_external_ple) continue;
         for (const auto& s : it.d->srcs) ops.push_back({ s.file, s.off, s.len, p.off[i] + s.in_off });
     }
     for (size_t bi = 0; bi < p.block_off.size(); ++bi) {
@@ -483,7 +505,7 @@ std::vector<unit_t> build_units(const model_t& model, const plan_t& p) {
         unit_t u; u.off = p.dense_global[0]; u.size = p.dense_global[1];
         for (size_t i = 0; i < p.items.size(); ++i) {
             const auto& it = p.items[i];
-            if (it.is_expert || it.d->category != tensor_category_t::DENSE_GLOBAL) continue;
+            if (it.is_expert || it.is_external_ple || it.d->category != tensor_category_t::DENSE_GLOBAL) continue;
             u.content.push_back({ p.off[i] - u.off, it.size, &it.d->srcs });
         }
         units.push_back(u);
@@ -552,8 +574,8 @@ int infer_chunk_pad_width(const std::string& input_path) {
 }
 
 void write_v3_chunk(const model_t& model, const std::string& outBase, int N,
-                    const std::vector<int>& ratio, int pad) {
-    const plan_t p = build_plan(model, convert_opts_t::target_t::V3);
+                    const std::vector<int>& ratio, int pad, bool exclude_ple) {
+    const plan_t p = build_plan(model, convert_opts_t::target_t::V3, exclude_ple);
     const std::vector<unit_t> units = build_units(model, p);
 
     // per-file per-unit strip counts
@@ -610,15 +632,99 @@ void write_v3_chunk(const model_t& model, const std::string& outBase, int N,
 
 } // namespace
 
-void convert_model(const model_t& model, const convert_opts_t& opts, const std::string& out) {
+// ---------- standalone PLE (single or chunked ple-v3) ----------
+static void write_ple_header_to(const dense_tensor_t& ple, const std::string& out,
+                         const std::vector<uint64_t>* chunk_slices, int chunk_no, int chunk_total) {
+    gguf_context* dst = gguf_init_with_alignment(ALIGN);
+    gguf_set_val_u32(dst, "general.alignment", static_cast<uint32_t>(ALIGN));
+    gguf_set_val_str(dst, "stream_moe.layout", "ple-v3");
+    gguf_set_val_u32(dst, "stream_moe.ple_only", 1);
+    if (chunk_slices) {
+        gguf_set_val_u32(dst, "stream_moe.chunk_no", static_cast<uint32_t>(chunk_no));
+        gguf_set_val_u32(dst, "stream_moe.chunk_total", static_cast<uint32_t>(chunk_total));
+        gguf_set_val_u32(dst, "stream_moe.incomplete", 1);
+        set_u64_arr(dst, "stream_moe.chunk_slices", *chunk_slices);
+    }
+    ggml_init_params gp = { 4 * 1024 * 1024, nullptr, true };
+    ggml_context* gctx = ggml_init(gp);
+    if (!gctx) { gguf_free(dst); throw std::runtime_error("ggml_init failed"); }
+    int nd = 1; int64_t ne[4] = { 1, 1, 1, 1 };
+    for (int d = 0; d < 4; ++d) ne[d] = ple.ne[d];
+    for (int d = 3; d >= 1; --d) if (ne[d] != 1) { nd = d + 1; break; }
+    ggml_tensor* gt = ggml_new_tensor(gctx, static_cast<ggml_type>(ple.type), nd, ne);
+    if (!gt) { ggml_free(gctx); gguf_free(dst); throw std::runtime_error("ggml_new_tensor failed for PLE"); }
+    ggml_set_name(gt, ple.name.c_str());
+    gguf_add_tensor(dst, gt);
+    ggml_free(gctx);
+    if (!gguf_write_to_file(dst, out.c_str(), /*only_meta=*/ true)) {
+        gguf_free(dst);
+        throw std::runtime_error("gguf_write_to_file failed: " + out);
+    }
+    gguf_free(dst);
+}
+
+static void write_ple_only(const model_t& model, const convert_opts_t& opts, const std::string& out) {
+    const dense_tensor_t* ple = nullptr;
+    for (const auto& d : model.dense) {
+        if (is_ple_name(d.name)) { ple = &d; break; }
+    }
+    if (!ple || ple->srcs.empty()) {
+        throw std::runtime_error("--only-ple: source model has no per_layer_token_embd.weight data");
+    }
+    const uint64_t aligned_sz = sm_align_up(ple->size, ALIGN);
     if (opts.target == convert_opts_t::target_t::V3_CHUNK) {
         if (opts.chunks < 1) throw std::runtime_error("chunks must be >= 1");
         const std::filesystem::path op(out);
         if (!op.parent_path().empty()) std::filesystem::create_directories(op.parent_path());
         const int pad = infer_chunk_pad_width(model.files.empty() ? std::string() : model.files[0]);
-        write_v3_chunk(model, out, opts.chunks, opts.ratio, pad);
+        const std::vector<int> sp = sm_split_blocks(aligned_sz / ALIGN, opts.chunks, opts.ratio);
+        std::vector<content_item_t> content = { { 0u, ple->size, &ple->srcs } };
+        uint64_t bStart = 0;
+        for (int i = 0; i < opts.chunks; ++i) {
+            const std::string cpath = out + "-" + zero_pad(i + 1, pad) + ".gguf";
+            const std::vector<uint64_t> cs = { static_cast<uint64_t>(sp[i]) };
+            write_ple_header_to(*ple, cpath, &cs, i, opts.chunks);
+            const uint64_t data_offset = sm_align_up(file_size(cpath), ALIGN);
+            const uint64_t stripLen = static_cast<uint64_t>(sp[i]) * ALIGN;
+            const uint64_t logStart = bStart * ALIGN;
+            bStart += static_cast<uint64_t>(sp[i]);
+            std::vector<copy_op_t> ops;
+            content_to_ops(content, logStart, stripLen, 0u, ops);
+            do_copy(cpath, data_offset, model.files, ops);
+            uint64_t covered_end = 0;
+            for (const auto& op_i : ops) covered_end = std::max(covered_end, op_i.dst_rel + op_i.len);
+            if (covered_end < stripLen) {
+                do_fill(cpath, data_offset, { { covered_end, stripLen - covered_end } });
+            }
+        }
     } else {
-        write_single(model, out, opts.target);
+        const std::filesystem::path op(out);
+        if (!op.parent_path().empty()) std::filesystem::create_directories(op.parent_path());
+        write_ple_header_to(*ple, out, nullptr, 0, 0);
+        const uint64_t data_offset = sm_align_up(file_size(out), ALIGN);
+        std::vector<copy_op_t> ops;
+        for (const auto& s : ple->srcs) ops.push_back({ s.file, s.off, s.len, s.in_off });
+        do_copy(out, data_offset, model.files, ops);
+        if (ple->size < aligned_sz) {
+            do_fill(out, data_offset, { { ple->size, aligned_sz - ple->size } });
+        }
+    }
+}
+
+void convert_model(const model_t& model, const convert_opts_t& opts, const std::string& out) {
+    if (opts.only_ple) {
+        write_ple_only(model, opts, out);
+        return;
+    }
+    const bool excl_ple = opts.exclude_ple || model.external_ple;
+    if (opts.target == convert_opts_t::target_t::V3_CHUNK) {
+        if (opts.chunks < 1) throw std::runtime_error("chunks must be >= 1");
+        const std::filesystem::path op(out);
+        if (!op.parent_path().empty()) std::filesystem::create_directories(op.parent_path());
+        const int pad = infer_chunk_pad_width(model.files.empty() ? std::string() : model.files[0]);
+        write_v3_chunk(model, out, opts.chunks, opts.ratio, pad, excl_ple);
+    } else {
+        write_single(model, out, opts.target, excl_ple);
     }
 }
 

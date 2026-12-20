@@ -297,6 +297,7 @@ model_t parse_model(const std::vector<std::string>& paths) {
         model.layout = model_layout_t::ORIGINAL;
     }
     model.incomplete = incomplete;
+    model.external_ple = kv_int(ctx0, "stream_moe.external_ple", 0) == 1;
     model.n_layer = static_cast<uint32_t>(kv_int(ctx0, (model.arch + ".block_count").c_str(),
                                        kv_int(ctx0, "block_count", 0)));
     model.n_expert = static_cast<uint32_t>(kv_int(ctx0, (model.arch + ".expert_count").c_str(),
@@ -410,7 +411,10 @@ model_t parse_model(const std::vector<std::string>& paths) {
                 if (cat == tensor_category_t::DENSE_LAYER || cat == tensor_category_t::EXPERT_META) {
                     dt.layer = sm_layer_of(name);
                 }
-                if (!model.incomplete) {
+                if (model.external_ple && name == "per_layer_token_embd.weight") {
+                    // External PLE: keep tensor_info metadata, leave srcs empty
+                    // so route_b binds it from --ple-file or --expert-files.
+                } else if (!model.incomplete) {
                     dt.srcs.push_back({ 0, toff, tsize, 0 });
                 } else if (model.is_v3()) {
                     // map the tensor into its v3 chunk unit
@@ -497,6 +501,113 @@ model_t parse_model(const std::vector<std::string>& paths) {
 
 model_t parse_model_path(const std::string& main_path) {
     return parse_model(std::vector<std::string>{ main_path });
+}
+
+bool is_standalone_ple_gguf(const std::string& path) {
+    const gguf_init_params params{ /*no_alloc=*/ true, /*ctx=*/ nullptr };
+    gguf_context* ctx = gguf_init_from_file(path.c_str(), params);
+    if (!ctx) return false;
+    const std::string layout = kv_str(ctx, "stream_moe.layout", "");
+    const bool ple_only = (layout == "ple-v3") || (kv_int(ctx, "stream_moe.ple_only", 0) == 1);
+    const int nt = gguf_get_n_tensors(ctx);
+    bool match = ple_only;
+    if (!match && layout.empty() && nt == 1) {
+        const char* tname = gguf_get_tensor_name(ctx, 0);
+        if (tname && std::string(tname) == "per_layer_token_embd.weight") {
+            match = true;
+        }
+    }
+    gguf_free(ctx);
+    return match;
+}
+
+external_ple_t parse_external_ple(const std::vector<std::string>& paths) {
+    if (paths.empty()) throw std::runtime_error("parse_external_ple: no paths");
+    const gguf_init_params params{ /*no_alloc=*/ true, /*ctx=*/ nullptr };
+    gguf_context* ctx0 = gguf_init_from_file(paths[0].c_str(), params);
+    if (!ctx0) throw std::runtime_error("parse_external_ple: cannot open " + paths[0]);
+
+    const std::string layout = kv_str(ctx0, "stream_moe.layout", "");
+    const bool incomplete = kv_int(ctx0, "stream_moe.incomplete", 0) == 1;
+
+    std::vector<std::string> files = paths;
+    if (incomplete && files.size() == 1) {
+        const uint32_t chunk_total = static_cast<uint32_t>(kv_int(ctx0, "stream_moe.chunk_total", 1));
+        const uint32_t chunk_no    = static_cast<uint32_t>(kv_int(ctx0, "stream_moe.chunk_no", 0));
+        if (chunk_total > 1) {
+            files = discover_chunk_files(paths[0], chunk_no, chunk_total);
+        }
+    }
+
+    // Locate per_layer_token_embd.weight metadata in file 0.
+    int ple_tid = -1;
+    const int nt0 = gguf_get_n_tensors(ctx0);
+    for (int i = 0; i < nt0; ++i) {
+        const char* tname = gguf_get_tensor_name(ctx0, i);
+        if (tname && std::string(tname) == "per_layer_token_embd.weight") {
+            ple_tid = i;
+            break;
+        }
+    }
+    if (ple_tid < 0) {
+        gguf_free(ctx0);
+        throw std::runtime_error("parse_external_ple: per_layer_token_embd.weight not found in " + paths[0]);
+    }
+
+    external_ple_t out;
+    out.size = gguf_get_tensor_size(ctx0, ple_tid);
+    out.type = static_cast<int32_t>(gguf_get_tensor_type(ctx0, ple_tid));
+    const int64_t* ne = gguf_get_tensor_ne(ctx0, ple_tid);
+    for (int d = 0; d < 4; ++d) out.ne[d] = ne[d];
+
+    if (!incomplete) {
+        const uint64_t doff = gguf_get_data_offset(ctx0);
+        const uint64_t toff = static_cast<uint64_t>(gguf_get_tensor_offset(ctx0, ple_tid));
+        out.shard_paths.push_back(files[0]);
+        out.srcs.push_back({ 0u, doff + toff, out.size, 0u });
+        gguf_free(ctx0);
+        return out;
+    }
+    gguf_free(ctx0);
+
+    // Chunked ple-v3: collect (chunk_no, path, data_off, blocks) and sort by chunk_no.
+    struct ple_chunk_t {
+        uint32_t chunk_no;
+        std::string path;
+        uint64_t data_off;
+        uint64_t blocks;
+    };
+    std::vector<ple_chunk_t> chunks;
+    chunks.reserve(files.size());
+    for (const auto& fp : files) {
+        gguf_context* fc = gguf_init_from_file(fp.c_str(), params);
+        if (!fc) throw std::runtime_error("parse_external_ple: cannot open chunk " + fp);
+        const uint32_t cno = static_cast<uint32_t>(kv_int(fc, "stream_moe.chunk_no", static_cast<int64_t>(chunks.size())));
+        std::vector<uint64_t> cs;
+        kv_u64_arr(fc, "stream_moe.chunk_slices", cs);
+        const uint64_t doff = gguf_get_data_offset(fc);
+        gguf_free(fc);
+        if (cs.empty()) throw std::runtime_error("parse_external_ple: missing stream_moe.chunk_slices in " + fp);
+        chunks.push_back({ cno, fp, doff, cs[0] });
+    }
+    std::sort(chunks.begin(), chunks.end(),
+              [](const ple_chunk_t& a, const ple_chunk_t& b) { return a.chunk_no < b.chunk_no; });
+
+    constexpr uint64_t PLE_ALIGN = 4096;
+    uint64_t in_off = 0;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(chunks.size()); ++i) {
+        out.shard_paths.push_back(chunks[i].path);
+        const uint64_t strip_bytes = chunks[i].blocks * PLE_ALIGN;
+        if (strip_bytes == 0 || in_off >= out.size) continue;
+        const uint64_t take = std::min(strip_bytes, out.size - in_off);
+        out.srcs.push_back({ i, chunks[i].data_off, take, in_off });
+        in_off += take;
+    }
+    if (in_off < out.size) {
+        throw std::runtime_error("parse_external_ple: chunk slices cover " + std::to_string(in_off) +
+                                 " bytes, need " + std::to_string(out.size));
+    }
+    return out;
 }
 
 } // namespace stream_moe

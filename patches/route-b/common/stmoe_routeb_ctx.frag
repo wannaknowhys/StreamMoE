@@ -13,12 +13,17 @@
         // (llama_params_fit scratch). Our override must sit at the FRONT - the
         // loader reads from index 0 and stops at the first null pattern.
         params.tensor_buft_overrides.clear();
-        auto * ovr = stream_moe::route_b_setup(params.model.path.c_str(), params.expert_model_files, params.moe_expert_pools, params.cpuparams.n_threads, false, params.dense_placement.c_str(), params.moe_warmup, params.ple_cache.c_str(), params.moe_preload);
+        auto * ovr = stream_moe::route_b_setup(params.model.path.c_str(), params.expert_model_files, params.moe_expert_pools, params.cpuparams.n_threads, false, params.dense_placement.c_str(), params.moe_warmup, params.ple_cache.c_str(), params.moe_preload, params.ple_files);
         if (ovr) {
             for (auto * p = ovr; p->pattern != nullptr; ++p) {
                 params.tensor_buft_overrides.push_back(*p);
             }
             params.tensor_buft_overrides.push_back({ nullptr, nullptr }); // terminator
+        } else {
+            const char * rb_err = stream_moe::route_b_last_error();
+            if (rb_err && *rb_err) {
+                exit(1);
+            }
         }
         llama_model_kv_override flex_kvo{};
         if (stream_moe::route_b_flex_kv_override(params.model.path.c_str(), &flex_kvo)) {
