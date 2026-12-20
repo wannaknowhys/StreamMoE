@@ -29,7 +29,7 @@
 ### 2. CLI Argument Registration, Placement Validation, and Preset Tracking
 
 - **Upstream Anchor**: `common/arg.cpp` (`stmoe_routeb_arg_track_*.frag`, `stmoe_routeb_placement_check.frag`, `stmoe_routeb_args.frag`, `stmoe_prefill_args.frag`) and `common/preset.cpp` (`stmoe_routeb_preset_track.frag`).
-- **StreamMoE Invariant**: Route-B flags (`--expert-backend`, `--dense-placement`, `--expert-pools`, `--expert-files`, `--ple-cache`, `--draft-dense-placement`, `--draft-expert-pools`, `--no-moe-warmup`, `--prompt-log`) enforce mutual exclusion with standard llama.cpp placement flags (`-ngl`, `-ot`, `-fit`, etc.) by tracking CLI/env/preset provenance.
+- **StreamMoE Invariant**: Route-B flags (`--expert-backend`, `--dense-placement`, `--expert-pools`, `--expert-files`, `--ple-cache`, `--draft-dense-placement`, `--draft-expert-pools`, `--moe-warmup`, `--prompt-log`) enforce mutual exclusion with standard llama.cpp placement flags (`-ngl`, `-ot`, `-fit`, etc.) by tracking CLI/env/preset provenance.
 - **Breakage Mode on Upstream Change**: New upstream CLI flags (e.g. `--moe-cache-fit` `#34318`) or changes to `common_params_parse` / preset application can bypass conflict checks or collide with Route-B defaults (`--fit off`, `no_op_offload = true`).
 - **Verification**: Run CLI argument unit tests and verify conflicting placement flags are rejected cleanly.
 

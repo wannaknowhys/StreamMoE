@@ -123,19 +123,14 @@
         }
     ));
     add_opt(common_arg(
-        {"--no-moe-warmup"},
-        "StreamMoE: disable background .est-ordered expert pool warmup on startup",
-        [](common_params & params) {
-            params.moe_warmup = false;
-            params.moe_preload = false;
-        }
-    ));
-    add_opt(common_arg(
-        {"--moe-preload"},
-        "StreamMoE: block on startup until .est-ordered expert pool warmup (RAM + VRAM) completes before serving",
-        [](common_params & params) {
-            params.moe_warmup = true;
-            params.moe_preload = true;
+        {"--moe-warmup"}, "<off|bg|sync>",
+        "StreamMoE: .est-ordered expert pool startup warmup mode (default: bg). "
+        "off = disabled, bg = async background fill while idle, sync = block on startup until RAM+VRAM warmup completes",
+        [](common_params & params, const std::string & value) {
+            if (value != "off" && value != "bg" && value != "sync") {
+                throw std::invalid_argument("invalid --moe-warmup mode '" + value + "' (expected: off, bg, or sync)");
+            }
+            params.moe_warmup = value;
         }
     ));
     add_opt(common_arg(

@@ -23,8 +23,7 @@ StreamMoE uses an orthogonal **`[scope] x [resource]`** CLI design for Route B p
 | **MoE Expert Pools** | `--expert-pools` | `--draft-expert-pools` | `<DEV>:<MB>[,...]` | Multi-tier expert residency pools (e.g. `RAM:71680,Vulkan0:5120`). `0` = auto (main RAM: 75% free RAM; draft RAM: full resident, no eviction). |
 | **Multi-file Shards** | `--expert-files` | — | `path1;path2;...` | Semicolon-separated extra v2/v3-chunk strip files beyond `-m` (soft-RAID0). |
 | **PLE / Engram Cache** | `--ple-cache` | — | `RAM:<MB>` \| `direct` | Bounded RAM + Direct I/O cache for PLE/Engram tables (e.g. `RAM:2048`, Aging-LFU eviction, zero mmap); `direct` or `RAM:0` enables zero-cache direct-read mode. |
-| **Skip Startup Warmup** | `--no-moe-warmup` | *(shared)* | flag | Disables background `.est`-ordered expert pool warmup on startup. |
-| **Sync Startup Preload** | `--moe-preload` | *(shared)* | flag | Blocks on startup until `.est`-ordered expert pool warmup (RAM + VRAM) completes before serving (useful for warm first-turn benchmarks; default remains async background warmup). |
+| **Startup Warmup Mode** | `--moe-warmup` | *(shared)* | `<off\|bg\|sync>` | `.est`-ordered expert pool startup warmup mode (default: `bg`). `off` = disabled, `bg` = async background fill while idle, `sync` = block on startup until RAM + VRAM warmup completes before serving/running. |
 
 ### 2.2 Auxiliary & Debug Flags
 

@@ -49,7 +49,7 @@
 ## 主仓库 Fragment（`patches/route-b/common/` 与 `patches/tensor-dump/`）
 
 - **CLI 与参数接线**（`stmoe_routeb_args.frag`、`stmoe_routeb_common_params.frag`、`stmoe_routeb_ctx.frag`、`stmoe_routeb_ctx2.frag`、`stmoe_routeb_spec_draft.frag`）：
-  - 主模型：`--expert-backend`、`--dense-placement C1:<dev>,C2:<dev>[,KV:<dev>]`、`--expert-pools <DEV>:<MB>[,...]`、`--expert-files`、`--ple-cache <RAM:MB|direct>`、`--no-moe-warmup`、`--prompt-log`。
+  - 主模型：`--expert-backend`、`--dense-placement C1:<dev>,C2:<dev>[,KV:<dev>]`、`--expert-pools <DEV>:<MB>[,...]`、`--expert-files`、`--ple-cache <RAM:MB|direct>`、`--moe-warmup <off|bg|sync>`、`--prompt-log`。
   - 草稿模型：`--draft-dense-placement`、`--draft-expert-pools`。
   - 互斥与默认值：`--expert-backend` 下隐含 `--fit off` 与 `no_op_offload = true`（GPU dense 时按需重开 `op_offload`），并拒绝标准 llama.cpp 放置参数；`Vulkan*` 出现时自动抬升 `GGML_VK_FORCE_MAX_BUFFER_SIZE`。
 - **硬件 DMA 与统计导出**：`stmoe_routeb_vk_hostmap.frag`、`stmoe_routeb_vk_dma.frag`、`stmoe_routeb_cuda_dma.frag`、`stmoe_routeb_srv_timings_*.frag`、`stmoe_routeb_slot_stats_sync.frag` 等。

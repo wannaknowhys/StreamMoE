@@ -87,6 +87,10 @@
   - 所有测试脚本（`tools/run_export.js`、`baseline_regression/tools/verify_places.js`、`baseline_regression/run_baseline.bat`）内置**源码修改时间新鲜度拦截**（`tools/freshness_check.js`）。`run_baseline.bat` 现在同时检查 moe 与 upstream 两个二进制；任一早于源码修改时间即强行终止并报错提示，禁止通过篡改时间或跳过检查绕过。
   - 回归测试链路强制加入 CLI 混合池快速冒烟测试（`tools/smoke_cli.js`），必须覆盖用户典型场景（如 `RAM:8192,Vulkan0:5120` 混合池 + `llama-cli` 直跑推理），验证输出文本可读性，防止单靠服务端 dump 验证遗漏 CLI 推理错乱/胡话。
 
+## 修订（2026-12-20）
+
+- **设计方案前先盘点已有参数与环境变量**：在提出或设计新开关、命令行参数、环境变量或测试流程前，必须先核实已有参数规范与源码实现（`docs/CLI_PARAMETERS.md`、`patches/route-b/common/stmoe_routeb_args.frag` 及 `src/` 中已有 `std::getenv`），优先复用或整合现有机制，避免遗漏已有能力或重复造开关。
+
 ## 项目必知速记（2026-09-17 阅读重要文档后整理）
 
 - 文档包含历史方案和未同步 TODO，不能把旧命令、旧阶段结论直接当成当前实现。优先采用用户最新决定、本文修订与最新实测代码/日志；发生矛盾先核实，不凭旧稿回退功能。

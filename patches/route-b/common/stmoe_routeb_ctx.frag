@@ -28,7 +28,7 @@
                 params.model.shards.push_back(params.ple_files[0]);
             }
         }
-        auto * ovr = stream_moe::route_b_setup(params.model.path.c_str(), rb_extra, params.moe_expert_pools, params.cpuparams.n_threads, false, params.dense_placement.c_str(), params.moe_warmup, params.ple_cache.c_str(), params.moe_preload, params.ple_files);
+        auto * ovr = stream_moe::route_b_setup(params.model.path.c_str(), rb_extra, params.moe_expert_pools, params.cpuparams.n_threads, false, params.dense_placement.c_str(), params.moe_warmup != "off", params.ple_cache.c_str(), params.moe_warmup == "sync", params.ple_files);
         if (ovr) {
             for (auto * p = ovr; p->pattern != nullptr; ++p) {
                 params.tensor_buft_overrides.push_back(*p);
