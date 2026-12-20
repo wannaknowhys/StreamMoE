@@ -22,6 +22,7 @@ PATCH_FILES = [
     "patches/streammoe-macros.patch",
     "patches/tsc_timer.patch",
     "patches/route-b-inject.patch",
+    "patches/mxfp8.patch",
 ]
 CONTRACTS_DIR = ROOT / "docs" / "contracts"
 MAP_FILE = CONTRACTS_DIR / "PATCH_MAP.md"

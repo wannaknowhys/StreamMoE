@@ -107,3 +107,8 @@ git -C third_party/llama.cpp apply patches\streammoe-macros.patch patches\tsc_ti
 1. 小插入（钩子/几行调用）→ 不直接 patch vendored：R phase1 → phase1 加 include 锚点→ apply phase1 → 写 frag 内容（主仓库 patches/<phase>/）
 2. 大块逻辑 → 倾向主仓库独立 cpp（src/ 下，CMake STREAM_MOE_SRC 编入，像 route_b_chain.cpp），vendored 只锚点调用；或大块也 frag（include 大 frag 可行）
 3. **不得不直接改 vendored 时 → 先问用户**（不要自作主张积累欠账）
+
+### Phase 2（扩展数据类型）
+- `mxfp8.patch`：
+  - 新增自定义高位类型 `GGML_TYPE_MXFP8 = 144`（`QK_MXFP8 = 32`、`sizeof(block_mxfp8) = 33`，`1 × UE8M0 + 32 × FP8_E4M3`），供 DeepSeek-V4.1 Engram/PLE 表无损减半存储（`366.22 GiB -> 188.83 GiB`）。
+  - 覆盖 `ggml`（`to_float` / `from_float_ref` / `quantize_mxfp8` / `ggml_validate_row_data` / CPU `GET_ROWS` / CPU `CPY` 到 `F32/F16/BF16`，`MUL_MAT` 显式返回不支持）、`gguf-py` 与 `convert_hf_to_gguf.py`（`--engram-dtype {auto,mxfp8,bf16,f32}`，`--ple-only` 跳过 routed experts）。详参 `docs/contracts/mxfp8.md`。
