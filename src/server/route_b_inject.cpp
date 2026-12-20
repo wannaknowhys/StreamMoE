@@ -535,31 +535,34 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
                 for (const auto& dt : m.dense) {
                     if (dt.name == "per_layer_token_embd.weight") { ple_dt = &dt; break; }
                 }
-                if (!ple_dt || ple_dt->ne[0] <= 0 || ple_dt->ne[1] <= 0) {
-                    if (has_ext_ple_files) {
-                        std::fprintf(stderr, "route B: external PLE supplied but model has no per_layer_token_embd.weight\n");
-                        return nullptr;
-                    }
+                if ((!ple_dt || ple_dt->ne[0] <= 0 || ple_dt->ne[1] <= 0) && !has_ext_ple_files) {
                     std::fprintf(stderr, "route B: --ple-cache ignored (model has no per_layer_token_embd.weight)\n");
                 } else {
                     ple_cache_config_t pcfg;
                     pcfg.budget_bytes = ple_bytes;
-                    pcfg.n_rows       = static_cast<uint64_t>(ple_dt->ne[1]);
-                    pcfg.ne0          = ple_dt->ne[0];
                     if (has_ext_ple_files) {
                         external_ple_t ext = parse_external_ple(resolved_ple_files);
-                        if (ext.ne[0] != ple_dt->ne[0] || ext.ne[1] != ple_dt->ne[1]) {
-                            g_route_b_last_error = "route B: external PLE shape mismatch";
-                            std::fprintf(stderr, "route B: external PLE shape mismatch: got [%lld, %lld], model expects [%lld, %lld]\n",
-                                         (long long)ext.ne[0], (long long)ext.ne[1],
-                                         (long long)ple_dt->ne[0], (long long)ple_dt->ne[1]);
+                        if (ext.ne[0] <= 0 || ext.ne[1] <= 0) {
+                            g_route_b_last_error = "route B: external PLE has invalid shape";
+                            std::fprintf(stderr, "%s\n", g_route_b_last_error.c_str());
                             return nullptr;
                         }
-                        if (ext.type != ple_dt->type) {
-                            std::fprintf(stderr, "route B: external PLE type override: %s (model header: %s)\n",
-                                         ggml_type_name(static_cast<ggml_type>(ext.type)),
-                                         ggml_type_name(static_cast<ggml_type>(ple_dt->type)));
+                        if (ple_dt && ple_dt->ne[0] > 0 && ple_dt->ne[1] > 0) {
+                            if (ext.ne[0] != ple_dt->ne[0] || ext.ne[1] != ple_dt->ne[1]) {
+                                g_route_b_last_error = "route B: external PLE shape mismatch";
+                                std::fprintf(stderr, "route B: external PLE shape mismatch: got [%lld, %lld], model expects [%lld, %lld]\n",
+                                             (long long)ext.ne[0], (long long)ext.ne[1],
+                                             (long long)ple_dt->ne[0], (long long)ple_dt->ne[1]);
+                                return nullptr;
+                            }
+                            if (ext.type != ple_dt->type) {
+                                std::fprintf(stderr, "route B: external PLE type override: %s (model header: %s)\n",
+                                             ggml_type_name(static_cast<ggml_type>(ext.type)),
+                                             ggml_type_name(static_cast<ggml_type>(ple_dt->type)));
+                            }
                         }
+                        pcfg.n_rows      = static_cast<uint64_t>(ext.ne[1]);
+                        pcfg.ne0         = ext.ne[0];
                         pcfg.type        = static_cast<ggml_type>(ext.type);
                         pcfg.row_bytes   = ggml_row_size(pcfg.type, pcfg.ne0);
                         pcfg.srcs        = std::move(ext.srcs);
@@ -568,6 +571,8 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
                                      pcfg.shard_paths.size(), ggml_type_name(pcfg.type),
                                      (unsigned long long)pcfg.n_rows);
                     } else if (!ple_dt->srcs.empty()) {
+                        pcfg.n_rows      = static_cast<uint64_t>(ple_dt->ne[1]);
+                        pcfg.ne0         = ple_dt->ne[0];
                         pcfg.type        = static_cast<ggml_type>(ple_dt->type);
                         pcfg.row_bytes   = ggml_row_size(pcfg.type, pcfg.ne0);
                         pcfg.srcs        = ple_dt->srcs;

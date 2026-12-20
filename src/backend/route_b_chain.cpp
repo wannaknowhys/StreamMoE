@@ -701,6 +701,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             const ggml_tensor * src = nd->src[s];
             if (!src) continue;
+            while (src->view_src) src = src->view_src;
             const int * sidp = node_idx.find_ptr(src);
             if (!sidp) continue;
             const int sid = *sidp;

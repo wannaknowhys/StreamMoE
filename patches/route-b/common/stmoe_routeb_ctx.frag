@@ -13,7 +13,22 @@
         // (llama_params_fit scratch). Our override must sit at the FRONT - the
         // loader reads from index 0 and stops at the first null pattern.
         params.tensor_buft_overrides.clear();
-        auto * ovr = stream_moe::route_b_setup(params.model.path.c_str(), params.expert_model_files, params.moe_expert_pools, params.cpuparams.n_threads, false, params.dense_placement.c_str(), params.moe_warmup, params.ple_cache.c_str(), params.moe_preload, params.ple_files);
+        // Bridge upstream --ple/--shard (params.model.shards) and StreamMoE --ple-file
+        // so --no-ple main GGUFs + standalone --ple-only GGUFs work with either flag.
+        std::vector<std::string> rb_extra = params.expert_model_files;
+        for (const auto & sh : params.model.shards) {
+            rb_extra.push_back(sh);
+        }
+        if (params.ple_files.size() == 1) {
+            bool in_shards = false;
+            for (const auto & sh : params.model.shards) {
+                if (sh == params.ple_files[0]) { in_shards = true; break; }
+            }
+            if (!in_shards) {
+                params.model.shards.push_back(params.ple_files[0]);
+            }
+        }
+        auto * ovr = stream_moe::route_b_setup(params.model.path.c_str(), rb_extra, params.moe_expert_pools, params.cpuparams.n_threads, false, params.dense_placement.c_str(), params.moe_warmup, params.ple_cache.c_str(), params.moe_preload, params.ple_files);
         if (ovr) {
             for (auto * p = ovr; p->pattern != nullptr; ++p) {
                 params.tensor_buft_overrides.push_back(*p);
