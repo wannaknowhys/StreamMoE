@@ -324,6 +324,21 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
     if (const char* no_pf = std::getenv("STREAM_MOE_NO_PREFETCH"); no_pf && *no_pf == '1') {
         prefetch_enabled_.store(false, std::memory_order_relaxed);
     }
+    prof_interval_ns_ = 0;
+    prof_start_tsc_ = 0;
+    prof_last_tsc_ = 0;
+    prof_last_lookups_ = 0;
+    prof_last_hits_ = 0;
+    prof_last_misses_ = 0;
+    prof_last_pf_iss_ = 0;
+    if (const char* prof_env = std::getenv("STREAM_MOE_SCHED_PROFILE"); prof_env && prof_env[0] != '\0') {
+        char* endp = nullptr;
+        const long long ms = std::strtoll(prof_env, &endp, 10);
+        if (endp != prof_env && ms > 0) {
+            const uint64_t eff_ms = (ms == 1) ? 1000ULL : static_cast<uint64_t>(std::max<long long>(100, ms));
+            prof_interval_ns_ = eff_ms * 1'000'000ULL;
+        }
+    }
     prev_layer_valid_ = false;
     has_token_batch_seq_ = false;
     const std::string stats_path = expert_stats_tracker::resolve_stats_path(
@@ -878,6 +893,7 @@ void expert_scheduler::stop() {
         move_thread_ = std::thread();   // reset so start() can relaunch
     }
     drain_telemetry();
+    maybe_log_profile(true);
     std::fprintf(stderr,
                  "[stream_moe] scheduler summary: lookups=%llu hits=%llu demand_ssd_misses=%llu prefetch_issued=%llu vram_direct_drops=%llu warmup_ram=%u warmup_vram=%u\n",
                  static_cast<unsigned long long>(n_lookups_.load(std::memory_order_relaxed)),
@@ -4239,6 +4255,66 @@ bool expert_scheduler::process_borrow_cmd() {
     return true;
 }
 
+void expert_scheduler::maybe_log_profile(bool force) {
+    if (prof_interval_ns_ == 0) return;
+    const uint64_t now = tsc_now();
+    if (prof_start_tsc_ == 0) {
+        prof_start_tsc_ = now;
+        prof_last_tsc_ = now;
+        if (!force) return;
+    }
+    if (!force && tsc_delta_ns(now - prof_last_tsc_) < prof_interval_ns_) return;
+    const uint64_t lookups = n_lookups_.load(std::memory_order_relaxed);
+    const uint64_t hits    = n_hits_.load(std::memory_order_relaxed);
+    const uint64_t misses  = n_misses_.load(std::memory_order_relaxed);
+    const uint64_t pf_iss  = n_prefetch_issued_.load(std::memory_order_relaxed);
+    const uint64_t pf_hit  = n_prefetch_hits_.load(std::memory_order_relaxed);
+    const uint64_t pf_wst  = n_prefetch_wasted_.load(std::memory_order_relaxed);
+    const uint32_t dio_if  = dio_in_flight_.load(std::memory_order_relaxed);
+    const uint64_t dlook   = lookups - prof_last_lookups_;
+    const uint64_t dhit    = hits - prof_last_hits_;
+    const uint64_t dmiss   = misses - prof_last_misses_;
+    const uint64_t dpf     = pf_iss - prof_last_pf_iss_;
+    if (!force && dlook == 0 && dpf == 0 && dio_if == 0) {
+        prof_last_tsc_ = now;
+        return;
+    }
+    const double elapsed_s   = static_cast<double>(tsc_delta_ns(now - prof_start_tsc_)) * 1e-9;
+    const double hit_pct     = lookups ? (100.0 * static_cast<double>(hits) / static_cast<double>(lookups)) : 0.0;
+    const double win_hit_pct = dlook ? (100.0 * static_cast<double>(dhit) / static_cast<double>(dlook)) : 0.0;
+    const uint8_t reg_idx    = last_regime_.load(std::memory_order_relaxed) ? 1u : 0u;
+    const char reg_ch        = reg_idx ? 'P' : 'D';
+    const auto& bbr          = bbr_state_[reg_idx];
+    const double ssd_bw      = ssd_bw_gbps_.load(std::memory_order_relaxed);
+    const double ssd_ema_ms  = ssd_lat_ema_ns_.load(std::memory_order_relaxed) * 1e-6;
+    const double ssd_base_ms = ssd_lat_base_ns_.load(std::memory_order_relaxed) * 1e-6;
+    const double lag_ms      = telemetry_lag_ema_ns_.load(std::memory_order_relaxed) * 1e-6;
+    const double bbr_ema_ms  = bbr.rtt_ema_ns * 1e-6;
+    const double bbr_base_ms = bbr.rtt_base_ns * 1e-6;
+    std::fprintf(stderr,
+                 "[stream_moe] sched_prof t=%.1fs reg=%c look=%llu(+%llu) hit=%.1f%%(win=%.1f%%) "
+                 "miss=%llu(+%llu) pf=%llu(+%llu,hit=%llu,wst=%llu) dio_if=%u(pf=%u) "
+                 "ssd_cap=%u/%u hor=%u ssd_bw=%.2fGB/s ssd_lat=%.1f/%.1fms "
+                 "bbr_if=%u bbr_rtt=%.1f/%.1fms lag=%.1fms\n",
+                 elapsed_s, reg_ch,
+                 static_cast<unsigned long long>(lookups), static_cast<unsigned long long>(dlook),
+                 hit_pct, win_hit_pct,
+                 static_cast<unsigned long long>(misses), static_cast<unsigned long long>(dmiss),
+                 static_cast<unsigned long long>(pf_iss), static_cast<unsigned long long>(dpf),
+                 static_cast<unsigned long long>(pf_hit), static_cast<unsigned long long>(pf_wst),
+                 dio_if, dio_prefetch_in_flight_,
+                 ssd_pf_cap_.load(std::memory_order_relaxed), ssd_pf_max_cap_,
+                 ssd_pf_horizon_.load(std::memory_order_relaxed),
+                 ssd_bw, ssd_ema_ms, ssd_base_ms,
+                 bbr.max_if, bbr_ema_ms, bbr_base_ms, lag_ms);
+    std::fflush(stderr);
+    prof_last_lookups_ = lookups;
+    prof_last_hits_    = hits;
+    prof_last_misses_  = misses;
+    prof_last_pf_iss_  = pf_iss;
+    prof_last_tsc_     = now;
+}
+
 void global_expert_scheduler::worker_loop() {
     uint64_t last_activity_tsc = tsc_now();
     for (;;) {
@@ -4298,6 +4374,7 @@ void global_expert_scheduler::worker_loop() {
         for (auto* s : snap) {
             if (!s->is_running()) continue;
             s->update_alpha();
+            s->maybe_log_profile();
             if (s->has_inflight_dio())   any_inflight_dio = true;
             if (s->has_active_work() || s->has_pending_borrow()) any_active_work = true;
             if (s->has_warmup_pending()) any_warmup_pending = true;

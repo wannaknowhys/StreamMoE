@@ -65,6 +65,24 @@ ple_cache::~ple_cache() {
         async_cv_.notify_all();
         prefetch_thread_.join();
     }
+    if (const char* prof_env = std::getenv("STREAM_MOE_SCHED_PROFILE");
+        prof_env && prof_env[0] != '\0' && std::strtoll(prof_env, nullptr, 10) > 0) {
+        const ple_cache_stats_t s = stats();
+        const double hit_pct = s.total_lookups ? (100.0 * static_cast<double>(s.cache_hits) / static_cast<double>(s.total_lookups)) : 0.0;
+        std::fprintf(stderr,
+                     "[stream_moe] ple_prof lookups=%llu hits=%llu(%.1f%%) misses=%llu evict=%llu "
+                     "dio_reads=%llu dio_mb=%.2f dio_ms=%.1f slots=%llu/%llu\n",
+                     static_cast<unsigned long long>(s.total_lookups),
+                     static_cast<unsigned long long>(s.cache_hits), hit_pct,
+                     static_cast<unsigned long long>(s.cache_misses),
+                     static_cast<unsigned long long>(s.evictions),
+                     static_cast<unsigned long long>(s.dio_reads),
+                     static_cast<double>(s.dio_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(s.dio_ns) * 1e-6,
+                     static_cast<unsigned long long>(s.slots_used),
+                     static_cast<unsigned long long>(s.slots_cap));
+        std::fflush(stderr);
+    }
     if (staging_) {
         async_dio_engine::free_aligned(staging_);
         staging_ = nullptr;

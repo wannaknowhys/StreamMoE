@@ -211,6 +211,7 @@ public:
                warmup_armed_.load(std::memory_order_acquire);
     }
     void update_alpha();
+    void maybe_log_profile(bool force = false);
     bool is_running() const { return running_.load(std::memory_order_relaxed); }
     bool has_inflight_dio() const { return dio_in_flight_.load(std::memory_order_relaxed) > 0; }
     bool has_active_work() const {
@@ -930,6 +931,15 @@ private:
 
     FILE*                   ids_dump_fp_ = nullptr;
     uint64_t                ids_dump_records_ = 0;
+
+    // Optional periodic profile logging enabled by STREAM_MOE_SCHED_PROFILE (ms; 1 -> 1000ms).
+    uint64_t                prof_interval_ns_  = 0;
+    uint64_t                prof_start_tsc_    = 0;
+    uint64_t                prof_last_tsc_     = 0;
+    uint64_t                prof_last_lookups_ = 0;
+    uint64_t                prof_last_hits_    = 0;
+    uint64_t                prof_last_misses_  = 0;
+    uint64_t                prof_last_pf_iss_  = 0;
 
     expert_stats_tracker    stats_;
 };
