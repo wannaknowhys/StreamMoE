@@ -4944,11 +4944,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     // pure-GPU P3A uploads compacted weights asynchronously via P3A_UP_W_NEW instead.
     if (flex_w_host != nullptr && flex_w_leaf != nullptr && !p3a_pure_gpu) {
         const size_t w_bytes = static_cast<size_t>(n_t) * n_k * sizeof(float);
-        if (flex_w_leaf->buffer && !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(flex_w_leaf->buffer))) {
-            ggml_backend_tensor_set(flex_w_leaf, flex_w_host, 0, w_bytes);
-        } else {
-            std::memcpy(flex_w_leaf->data, flex_w_host, w_bytes);
-        }
+        stream_moe::tensor_write_host(flex_w_leaf, flex_w_host, 0, w_bytes);
     }
 
     if (p3a_active) {
