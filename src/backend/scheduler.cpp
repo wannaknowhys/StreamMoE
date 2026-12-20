@@ -2420,7 +2420,7 @@ void expert_scheduler::record_ssd_completion(uint64_t dio_ns, uint32_t bytes, bo
     ssd_win_bytes_ += bytes;
     ++ssd_win_done_;
     const uint64_t dt_ns = (now > ssd_win_start_tsc_) ? tsc_delta_ns(now - ssd_win_start_tsc_) : 0;
-    if (ssd_win_done_ >= 24 || dt_ns >= 50'000'000ULL) {
+    if (dt_ns >= 100'000'000ULL) {
         if (dt_ns > 0 && ssd_win_bytes_ > 0) {
             const double gbps = static_cast<double>(ssd_win_bytes_) / static_cast<double>(dt_ns);
             const double prev_bw = ssd_bw_gbps_.load(std::memory_order_relaxed);
