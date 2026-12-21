@@ -832,6 +832,9 @@ static bool test_scheduler_prefill_borrow_multicolumn_and_evict() {
         vram_region_t r1{ 1, 0, vram_buf.data(), true, 40, &dummy_dev_buf, "TEST_D2D_GPU" };
         expert_scheduler sched;
         TEST_ASSERT(sched.init(topo, *dio, {f}, 8 * EXP_BYTES, {r1}), "init D2D compaction sched");
+        // Disable adaptive_pressure so empty RAM does not trigger the low-pressure D2H override;
+        // this isolates the high-pressure D2D compaction / large-ub direct-drop decision.
+        { auto cfg = sched.policy_cfg(); cfg.adaptive_pressure = false; sched.set_policy_cfg(cfg); }
         sched.set_prefetch_enabled(false);
         sched.start();
 
@@ -967,6 +970,9 @@ static bool test_scheduler_prefill_borrow_multicolumn_and_evict() {
         sched.set_pool_dma_wait(1, mock_dma_wait);
         sched.set_pool_dma_poll(1, mock_dma_poll);
         TEST_ASSERT(sched.init(topo, *dio, {f}, 8 * EXP_BYTES, {r1}), "init drop sched");
+        // Disable adaptive_pressure so empty RAM does not trigger the low-pressure D2H override;
+        // this isolates the high-pressure D2D compaction / large-ub direct-drop decision.
+        { auto cfg = sched.policy_cfg(); cfg.adaptive_pressure = false; sched.set_policy_cfg(cfg); }
         sched.set_prefetch_enabled(false);
         sched.start();
 

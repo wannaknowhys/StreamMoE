@@ -1145,7 +1145,7 @@ bool expert_scheduler::should_demote_vram_sole(uint32_t layer, uint32_t expert, 
     // When capacity pressure is low (RAM has headroom / full group fits in VRAM+RAM),
     // demoting a VRAM sole copy to RAM incurs zero eviction harm and avoids repeated
     // SSD reloads across future batches, so do not discount SSD penalty by prefetch eta.
-    if (cap_pressure < 0.20) {
+    if (policy_cfg_.adaptive_pressure && cap_pressure < 0.20) {
         return true;
     }
     // Expected net SSD miss penalty (accounting for async prefetch hiding eta(b))
