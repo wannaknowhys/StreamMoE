@@ -2494,6 +2494,28 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                strstr(nm, "ffn_moe_argsort") != nullptr || strstr(nm, "ffn_moe_topk") != nullptr ||
                strstr(nm, "ffn_moe_group") != nullptr || strstr(nm, "ffn_moe_weights") != nullptr;
     };
+    auto has_external_consumer = [&](int start_id) -> bool {
+        if (start_id < 0 || start_id >= N) return true;
+        std::vector<int> stack;
+        stack.push_back(start_id);
+        while (!stack.empty()) {
+            const int u = stack.back();
+            stack.pop_back();
+            const int e0 = sc.off[u];
+            const int e1 = sc.off[u + 1];
+            for (int e = e0; e < e1; ++e) {
+                const int v = sc.edges[e];
+                if (v < 0 || v >= N) continue;
+                const ggml_tensor * nv = gf->nodes[v];
+                if (nv && chain_is_view_op(nv)) {
+                    stack.push_back(v);
+                } else if (!tl_in_closure[v]) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
     bool changed = true;
     std::vector<ggml_tensor*> add;
     while (changed) {
@@ -2502,6 +2524,10 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
             moe_layer_exec_t & ex = kv.second;
             add.clear();
             for (const auto * cn : ex.compute) {
+                // Never pull pre-MoE activation producers (e.g. Llama 4 weight_before_ffn
+                // ffn_moe_weighted -> repeated -> ffn_norm) backwards across MUL_MAT_ID.
+                // Post-GLU/down MUL_MAT_ID inputs are already in ex.compute via forward BFS.
+                if (!cn || cn->op == GGML_OP_MUL_MAT_ID) continue;
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
                     const ggml_tensor * t = cn->src[s];
                     if (!t) continue;
@@ -2516,6 +2542,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                     const int * tid = node_idx.find_ptr(t);
                     if (tid) {
                         if (tl_in_closure[*tid]) continue;
+                        if (has_external_consumer(*tid)) continue;
                         tl_in_closure[*tid] = 1;
                     } else {
                         bool dup = false;

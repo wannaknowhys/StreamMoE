@@ -2865,12 +2865,65 @@ static ggml_tensor * bucket_gather_per_slot(bucket_build_t & b, const ggml_tenso
 }
 
 static ggml_tensor * bucket_gather_cur(bucket_build_t & b, const ggml_tensor * m) {
-    // m is the shared activation [d, 1, n_t] (one column per token). Gather the
-    // token axis in tight order -> [d, 1, n_active]. Token stride is m->nb[2]
-    // (ne1 == 1); the 2D source leaf [d, n_t] uses it as the row stride.
+    // m is either:
+    //   - shared activation [d, 1, n_t] (standard MoE): gather token axis -> [d, 1, n_active]
+    //   - pre-weighted per-(slot, token) activation [d, n_k, n_t] (weight_before_ffn,
+    //     e.g. Llama 4): gather (t, k) cells -> [d, w_b, n_active]
     chain_ctx_t & c = *b.c;
-    const int64_t d = m->ne[0], n_t = m->ne[2];
+    const int64_t d = m->ne[0], n_k = m->ne[1], n_t = m->ne[2];
     const size_t  esz = sizeof(float);
+    if (n_k > 1) {
+        const bool m_contig = (m->nb[0] == esz && m->nb[1] == (size_t) d * esz &&
+                               m->nb[2] == (size_t) d * (size_t) n_k * esz);
+        const bool p3a_full_grid = (b.r == nullptr && b.w_b == n_k && b.n_active == n_t);
+        if ((b.cell_full || p3a_full_grid) && (!c.dev || m_contig)) {
+            int64_t ne[4] = { d, n_k, n_t, 1 };
+            size_t  nb[4] = { m->nb[0], m->nb[1], m->nb[2], m->nb[3] };
+            return bucket_direct_leaf(b, m, ne, nb);
+        }
+        if (b.p3a_prefix_view && m_contig && b.w_b <= n_k) {
+            const bool m_same_dev = (c.dev && c.dev->be && m->buffer &&
+                                     ggml_backend_buffer_get_type(m->buffer) ==
+                                         ggml_backend_get_default_buffer_type(c.dev->be));
+            if (b.n_active == 1 || m_same_dev) {
+                int64_t ne[4] = { d, b.w_b, b.n_active, 1 };
+                const size_t t_stride = (b.n_active == 1)
+                    ? ((size_t) d * (size_t) b.w_b * esz) : m->nb[2];
+                size_t nb[4] = { esz, (size_t) d * esz, t_stride, t_stride * (size_t) b.n_active };
+                return bucket_direct_leaf(b, m, ne, nb);
+            }
+        }
+        const size_t row_nb = m->nb[1];
+        if (row_nb == 0 || (m->nb[2] % row_nb) != 0) return nullptr;
+        const size_t stride_t_rows = m->nb[2] / row_nb;
+        const size_t span_rows = (n_t > 0 ? (size_t)(n_t - 1) * stride_t_rows : 0) + (size_t) n_k;
+        int64_t sne[4] = { d, (int64_t) span_rows, 1, 1 };
+        size_t  snb[4] = { m->nb[0], row_nb, row_nb * span_rows, row_nb * span_rows };
+        ggml_tensor * src2d = bucket_source_leaf(c, m, sne, snb);
+        const int64_t n = b.w_b * b.n_active;
+        int64_t ine[4] = { n, 1, 1, 1 };
+        size_t  inb[4] = { 4, (size_t) n * 4, (size_t) n * 4, (size_t) n * 4 };
+        ggml_tensor * idx_leaf = nullptr;
+        if (b.r == nullptr && b.ids_w_idx != nullptr && m_contig) {
+            idx_leaf = bucket_upload_leaf(c, GGML_TYPE_I32, ine, inb, b.ids_w_idx, P3A_UP_W_IDX);
+        } else if (b.r != nullptr) {
+            int32_t * idx = c.scratch->a32((size_t) n);
+            for (int64_t i = 0; i < b.n_active; ++i) {
+                const uint32_t a = b.order[(size_t) i];
+                for (int64_t s = 0; s < b.w_b; ++s) {
+                    const mix_scatter_t & sc = b.scat(a, s);
+                    idx[(size_t) i * b.w_b + (size_t) s] =
+                        (int32_t)((size_t) sc.t * stride_t_rows + (size_t) sc.k);
+                }
+            }
+            idx_leaf = bucket_upload_leaf(c, GGML_TYPE_I32, ine, inb, idx);
+        } else {
+            return nullptr;
+        }
+        ggml_tensor * gr = ggml_get_rows(c.ctx, src2d, idx_leaf);
+        b.bind_fresh(gr, (size_t) d * (size_t) n * sizeof(float), false);
+        return ggml_reshape_3d(c.ctx, gr, d, b.w_b, b.n_active);
+    }
     // Identity: the round covers every token -> reference the source.
     if (b.tok_full &&
         (!c.dev || (m->nb[0] == esz && m->nb[2] == (size_t) d * esz))) {
@@ -6507,7 +6560,8 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
         meta->ids      = ids;
 
         size_t lsum = 0;
-        int64_t d_out = 0;
+        int64_t d_out_fallback = 0;
+        int64_t last_mmid_out = 0;
         int64_t d_in = 0;
         ggml_tensor * moe_out = nullptr;
         size_t ext_ref = 0;
@@ -6518,11 +6572,12 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
         };
         for (const auto * cn : ex->compute) {
             if (!cn) continue;
-            d_out = std::max(d_out, static_cast<int64_t>(cn->ne[0]));
+            d_out_fallback = std::max(d_out_fallback, static_cast<int64_t>(cn->ne[0]));
             const bool is_out = cn->name && std::strstr(cn->name, "ffn_moe_out") != nullptr;
             if (!is_out) lsum += ggml_nbytes(cn);
             if (!moe_out && is_out) moe_out = const_cast<ggml_tensor *>(cn);
             if (cn->op == GGML_OP_MUL_MAT_ID) {
+                last_mmid_out = static_cast<int64_t>(cn->ne[0]);
                 if (cn->src[1] && !in_compute(cn->src[1])) {
                     d_in = std::max(d_in, static_cast<int64_t>(cn->src[1]->ne[0]));
                 }
@@ -6573,6 +6628,13 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
                 }
             }
         }
+
+        // Output hidden dim of the MoE layer (n_embd): must come from moe_out (or the
+        // final down-projection MUL_MAT_ID), NOT max(ne[0]) across ex->compute, because
+        // intermediate gate/up/gate_up tensors have ne[0] = n_ff_exp (or 2*n_ff_exp)
+        // which exceeds n_embd on coarse-grained or fused-gate-up MoE models.
+        const int64_t d_out = moe_out ? static_cast<int64_t>(moe_out->ne[0])
+                            : (last_mmid_out > 0 ? last_mmid_out : d_out_fallback);
 
         const bool moe_out_host = moe_out && moe_out->data &&
             (!moe_out->buffer ||

@@ -46,6 +46,7 @@ set OUT=build\%TAG%
 set LLAMA_BUILD=%OUT%\llama-build
 
 if "%CMD%"=="llamalibs" goto llamalibs
+if "%CMD%"=="toy-archs" goto toy_archs
 if "%CMD%"=="build" goto build
 if "%CMD%"=="test" goto test
 if "%CMD%"=="sim" goto sim
@@ -58,6 +59,11 @@ if "%CMD%"=="asan" goto asan
 echo Unknown command: %CMD%
 goto help
 
+:toy_archs
+set LLAMA_BUILD_TESTS=ON
+set LLAMA_ONLY_TOY_ARCHS=ON
+goto llamalibs
+
 :llamalibs
 if "%TAG%"=="dual" goto llamalibs_dual
 if "%TAG%"=="both" goto llamalibs_dual
@@ -69,6 +75,7 @@ rem (multiple can be ON at once - llama.cpp schedules layers across registered
 rem backends via --split-mode/--tensor-split). LLAMA_BUILD_TOOLS controls the
 rem upstream llama-cli/llama-server build (default ON).
 if "%LLAMA_BUILD_TOOLS%"=="" set LLAMA_BUILD_TOOLS=ON
+if "%LLAMA_BUILD_TESTS%"=="" set LLAMA_BUILD_TESTS=OFF
 if "%LLAMA_BUILD_LIBRESSL%"=="" (
     if /i "%LLAMA_BUILD_TOOLS%"=="ON" (set LLAMA_BUILD_LIBRESSL=ON) else (set LLAMA_BUILD_LIBRESSL=OFF)
 )
@@ -186,7 +193,7 @@ if exist "%LLAMA_BUILD%\CMakeCache.txt" (
     -DCMAKE_RC_COMPILER="%RC%" ^
     -DCMAKE_BUILD_TYPE=%STREAM_MOE_BUILD_TYPE% -DBUILD_SHARED_LIBS=%STREAM_MOE_SHARED% -DGGML_BACKEND_DL=%STREAM_MOE_BACKEND_DL% ^
     -DCMAKE_MSVC_RUNTIME_LIBRARY=%STREAM_MOE_MSVC_RT% ^
-    -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=%LLAMA_BUILD_TOOLS% ^
+    -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=%LLAMA_BUILD_TESTS% -DLLAMA_BUILD_TOOLS=%LLAMA_BUILD_TOOLS% ^
     -DLLAMA_BUILD_LIBRESSL=%LLAMA_BUILD_LIBRESSL% -DLIBRESSL_APPS=OFF -DLIBRESSL_TESTS=OFF -DENABLE_ASM=OFF ^
     -DLLAMA_ALL_WARNINGS=OFF ^
     -DLLAMA_CURL=OFF -DGGML_CCACHE=OFF -DGGML_OPENMP=ON -DGGML_NATIVE=%STREAM_MOE_NATIVE% -DGGML_CPU_ALL_VARIANTS=%STREAM_MOE_CPU_VARIANTS% ^
@@ -197,7 +204,9 @@ if exist "%LLAMA_BUILD%\CMakeCache.txt" (
     -DOpenMP_C_LIB_NAMES=libomp -DOpenMP_CXX_LIB_NAMES=libomp ^
     -DOpenMP_libomp_LIBRARY="%LIBOMP%" %VULKAN_TOOLCHAIN_ARGS% %CUDA_TOOLCHAIN_ARGS%
 if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
-if /i "%LLAMA_BUILD_TOOLS%"=="OFF" (
+if /i "%LLAMA_ONLY_TOY_ARCHS%"=="ON" (
+    "%NINJA%" -C "%LLAMA_BUILD%" test-llama-archs
+) else if /i "%LLAMA_BUILD_TOOLS%"=="OFF" (
     "%NINJA%" -C "%LLAMA_BUILD%" llama ggml-cpu
 ) else (
     "%NINJA%" -C "%LLAMA_BUILD%" llama llama-cli llama-server

@@ -671,8 +671,16 @@ public:
 #endif
                     }
                     if (!need_enter) break;
+#if defined(IORING_SQ_TASKRUN)
+                    // io_uring_get_events() was introduced in liburing 2.2 alongside IORING_SQ_TASKRUN.
                     int eret = io_uring_get_events(&ring_);
                     if (eret < 0 && eret != -EINTR) break;
+#else
+                    // liburing <= 2.1 (e.g. Ubuntu 22.04): io_uring_peek_cqe flushes CQ overflow.
+                    struct io_uring_cqe* tmp_cqe = nullptr;
+                    int eret = io_uring_peek_cqe(&ring_, &tmp_cqe);
+                    if (eret < 0 && eret != -EAGAIN && eret != -EINTR) break;
+#endif
                     got = io_uring_peek_batch_cqe(&ring_, cqes, want);
                     if (got == 0) break;
                 }
