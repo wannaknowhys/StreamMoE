@@ -6,21 +6,32 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: 'Optional tag to publish/update a GitHub Release (leave empty for artifacts-only dry run)'
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark GitHub Release as pre-release (only used with workflow_dispatch release_tag)'
+        type: boolean
+        default: false
       enable_vulkan:
         description: 'Build dynamic Vulkan backend plugin (ggml-vulkan)'
         type: boolean
         default: true
       enable_cuda:
-        description: 'Build Linux dynamic CUDA 12.8 backend plugin (ggml-cuda)'
+        description: 'Build Linux & Windows dynamic CUDA 12.9.1 backend plugin (ggml-cuda)'
         type: boolean
         default: true
       cuda_architectures:
-        description: 'CMAKE_CUDA_ARCHITECTURES for Linux CUDA build (e.g. 60 or 60-real;75-virtual;86-real)'
+        description: 'CMAKE_CUDA_ARCHITECTURES for CUDA 12.9.1 builds (default: full Maxwell..Blackwell)'
         type: string
-        default: '60'
+        default: '50-virtual;60-virtual;61-virtual;70-virtual;75-virtual;80-virtual;86-real;89-real;90-virtual;103-real;120a-real;121a-real'
 
 permissions:
   contents: write
+
+env:
+  DEFAULT_CUDA_ARCHITECTURES: '50-virtual;60-virtual;61-virtual;70-virtual;75-virtual;80-virtual;86-real;89-real;90-virtual;103-real;120a-real;121a-real'
 
 jobs:
   build-linux-static:
@@ -58,7 +69,7 @@ jobs:
           cp -a build/StreamMoE/llama-build/bin/llama-server "$STAGE/"
           cp -a build/StreamMoE/llama-build/bin/llama-cli "$STAGE/"
           cp -a build/StreamMoE/bin/stream_moe_convert "$STAGE/"
-          for f in README.md README.zh-CN.md LICENSE LICENSE.txt; do
+          for f in README.md README.zh-CN.md LICENSE LICENSE.txt docs/RELEASE_GUIDE.md docs/RELEASE_GUIDE.zh-CN.md; do
             if [ -f "$f" ]; then cp -a "$f" "$STAGE/"; fi
           done
           for bin in "$STAGE/llama-cli" "$STAGE/llama-server" "$STAGE/stream_moe_convert"; do
@@ -79,20 +90,18 @@ jobs:
             dist/linux_static_toolchain.txt
           if-no-files-found: error
 
-  build-linux-gpu:
-    name: Release Build (Linux Ubuntu 22.04 x64 GPU, LLVM + CUDA GCC + glibc)
+  build-linux-gpu-base:
+    name: Release Build (Linux Ubuntu 22.04 x64 Base + Vulkan + CPU, LLVM + glibc)
     runs-on: ubuntu-22.04
     env:
       ENABLE_VULKAN: ${{ github.event_name == 'workflow_dispatch' && (inputs.enable_vulkan && 'ON' || 'OFF') || 'ON' }}
-      ENABLE_CUDA: ${{ github.event_name == 'workflow_dispatch' && (inputs.enable_cuda && 'ON' || 'OFF') || 'ON' }}
-      CUDA_ARCHITECTURES: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda_architectures || '60' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           submodules: recursive
 
-      - name: Install build, LLVM, Vulkan & CUDA dependencies
+      - name: Install build, LLVM & Vulkan dependencies
         run: |
           sudo apt-get update -y
           sudo apt-get install -y cmake ninja-build clang lld g++ libomp-dev liburing-dev make wget ca-certificates
@@ -102,49 +111,22 @@ jobs:
             sudo apt-get update -y
             sudo apt-get install -y vulkan-sdk
           fi
-          if [ "$ENABLE_CUDA" = "ON" ]; then
-            wget -qO /tmp/cuda-keyring.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
-            sudo dpkg -i /tmp/cuda-keyring.deb
-            rm -f /tmp/cuda-keyring.deb
-            sudo apt-get update -y
-            sudo apt-get install -y --no-install-recommends \
-              cuda-nvcc-12-8 \
-              cuda-cudart-dev-12-8 \
-              cuda-driver-dev-12-8 \
-              cuda-cccl-12-8 \
-              libcublas-dev-12-8
-            echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
-            echo "CUDAToolkit_ROOT=/usr/local/cuda-12.8" >> "$GITHUB_ENV"
-            echo "CUDA_PATH=/usr/local/cuda-12.8" >> "$GITHUB_ENV"
-            /usr/local/cuda-12.8/bin/nvcc --version
-          fi
           clang++ --version | head -n 1
-          g++ --version | head -n 1
           sudo apt-get clean
 
-      - name: Build vendored libllama + tools (LLVM host + GCC CUDA + dynamic .so + static liburing.a)
+      - name: Build vendored libllama + tools (LLVM host + Vulkan + all CPU variants + static liburing.a)
         run: |
-          BUILD_NPROC="$(nproc)"
-          ARCH_ARG=""
-          CUDA_HOST_ARG=""
-          if [ "$ENABLE_CUDA" = "ON" ]; then
-            ARCH_ARG="$CUDA_ARCHITECTURES"
-            CUDA_HOST_ARG="/usr/bin/g++"
-            if [ "$BUILD_NPROC" -gt 2 ]; then BUILD_NPROC=2; fi
-          fi
           make llamalibs TAG=StreamMoE \
             CMAKE_C_COMPILER=clang \
             CMAKE_CXX_COMPILER=clang++ \
             CMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
             CMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld" \
-            CMAKE_CUDA_HOST_COMPILER="$CUDA_HOST_ARG" \
             GGML_VULKAN="$ENABLE_VULKAN" \
-            GGML_CUDA="$ENABLE_CUDA" \
-            CMAKE_CUDA_ARCHITECTURES="$ARCH_ARG" \
+            GGML_CUDA=OFF \
             GGML_CPU_ALL_VARIANTS=ON \
             LLAMA_BUILD_TOOLS=ON \
             LLAMA_BUILD_LIBRESSL=ON \
-            NPROC="$BUILD_NPROC"
+            NPROC="$(nproc)"
 
       - name: Run unit tests
         run: |
@@ -160,8 +142,9 @@ jobs:
             CMAKE_CXX_COMPILER=clang++ \
             CMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld"
 
-      - name: Package Linux GPU release tarball
+      - name: Package Linux GPU base tarball
         run: |
+          set -euo pipefail
           STAGE="dist/StreamMoE-linux-x64-gpu-glibc"
           mkdir -p "$STAGE"
           cp -a build/StreamMoE/llama-build/bin/llama-server "$STAGE/"
@@ -173,25 +156,116 @@ jobs:
           if [ -n "$OMP_SO" ] && [ -f "$OMP_SO" ]; then
             cp -L "$OMP_SO" "$STAGE/$(basename "$OMP_SO")"
           fi
-          for f in README.md README.zh-CN.md LICENSE LICENSE.txt; do
+          for f in README.md README.zh-CN.md LICENSE LICENSE.txt docs/RELEASE_GUIDE.md docs/RELEASE_GUIDE.zh-CN.md; do
             if [ -f "$f" ]; then cp -a "$f" "$STAGE/"; fi
           done
-          if [ "$ENABLE_CUDA" = "ON" ]; then
-            test -f "$STAGE/libggml-cuda.so"
-            ldd "$STAGE/libggml-cuda.so" || true
-          fi
           ls -lh "$STAGE"
           tar -czvf dist/StreamMoE-linux-x64-gpu-glibc.tar.gz -C dist StreamMoE-linux-x64-gpu-glibc
 
-      - name: Upload Linux GPU artifact
+      - name: Upload Linux GPU base artifact
         uses: actions/upload-artifact@v7
         with:
-          name: StreamMoE-linux-x64-gpu-glibc
+          name: StreamMoE-linux-x64-gpu-glibc-base
           path: dist/StreamMoE-linux-x64-gpu-glibc.tar.gz
           if-no-files-found: error
 
+  build-linux-cuda:
+    name: Release Build (Linux Ubuntu 22.04 x64 CUDA 12.9.1 Plugin, cached)
+    if: github.event_name != 'workflow_dispatch' || inputs.enable_cuda
+    runs-on: ubuntu-22.04
+    env:
+      CUDA_ARCHITECTURES: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda_architectures || env.DEFAULT_CUDA_ARCHITECTURES }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Compute CUDA plugin cache key
+        id: cuda-key
+        run: |
+          SUB_SHA="$(git rev-parse HEAD:third_party/llama.cpp)"
+          ARCH_HASH="$(printf '%s' "$CUDA_ARCHITECTURES" | sha256sum | cut -c1-12)"
+          echo "sub_sha=${SUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          echo "arch_hash=${ARCH_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached Linux libggml-cuda.so
+        id: cuda-cache
+        uses: actions/cache@v6
+        with:
+          path: dist/linux-cuda-cache
+          key: ggml-cuda-linux-u2204-ctk12.9-${{ steps.cuda-key.outputs.arch_hash }}-${{ steps.cuda-key.outputs.sub_sha }}-${{ hashFiles('patches/*.patch', 'patches/route-b/common/stmoe_routeb_cuda_dma.frag') }}
+
+      - name: Install CUDA 12.9 & LLVM/GCC build dependencies
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y cmake ninja-build clang lld g++ libomp-dev wget ca-certificates
+          wget -qO /tmp/cuda-keyring.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          rm -f /tmp/cuda-keyring.deb
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-9 \
+            cuda-cudart-dev-12-9 \
+            cuda-driver-dev-12-9 \
+            cuda-cccl-12-9 \
+            cuda-nvml-dev-12-9 \
+            libcublas-dev-12-9
+          echo "/usr/local/cuda-12.9/bin" >> "$GITHUB_PATH"
+          echo "CUDAToolkit_ROOT=/usr/local/cuda-12.9" >> "$GITHUB_ENV"
+          echo "CUDA_PATH=/usr/local/cuda-12.9" >> "$GITHUB_ENV"
+          /usr/local/cuda-12.9/bin/nvcc --version
+          sudo apt-get clean
+
+      - name: Apply patches & build libggml-cuda.so (CUDA 12.9)
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git -C third_party/llama.cpp apply ../../patches/streammoe-macros.patch ../../patches/tsc_timer.patch ../../patches/route-b-inject.patch
+          cmake -S third_party/llama.cpp -B build-cuda -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld" \
+            -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++ \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU=OFF \
+            -DGGML_VULKAN=OFF \
+            -DGGML_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHITECTURES" \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            -DGGML_CUDA_NCCL=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_OPENSSL=OFF \
+            -DSTREAM_MOE_FEATURES="route_b"
+          cmake --build build-cuda -j 2 --target ggml-cuda
+          mkdir -p dist/linux-cuda-cache
+          cp -a build-cuda/bin/libggml-cuda.so dist/linux-cuda-cache/
+          ldd dist/linux-cuda-cache/libggml-cuda.so || true
+
+      - name: Verify Linux CUDA plugin
+        run: |
+          test -f dist/linux-cuda-cache/libggml-cuda.so
+          ls -lh dist/linux-cuda-cache/libggml-cuda.so
+
+      - name: Upload Linux CUDA plugin artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: StreamMoE-linux-x64-cuda-plugin
+          path: dist/linux-cuda-cache/libggml-cuda.so
+          if-no-files-found: error
+
   build-windows:
-    name: Release Build (Windows x64)
+    name: Release Build (Windows x64 Base + Vulkan + CPU)
     runs-on: windows-latest
     env:
       ENABLE_VULKAN: ${{ github.event_name == 'workflow_dispatch' && (inputs.enable_vulkan && 'ON' || 'OFF') || 'ON' }}
@@ -286,7 +360,7 @@ jobs:
           Copy-Item "build\StreamMoE\llama-build\bin\llama-cli.exe" $stage
           Copy-Item "build\StreamMoE\llama-build\bin\*.dll" $stage
           Copy-Item "build\StreamMoE\bin\stream_moe_convert.exe" $stage
-          foreach ($f in @("README.md", "README.zh-CN.md", "LICENSE", "LICENSE.txt")) {
+          foreach ($f in @("README.md", "README.zh-CN.md", "LICENSE", "LICENSE.txt", "docs\RELEASE_GUIDE.md", "docs\RELEASE_GUIDE.zh-CN.md")) {
             if (Test-Path $f) { Copy-Item $f $stage }
           }
           Get-ChildItem $stage | Format-Table Name, Length -AutoSize
@@ -299,64 +373,258 @@ jobs:
           path: dist/StreamMoE-win-x64.zip
           if-no-files-found: error
 
-  publish-release:
-    name: Publish GitHub Release
-    needs: [build-linux-static, build-linux-gpu, build-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
+  build-windows-cuda:
+    name: Release Build (Windows x64 CUDA 12.9.1 Plugin Overlay, cached)
+    if: github.event_name != 'workflow_dispatch' || inputs.enable_cuda
+    runs-on: windows-2022
+    env:
+      CUDA_ARCHITECTURES: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda_architectures || env.DEFAULT_CUDA_ARCHITECTURES }}
     steps:
-      - name: Download all artifacts
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Compute CUDA plugin cache key
+        id: cuda-key
+        shell: bash
+        run: |
+          SUB_SHA="$(git rev-parse HEAD:third_party/llama.cpp)"
+          ARCH_HASH="$(printf '%s' "$CUDA_ARCHITECTURES" | sha256sum | cut -c1-12)"
+          echo "sub_sha=${SUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          echo "arch_hash=${ARCH_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached Windows CUDA 12.9.1 plugin & runtime DLLs
+        id: cuda-cache
+        uses: actions/cache@v6
+        with:
+          path: dist/win-cuda-cache
+          key: ggml-cuda-win2022-ctk12.9.1-${{ steps.cuda-key.outputs.arch_hash }}-${{ steps.cuda-key.outputs.sub_sha }}-${{ hashFiles('patches/*.patch', 'patches/route-b/common/stmoe_routeb_cuda_dma.frag') }}
+
+      - name: Install modular CUDA Toolkit 12.9.1 (NVIDIA official redist zips)
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cudaRoot = "C:\CUDA\v12.9"
+          $dlDir = Join-Path $env:RUNNER_TEMP "cuda129-dl"
+          New-Item -ItemType Directory -Force -Path $cudaRoot, $dlDir | Out-Null
+          $base = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $pkgs = @(
+            "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip",
+            "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.9.86-archive.zip",
+            "cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.9.86-archive.zip",
+            "libcublas/windows-x86_64/libcublas-windows-x86_64-12.9.1.4-archive.zip",
+            "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.9.27-archive.zip",
+            "cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.9.79-archive.zip",
+            "cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.9.79-archive.zip",
+            "cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.9.79-archive.zip",
+            "cuda_nvprof/windows-x86_64/cuda_nvprof-windows-x86_64-12.9.79-archive.zip",
+            "visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-12.9.79-archive.zip"
+          )
+          foreach ($rel in $pkgs) {
+            $zipName = Split-Path $rel -Leaf
+            $zipPath = Join-Path $dlDir $zipName
+            Write-Host "Downloading $zipName ..."
+            curl.exe -fsSL -o $zipPath "$base/$rel"
+            tar -xf $zipPath -C $dlDir
+            $extracted = Join-Path $dlDir ($zipName -replace '\.zip$', '')
+            robocopy $extracted $cudaRoot /E /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $zipName with exit $LASTEXITCODE" }
+            Remove-Item -Force $zipPath
+            Remove-Item -Recurse -Force $extracted
+          }
+          "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDAToolkit_ROOT=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$cudaRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$cudaRoot\bin\nvcc.exe" --version
+
+      - name: Setup MSVC & Ninja
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio installation not found" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+          $beforePath = $before['PATH'].Split(';')
+          cmd /c "`"$vcvars`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') {
+              $k = $matches[1]; $v = $matches[2]
+              if ($k -ieq 'PATH') {
+                $v.Split(';') | Where-Object { $_ -and -not ($beforePath -contains $_) } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              } elseif ($before[$k.ToUpperInvariant()] -ne $v) {
+                "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              }
+            }
+          }
+
+      - name: Apply patches & build ggml-cuda.dll (CUDA 12.9.1)
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C third_party/llama.cpp apply ../../patches/streammoe-macros.patch ../../patches/tsc_timer.patch ../../patches/route-b-inject.patch
+          cmake -S third_party/llama.cpp -B build-cuda -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=cl \
+            -DCMAKE_CXX_COMPILER=cl \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU=OFF \
+            -DGGML_VULKAN=OFF \
+            -DGGML_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHITECTURES" \
+            -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler" \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            -DGGML_CUDA_NCCL=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_OPENSSL=OFF \
+            -DSTREAM_MOE_FEATURES="route_b"
+          cmake --build build-cuda -j 2 --target ggml-cuda
+
+      - name: Collect ggml-cuda.dll & CUDA 12.9 runtime DLLs into cache
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cacheDir = "dist\win-cuda-cache"
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          Copy-Item "build-cuda\bin\ggml-cuda.dll" $cacheDir
+          $rtDlls = Get-ChildItem "$env:CUDA_PATH" -Recurse -File -Include "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll"
+          foreach ($dll in $rtDlls) {
+            Copy-Item $dll.FullName (Join-Path $cacheDir $dll.Name) -Force
+          }
+          foreach ($req in @("ggml-cuda.dll", "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
+            if (-not (Test-Path (Join-Path $cacheDir $req))) {
+              throw "Missing required CUDA overlay DLL: $req"
+            }
+          }
+          Get-ChildItem $cacheDir | Format-Table Name, Length -AutoSize
+
+      - name: Package Windows CUDA 12.9 overlay zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "dist\StreamMoE-win-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "dist\win-cuda-cache\*.dll" $stage
+          Get-ChildItem $stage | Format-Table Name, Length -AutoSize
+          7z a -tzip -mx=5 "dist\StreamMoE-win-x64-cuda12.9.zip" ".\$stage"
+
+      - name: Upload Windows CUDA 12.9 overlay artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: StreamMoE-win-x64-cuda12.9
+          path: dist/StreamMoE-win-x64-cuda12.9.zip
+          if-no-files-found: error
+
+  assemble-and-publish:
+    name: Assemble Final Packages & Publish GitHub Release
+    needs: [build-linux-static, build-linux-gpu-base, build-linux-cuda, build-windows, build-windows-cuda]
+    if: |
+      always() &&
+      needs.build-linux-static.result == 'success' &&
+      needs.build-linux-gpu-base.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      (needs.build-linux-cuda.result == 'success' || needs.build-linux-cuda.result == 'skipped') &&
+      (needs.build-windows-cuda.result == 'success' || needs.build-windows-cuda.result == 'skipped')
+    runs-on: ubuntu-24.04
+    env:
+      ENABLE_CUDA: ${{ github.event_name == 'workflow_dispatch' && (inputs.enable_cuda && 'ON' || 'OFF') || 'ON' }}
+      CUDA_ARCHITECTURES: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda_architectures || env.DEFAULT_CUDA_ARCHITECTURES }}
+      RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || (github.event_name == 'workflow_dispatch' && inputs.release_tag || '') }}
+      IS_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
+    steps:
+      - name: Checkout repository (for release notes template)
+        uses: actions/checkout@v7
+
+      - name: Download all build artifacts
         uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
+      - name: Merge Linux libggml-cuda.so into StreamMoE-linux-x64-gpu-glibc.tar.gz
         working-directory: release-assets
         run: |
-          sha256sum \
-            StreamMoE-linux-x64-static-cpu.tar.gz \
-            StreamMoE-linux-x64-gpu-glibc.tar.gz \
-            StreamMoE-win-x64.zip > SHA256SUMS.txt
+          set -euo pipefail
+          if [ "$ENABLE_CUDA" = "ON" ] && [ -f libggml-cuda.so ]; then
+            tar -xzf StreamMoE-linux-x64-gpu-glibc.tar.gz
+            cp -a libggml-cuda.so StreamMoE-linux-x64-gpu-glibc/
+            ls -lh StreamMoE-linux-x64-gpu-glibc/libggml-cuda.so
+            tar -czvf StreamMoE-linux-x64-gpu-glibc.tar.gz StreamMoE-linux-x64-gpu-glibc
+            rm -rf StreamMoE-linux-x64-gpu-glibc libggml-cuda.so
+          fi
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            StreamMoE-linux-x64-static-cpu.tar.gz
+            StreamMoE-linux-x64-gpu-glibc.tar.gz
+            StreamMoE-win-x64.zip
+          )
+          if [ "$ENABLE_CUDA" = "ON" ] && [ -f StreamMoE-win-x64-cuda12.9.zip ]; then
+            ASSETS+=(StreamMoE-win-x64-cuda12.9.zip)
+          fi
+          sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Upload merged Linux GPU tarball & SHA256SUMS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: StreamMoE-release-bundle-meta
+          path: |
+            release-assets/StreamMoE-linux-x64-gpu-glibc.tar.gz
+            release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
       - name: Create or update GitHub Release
+        if: env.RELEASE_TAG != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cat <<'EOF' > /tmp/release_notes.md
-          ### Release Packages
-
-          - **`StreamMoE-linux-x64-static-cpu.tar.gz`** (CPU-only, zero external libc dependency):
-            - Statically linked with pure LLVM (`clang` + `lld` + `compiler-rt` + `libc++` + `libunwind`) + `musl` + static `liburing` (`io_uring` / `io_submit` / `pread` + `O_DIRECT`) + static **LibreSSL** (HTTPS/TLS built in).
-            - **CPU baseline**: `x86-64-v3` (**AVX2 + FMA + F16C + BMI2**, Intel Haswell / AMD Zen 1 or newer).
-            - Uses `ggml-cpu` native `pthread` threadpool (`GGML_OPENMP=OFF`); no GPU plugins (`dlopen` disabled by static musl).
-          - **`StreamMoE-linux-x64-gpu-glibc.tar.gz`** (GPU + dynamic CPU variants):
-            - Built on Ubuntu 22.04 (`glibc >= 2.35`) with LLVM/Clang host libraries + GCC/NVCC `libggml-cuda.so` (CUDA 12.8 runtime required for `CUDA0`) + `libggml-vulkan.so` + all CPU microarchitecture variants + static `liburing` + static **LibreSSL** (no external `libssl.so` dependency).
-          - **`StreamMoE-win-x64.zip`** (Windows x64 dynamic DLLs):
-            - Includes `llama-cli.exe`, `llama-server.exe`, `stream_moe_convert.exe`, Vulkan backend DLL, all CPU variants (IOCP async DIO), and static **LibreSSL** (HTTPS/TLS built in, no external SSL DLL).
-          EOF
+          set -euo pipefail
+          sed "s|__CUDA_ARCHS__|${CUDA_ARCHITECTURES}|g" .github/release-notes.md > /tmp/release_notes.md
           if [ -s release-assets/linux_static_toolchain.txt ]; then
             {
               echo ""
-              echo "### Linux Static CPU Toolchain"
+              echo "### Linux Static CPU Toolchain Snapshot"
               echo "- \`$(cat release-assets/linux_static_toolchain.txt)\`"
             } >> /tmp/release_notes.md
           fi
-          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
-            gh release upload "${{ github.ref_name }}" \
-              release-assets/StreamMoE-linux-x64-static-cpu.tar.gz \
-              release-assets/StreamMoE-linux-x64-gpu-glibc.tar.gz \
-              release-assets/StreamMoE-win-x64.zip \
-              release-assets/SHA256SUMS.txt \
-              --clobber
+          UPLOAD_FILES=(
+            release-assets/StreamMoE-linux-x64-static-cpu.tar.gz
+            release-assets/StreamMoE-linux-x64-gpu-glibc.tar.gz
+            release-assets/StreamMoE-win-x64.zip
+            release-assets/SHA256SUMS.txt
+          )
+          if [ "$ENABLE_CUDA" = "ON" ] && [ -f release-assets/StreamMoE-win-x64-cuda12.9.zip ]; then
+            UPLOAD_FILES+=(release-assets/StreamMoE-win-x64-cuda12.9.zip)
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${UPLOAD_FILES[@]}" --clobber
+            gh release edit "$RELEASE_TAG" --notes-file /tmp/release_notes.md
           else
-            gh release create "${{ github.ref_name }}" \
-              release-assets/StreamMoE-linux-x64-static-cpu.tar.gz \
-              release-assets/StreamMoE-linux-x64-gpu-glibc.tar.gz \
-              release-assets/StreamMoE-win-x64.zip \
-              release-assets/SHA256SUMS.txt \
-              --title "StreamMoE ${{ github.ref_name }}" \
+            EXTRA_ARGS=()
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" \
+              "${UPLOAD_FILES[@]}" \
+              --title "StreamMoE ${RELEASE_TAG}" \
               --notes-file /tmp/release_notes.md \
-              --generate-notes
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
           fi

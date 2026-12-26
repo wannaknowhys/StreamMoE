@@ -24,6 +24,7 @@ the default `llama.cpp` behavior.
 
 ## Toolchain & Documentation
 
+- Prebuilt release packages, prerequisites & quick start: [`docs/RELEASE_GUIDE.md`](docs/RELEASE_GUIDE.md) ([简体中文](docs/RELEASE_GUIDE.zh-CN.md))
 - Canonical CLI placement reference: [`docs/CLI_PARAMETERS.md`](docs/CLI_PARAMETERS.md) ([简体中文](docs/CLI_PARAMETERS.zh-CN.md))
 - Qwen4-35B-A3B (128K / 256K / 1M) & Phase 1–4 benchmarks: [`docs/QWEN4_35B_A3B_BENCHMARK.md`](docs/QWEN4_35B_A3B_BENCHMARK.md)
 - Project layout & build tags: [`docs/PROJECT_STRUCTURE.md`](docs/PROJECT_STRUCTURE.md)

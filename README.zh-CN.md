@@ -20,6 +20,7 @@
 
 ## 工具链与文档索引
 
+- 预编译发布包选型、前置依赖与使用指南：**[`docs/RELEASE_GUIDE.zh-CN.md`](docs/RELEASE_GUIDE.zh-CN.md)**（[English](docs/RELEASE_GUIDE.md)）
 - 统一 CLI 放置参数规范：**[`docs/CLI_PARAMETERS.zh-CN.md`](docs/CLI_PARAMETERS.zh-CN.md)**（[English](docs/CLI_PARAMETERS.md)）
 - Qwen4-35B-A3B（128K / 256K / 1M）与 Phase 1–4 基准报告：**[`docs/QWEN4_35B_A3B_BENCHMARK.md`](docs/QWEN4_35B_A3B_BENCHMARK.md)**
 - 项目布局与构建 tag 规范：**[`docs/PROJECT_STRUCTURE.md`](docs/PROJECT_STRUCTURE.md)**
