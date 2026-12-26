@@ -2079,7 +2079,7 @@ static void tmp_dump_node(expert_scheduler & sched, const moe_model_topology_t &
                           size_t seq, ggml_tensor * nd) {
     const tmp_dump_cfg_t & cfg = tmp_dump_cfg();
     if (!cfg.on || (cfg.layer >= 0 && layer != cfg.layer)) return;
-    const bool is_out = nd->name && strstr(nd->name, "ffn_moe_out") != nullptr;
+    const bool is_out = route_b_is_moe_exit_node(nd);
     if (cfg.out_only && !is_out) return;
     const bool is_mm = nd->op == GGML_OP_MUL_MAT_ID;
     if (cfg.mm_only && !is_mm && !is_out) return;   // mm_only: skip intermediate nodes
@@ -2353,7 +2353,7 @@ static bool layer_fold(const moe_layer_exec_t * ex, int64_t d_out, int64_t n_t,
                        const std::vector<const float *> & accs) {
     ggml_tensor * moe_out = nullptr;
     for (const auto * cn : ex->compute) {
-        if (cn->name && strstr(cn->name, "ffn_moe_out") != nullptr) { moe_out = const_cast<ggml_tensor*>(cn); break; }
+        if (route_b_is_moe_exit_node(cn)) { moe_out = const_cast<ggml_tensor*>(cn); break; }
     }
     if (!moe_out || !moe_out->data) return true;
     const size_t slot = (size_t)(d_out * n_t);
@@ -3111,7 +3111,7 @@ static ggml_tensor * append_mm_bucket(bucket_build_t & b, ggml_tensor * nd) {
 // full-width; GET_ROWS takes the bucket ids_exp subset (expert ids, t-major).
 static ggml_tensor * append_op_bucket(bucket_build_t & b, ggml_tensor * nd) {
     chain_ctx_t & c = *b.c;
-    const bool is_out = nd->name && strstr(nd->name, "ffn_moe_out") != nullptr;
+    const bool is_out = route_b_is_moe_exit_node(nd);
     if (is_out || (nd->op == GGML_OP_ADD && !(nd->name && strstr(nd->name, "ffn_moe_"))))
         return nullptr;   // fold_repl: replaced by append_expert_fold / acc
     if (nd->op == GGML_OP_MUL_MAT_ID) return append_mm_bucket(b, nd);
@@ -3147,7 +3147,9 @@ static ggml_tensor * append_op_bucket(bucket_build_t & b, ggml_tensor * nd) {
         ggml_tensor * src = nd->src[s];
         if (!src) continue;
         ggml_tensor * lf = nullptr;
-        if (nd->op == GGML_OP_GET_ROWS && s == 1 && src->type == GGML_TYPE_I32) {
+        if (((nd->op == GGML_OP_GET_ROWS && s == 1) ||
+             (nd->op == GGML_OP_ADD_ID   && s == 2)) &&
+            src->type == GGML_TYPE_I32) {
             // ids leaf points at the scratch ids_exp (stable until graph_compute)
             int64_t sne[4] = { b.w_b, b.n_active, 1, 1 };
             size_t snb[4] = { 4, (size_t)(b.w_b) * 4, (size_t)(b.w_b * b.n_active) * 4, (size_t)(b.w_b * b.n_active) * 4 };
@@ -3682,7 +3684,7 @@ static bool closure_zero_safe(const moe_layer_exec_t * ex) {
     if (!ex) return false;
     for (const ggml_tensor * nd : ex->compute) {
         if (!nd || is_alias_op(nd)) continue;
-        const bool is_out = nd->name && std::strstr(nd->name, "ffn_moe_out") != nullptr;
+        const bool is_out = route_b_is_moe_exit_node(nd);
         if (is_out || (nd->op == GGML_OP_ADD && !(nd->name && std::strstr(nd->name, "ffn_moe_")))) {
             continue;
         }
@@ -6104,7 +6106,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         size_t seq = 0;
         for (const auto * cn : ex->compute) {
             const ggml_tensor * m = cn;
-            if (m && m->name && strstr(m->name, "ffn_moe_out") != nullptr) {
+            if (route_b_is_moe_exit_node(m)) {
                 tmp_dump_node(sched, *c.topo, pins, layer, seq, const_cast<ggml_tensor*>(cn));
             }
             ++seq;
@@ -6573,7 +6575,7 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
         for (const auto * cn : ex->compute) {
             if (!cn) continue;
             d_out_fallback = std::max(d_out_fallback, static_cast<int64_t>(cn->ne[0]));
-            const bool is_out = cn->name && std::strstr(cn->name, "ffn_moe_out") != nullptr;
+            const bool is_out = route_b_is_moe_exit_node(cn);
             if (!is_out) lsum += ggml_nbytes(cn);
             if (!moe_out && is_out) moe_out = const_cast<ggml_tensor *>(cn);
             if (cn->op == GGML_OP_MUL_MAT_ID) {

@@ -16,11 +16,50 @@ const { spawn, spawnSync } = require('child_process');
 const IS_WIN = process.platform === 'win32';
 const EXE = IS_WIN ? '.exe' : '';
 
+function discoverAllMoeArchs(root) {
+  const archCppPath = path.join(root, 'third_party', 'llama.cpp', 'src', 'llama-arch.cpp');
+  const testCppPath = path.join(root, 'third_party', 'llama.cpp', 'tests', 'test-llama-archs.cpp');
+  const archCpp = fs.readFileSync(archCppPath, 'utf8');
+  const testCpp = fs.readFileSync(testCppPath, 'utf8');
+
+  const enumToName = {};
+  for (const m of archCpp.matchAll(/\{\s*(LLM_ARCH_[A-Z0-9_]+)\s*,\s*"([^"]+)"\s*\}/g)) {
+    enumToName[m[1]] = m[2];
+  }
+
+  const i1 = testCpp.indexOf('static bool moe_mandatory');
+  const i2 = testCpp.indexOf('static bool arch_supported');
+  const i3 = testCpp.indexOf('static int save_models', i2);
+  if (i1 < 0 || i2 < 0 || i3 < 0) {
+    throw new Error('Failed to parse MoE architecture list from test-llama-archs.cpp');
+  }
+
+  const moeSec = testCpp.slice(i1, i2);
+  // Strip backend-specific #ifdef guards inside arch_supported() so WebGPU/HIP-only skips
+  // do not exclude valid CPU/CUDA/Vulkan architectures.
+  const supSec = testCpp.slice(i2, i3).replace(/#ifdef[\s\S]*?#endif[^\n]*/g, '');
+  const unsup = new Set([...supSec.matchAll(/arch == (LLM_ARCH_[A-Z0-9_]+)/g)].map(m => m[1]));
+
+  const out = [];
+  const seen = new Set();
+  for (const m of moeSec.matchAll(/case (LLM_ARCH_[A-Z0-9_]+):/g)) {
+    const e = m[1];
+    if (unsup.has(e)) continue;
+    const name = enumToName[e];
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
 function parseArgs(argv) {
   const opts = {
     tag: 'StreamMoE',
     out: path.join('temp', 'toy_moe_regression'),
     archs: ['deepseek2', 'olmoe', 'gemma4', 'qwen4exp', 'deepseek4', 'deepseek41', 'qwen35moe', 'llama4'],
+    allMoe: false,
     devices: [], // extra GPU devices to test, e.g. ['CUDA0', 'Vulkan0']
     poolMb: 32,  // small RAM pool to exercise eviction + async DIO on tiny models
     seed: 42,
@@ -39,6 +78,7 @@ function parseArgs(argv) {
     if (a === '--tag') opts.tag = next();
     else if (a === '--out') opts.out = next();
     else if (a === '--archs') opts.archs = next().split(',').map(s => s.trim()).filter(Boolean);
+    else if (a === '--all-moe') opts.allMoe = true;
     else if (a === '--devices') opts.devices = next().split(',').map(s => s.trim()).filter(Boolean);
     else if (a === '--pool-mb') opts.poolMb = Number(next());
     else if (a === '--seed') opts.seed = Number(next());
@@ -53,6 +93,7 @@ function parseArgs(argv) {
         '  --tag <tag>           Build tag under build/<tag> (default: StreamMoE)\n' +
         '  --out <dir>           Output root dir, one subfolder per arch (default: temp/toy_moe_regression)\n' +
         '  --archs <a,b,...>     Comma-separated arch list\n' +
+        '  --all-moe             Discover and run all upstream-supported MoE architectures\n' +
         '  --devices <d1,d2>     Extra GPU devices to test on v3 (e.g. CUDA0,Vulkan0)\n' +
         '  --pool-mb <MB>        RAM/device expert pool cap in MB (default: 32)\n' +
         '  --seed <N>            Synthesis seed (default: 42)\n' +
@@ -222,6 +263,10 @@ async function runServerSmoke(serverBin, modelPath, poolMb, threads, logFile) {
 async function main() {
   const opts = parseArgs(process.argv);
   const root = process.cwd();
+  if (opts.allMoe) {
+    opts.archs = discoverAllMoeArchs(root);
+    console.log(`[all-moe] Discovered ${opts.archs.length} upstream-supported MoE architectures.`);
+  }
   const llamaBinDir = path.join(root, 'build', opts.tag, 'llama-build', 'bin');
   const smBinDir = path.join(root, 'build', opts.tag, 'bin');
 
@@ -272,11 +317,18 @@ async function main() {
           if (f.endsWith('.gguf') || f.endsWith('.est')) fs.rmSync(path.join(archDir, f), { force: true });
         }
       }
-      const gen = runCmd(archsBin, ['-a', arch, '-s', String(opts.seed), '-o', archDir], {
+      const archRegex = '^' + arch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$';
+      const gen = runCmd(archsBin, ['-a', archRegex, '-s', String(opts.seed), '-o', archDir], {
         timeoutMs: opts.timeoutMs,
         logFile: path.join(logDir, '01_synth.log'),
       });
       rawGguf = findSingleGguf(archDir);
+      const synthOut = (gen.stdout || '') + '\n' + (gen.stderr || '');
+      if (gen.ok && !rawGguf && synthOut.includes('is unsupported, skipping')) {
+        rec.steps.synth = { ok: true, skipped: 'upstream test-llama-archs unsupported', ms: gen.ms };
+        console.log(`  [SKIP] synth (${gen.ms}ms, upstream test-llama-archs unsupported)`);
+        continue;
+      }
       rec.steps.synth = {
         ok: gen.ok && !!rawGguf,
         ms: gen.ms,
@@ -362,6 +414,12 @@ async function main() {
       );
       const text = extractGeneratedText(r.stdout);
       const combined = r.stdout + '\n' + r.stderr;
+      if (label === 'rb_raw' && combined.includes('Expert groups: 0 (0 MoE layers')) {
+        rec.steps[label] = { ok: true, skipped: 'fixture has 0 MoE layers (dense-only)', ms: r.ms };
+        console.log(`  [SKIP] ${arch} (${r.ms}ms, fixture has 0 MoE layers / dense-only)`);
+        rbRefText = '__DENSE_ONLY__';
+        break;
+      }
       const rbActive = combined.includes('route B: expert pool active');
       const hasDirect = combined.includes('O_DIRECT') || IS_WIN;
       if (rbRefText === null && r.ok) rbRefText = text;
@@ -380,6 +438,7 @@ async function main() {
     }
 
     // 5. Optional GPU device tests on v3
+    if (rbRefText === '__DENSE_ONLY__') continue;
     for (const dev of opts.devices) {
       if (!fs.existsSync(v3Gguf)) continue;
       const label = `rb_v3_${dev}`;
@@ -393,6 +452,12 @@ async function main() {
       );
       const text = extractGeneratedText(r.stdout);
       const combined = r.stdout + '\n' + r.stderr;
+      if (label === 'rb_raw' && combined.includes('Expert groups: 0 (0 MoE layers')) {
+        rec.steps[label] = { ok: true, skipped: 'fixture has 0 MoE layers (dense-only)', ms: r.ms };
+        console.log(`  [SKIP] ${arch} (${r.ms}ms, fixture has 0 MoE layers / dense-only)`);
+        rbRefText = '__DENSE_ONLY__';
+        break;
+      }
       const rbActive = combined.includes('route B: expert pool active');
       const unsupMatch = combined.match(/does not support '([^']+)' \(([^)]+)\); no CPU fallback/);
       if (!r.ok && unsupMatch) {
@@ -430,9 +495,40 @@ async function main() {
     if (!srv.ok) anyFail = true;
   }
 
+  const passedArchs = [];
+  const failedArchs = [];
+  for (const [arch, rec] of Object.entries(summary.archs)) {
+    const failedSteps = [];
+    for (const [k, v] of Object.entries(rec.steps || {})) {
+      if (k === 'convert') {
+        for (const [ck, cv] of Object.entries(v)) {
+          if (!cv.ok) failedSteps.push(`convert.${ck}`);
+        }
+      } else if (!v.ok) {
+        failedSteps.push(k);
+      }
+    }
+    if (failedSteps.length === 0) passedArchs.push(arch);
+    else failedArchs.push({ arch, failedSteps });
+  }
+  summary.totals = {
+    total: opts.archs.length,
+    passed: passedArchs.length,
+    failed: failedArchs.length,
+    passedArchs,
+    failedArchs,
+  };
+
   const summaryPath = path.join(outRoot, 'summary.json');
   fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2) + '\n', 'utf8');
-  console.log(`\nSummary written to: ${summaryPath}`);
+  console.log(`\n=== TOTALS: ${passedArchs.length}/${opts.archs.length} architectures passed ===`);
+  if (failedArchs.length > 0) {
+    console.log('Failed architectures:');
+    for (const f of failedArchs) {
+      console.log(`  - ${f.arch}: ${f.failedSteps.join(', ')}`);
+    }
+  }
+  console.log(`Summary written to: ${summaryPath}`);
   console.log(anyFail ? 'OVERALL: FAILED' : 'OVERALL: PASSED');
   process.exit(anyFail ? 1 : 0);
 }

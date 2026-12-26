@@ -42,6 +42,9 @@ inline tensor_category_t sm_classify(const std::string& name, const int64_t ne[4
     if (name.find("_exps") == std::string::npos) return tensor_category_t::DENSE_LAYER;
     const bool is_weight = name.size() >= 7 && name.compare(name.size() - 7, 7, ".weight") == 0;
     if (!is_weight) return tensor_category_t::EXPERT_META;
+    // 1D per-layer norm vectors whose name contains "_exps" (e.g. arctic
+    // blk.i.ffn_norm_exps.weight) are dense layer weights, not 3D expert matrices.
+    if (ne[1] <= 1 && ne[2] <= 1) return tensor_category_t::DENSE_LAYER;
     if (n_expert == 0 || ne[2] != static_cast<int64_t>(n_expert)) {
         throw std::runtime_error("expert tensor ne[2] != n_expert: " + name);
     }

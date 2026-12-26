@@ -27,6 +27,11 @@ namespace stream_moe {
 // the output end (ffn_moe_out - written to the main dst, not hidden).
 bool moe_chain_node_is_privatizable(const ggml_tensor * node);
 
+// True for the MoE closure's folded exit node (normally named "ffn_moe_out*",
+// or a 2D ADD/CONT convergence node whose caller overwrote its name, e.g.
+// smallthinker calling cb(ffn_out, "ffn_out", il) on build_moe_ffn's return).
+bool route_b_is_moe_exit_node(const ggml_tensor * node);
+
 // Explicit collection (docs/ROUTE_B_GPU_PHASE.md §3.5): right after build_graph
 // and BEFORE the scheduler splits, pin every privatizable chain COMPUTE node to
 // our backend via ggml_backend_sched_set_tensor_backend (sched pass1 respects

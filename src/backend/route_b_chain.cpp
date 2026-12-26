@@ -436,7 +436,7 @@ void build_layer_plans(const std::vector<uint8_t> * in_closure_nodes = nullptr) 
 
         const ggml_tensor * out = nullptr;
         if (ex) for (const auto * cn : ex->compute)
-            if (cn && cn->name && strstr(cn->name, "ffn_moe_out")) { out = cn; break; }
+            if (route_b_is_moe_exit_node(cn)) { out = cn; break; }
         plan.moe_out = const_cast<ggml_tensor*>(out);
 
         std::vector<char> down(lns.size(), 0);
@@ -833,7 +833,9 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             const ggml_tensor * src = nd->src[s];
             if (!src) continue;
-            while (src && chain_is_view_op(src)) src = src->src[0];
+            // Only unwrap true views (view_src != nullptr); GGML_OP_CONT allocates its
+            // own buffer and must be marked F_SYNC when crossing a submission unit boundary.
+            while (src && src->view_src) src = src->view_src;
             if (!src) continue;
             if (const int * sidp = node_idx.find_ptr(src)) {
                 const int su = tl_unit_of[*sidp];
@@ -2531,8 +2533,14 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
                     const ggml_tensor * t = cn->src[s];
                     if (!t) continue;
-                    while (t && chain_is_view_op(t)) t = t->src[0];
-                    if (!t || t->op == GGML_OP_NONE) continue;
+                    // Check gating names BEFORE unwrapping views: e.g. SOFTMAX_WEIGHT names
+                    // the RESHAPE_3D view "ffn_moe_weights_softmax" over an anonymous SOFT_MAX.
+                    bool hit_gating = false;
+                    while (t && chain_is_view_op(t)) {
+                        if (is_gating_nm(t->name)) { hit_gating = true; break; }
+                        t = t->src[0];
+                    }
+                    if (hit_gating || !t || t->op == GGML_OP_NONE) continue;
                     if (t->op == GGML_OP_MUL_MAT_ID) continue;
                     const char * nm = t->name;
                     const bool anonymous = !nm || !nm[0] ||
@@ -3446,7 +3454,7 @@ static void collect_chain(const ggml_cgraph * gf, std::vector<char>& chain,
     for (size_t h = 0; h < sc.q.size(); ++h) {
         const int i = sc.q[h];
         const ggml_tensor * ni = gf->nodes[i];
-        const bool is_out = ni->name && strstr(ni->name, "ffn_moe_out") != nullptr;
+        const bool is_out = route_b_is_moe_exit_node(ni);
         if (!is_out) {
             const int e0 = sc.off[i];
             const int e1 = sc.off[i + 1];
@@ -3467,6 +3475,18 @@ static void collect_chain(const ggml_cgraph * gf, std::vector<char>& chain,
 } // namespace
 
 // ---- single chain-node predicate -----------------------------------------
+
+bool route_b_is_moe_exit_node(const ggml_tensor * nd) {
+    if (!nd || !nd->name[0]) return false;
+    if (std::strstr(nd->name, "ffn_moe_out") != nullptr) return true;
+    if ((nd->op == GGML_OP_ADD || nd->op == GGML_OP_CONT) && nd->ne[2] == 1 &&
+        std::strncmp(nd->name, "node_", 5) != 0 &&
+        std::strncmp(nd->name, "STREAMMOE#", 10) != 0 &&
+        std::strncmp(nd->name, "ffn_moe_", 8) != 0) {
+        return true;
+    }
+    return false;
+}
 
 bool moe_chain_node_is_privatizable(const ggml_tensor * node) {
     if (!node) return false;
@@ -3622,7 +3642,7 @@ bool moe_chain_verify_graph(ggml_cgraph * gf) {
             const int * sip = node_idx.find_ptr(src);
             const int si = sip ? *sip : -1;
             if (si < 0 || !chain[si]) continue;
-            if (src->name && strstr(src->name, "ffn_moe_out")) continue;   // end: allowed
+            if (route_b_is_moe_exit_node(src)) continue;   // end: allowed
             fprintf(stderr,
                 "[route_b_cap] VIOLATION: chain node '%s' (%s) referenced by external '%s' (%s)\n",
                 src->name ? src->name : "?", ggml_op_name(src->op),

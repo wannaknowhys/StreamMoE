@@ -493,7 +493,9 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
         stream_moe_backend_bind_scheduler(pool->buft, pool->sched.get());
         stream_moe_backend_set_threads(threads);
 
-        pool->overrides.push_back({ ".*_exps\\.weight", pool->buft });
+        // Exclude 1D per-layer norm vectors whose name contains "_exps" (e.g. arctic
+        // blk.i.ffn_norm_exps.weight) from the 3D routed expert pool override.
+        pool->overrides.push_back({ "^(?!.*_norm_exps\\.weight$).*_exps\\.weight$", pool->buft });
         // Resolve external PLE source: explicit --ple-file takes precedence over
         // standalone PLE GGUFs auto-detected inside --expert-files.
         std::vector<std::string> resolved_ple_files;
@@ -677,7 +679,7 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
             }
         }
         if (need_dense_buft) {
-            pool->overrides.push_back({ "^(?!.*_exps\\.weight)", pool->dense_buft });
+            pool->overrides.push_back({ "^(?!.*_exps\\.weight$)|.*_norm_exps\\.weight$", pool->dense_buft });
         }
         pool->overrides.push_back({ nullptr, nullptr });
 
