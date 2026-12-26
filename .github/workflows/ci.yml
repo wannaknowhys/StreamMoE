@@ -111,7 +111,25 @@ jobs:
           git -C third_party/llama.cpp apply ../../patches/streammoe-macros.patch ../../patches/tsc_timer.patch ../../patches/route-b-inject.patch
 
       - name: Setup MSVC environment
-        uses: ilammy/msvc-dev-cmd@v1
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio installation not found" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+          $beforePath = $before['PATH'].Split(';')
+          cmd /c "`"$vcvars`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') {
+              $k = $matches[1]; $v = $matches[2]
+              if ($k -ieq 'PATH') {
+                $v.Split(';') | Where-Object { $_ -and -not ($beforePath -contains $_) } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              } elseif ($before[$k.ToUpperInvariant()] -ne $v) {
+                "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              }
+            }
+          }
 
       - name: Setup LLVM / Clang & Ninja
         shell: pwsh
