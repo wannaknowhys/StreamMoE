@@ -1419,6 +1419,7 @@ async_load_t* expert_scheduler::start_async_load(int32_t slot, uint32_t layer, u
     t->pending = 0;
     t->staging_mask = 0;   // reused task: clear per-slice staging bits from the prior load
     t->req_tsc = tsc_now();   // [TMR] request time: submission begins
+    uint32_t n_prepared = 0;
     for (uint32_t s = 0; s < t->plan.num_tensors; ++s) {
         const auto& sl = t->plan.slices[s];
         aio_req_t& r = t->reqs[s];
@@ -1455,11 +1456,15 @@ async_load_t* expert_scheduler::start_async_load(int32_t slot, uint32_t layer, u
         }
         r.aligned_len = sl.file_read_len;
         r.user_data = t;
-        if (dio_->submit_batch(&r, 1) > 0) {
-            ++t->pending;
-        } else {
+        ++n_prepared;
+    }
+    if (!t->failed && n_prepared > 0) {
+        const int32_t submitted = dio_->submit_batch(t->reqs, n_prepared);
+        if (submitted > 0) {
+            t->pending = static_cast<uint32_t>(submitted);
+        }
+        if (submitted < static_cast<int32_t>(n_prepared)) {
             t->failed = true;
-            break;
         }
     }
     if (t->pending == 0) {
@@ -1919,6 +1924,8 @@ bool expert_scheduler::accept_requests() {
             miss_prefer_ram = !hw_profile_store::instance().is_dev_faster_than_cpu(
                 pool_device_name(group_tiers_[gidx][0]), group_expert_mb(gidx), avg_tok);
         }
+        {
+        dio_batch_guard dio_batch(dio_);
         for (const auto& item : to_load) {
             if (load_free_.empty()) break;
             const uint32_t e = item.e;
@@ -1946,6 +1953,7 @@ bool expert_scheduler::accept_requests() {
                 break;
             }
             started_load = true;
+        }
         }
         // Stall bound: nothing placed this pass and the pool is full with no
         // evictable victim -> wall-clock window; past it, fail the whole active
@@ -2015,6 +2023,8 @@ bool expert_scheduler::accept_requests() {
             miss_prefer_ram = !hw_profile_store::instance().is_dev_faster_than_cpu(
                 pool_device_name(group_tiers_[gidx][0]), group_expert_mb(gidx), avg_tok);
         }
+        {
+        dio_batch_guard dio_batch(dio_);
         for (const auto& item : to_load) {
             if (load_free_.empty()) break;
             const uint32_t e = item.e;
@@ -2042,6 +2052,7 @@ bool expert_scheduler::accept_requests() {
                 break;
             }
             served = true;
+        }
         }
     }
     (void)served;
@@ -3105,6 +3116,8 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
         });
     }
 
+    {
+    dio_batch_guard dio_batch(dio_);
     for (uint32_t i = 0; i < n_cands; ++i) {
         if (dio_prefetch_in_flight_ >= pf_cap || load_free_.size() <= 8) break;
         const auto& c = cands[i];
@@ -3125,6 +3138,7 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
             slots_[dst_slot].release_to_empty();
             break;
         }
+    }
     }
 }
 
@@ -3303,6 +3317,8 @@ bool expert_scheduler::refill_warmup() {
     if (warmup_in_flight_ >= wave_cap || load_free_.size() <= 16) return false;
 
     bool submitted = false;
+    {
+    dio_batch_guard dio_batch(dio_);
     while (warmup_cursor_ < warmup_queue_.size() &&
            warmup_in_flight_ < wave_cap &&
            load_free_.size() > 16) {
@@ -3339,6 +3355,7 @@ bool expert_scheduler::refill_warmup() {
             slots_[slot].release_to_empty();
             break;
         }
+    }
     }
     if (!warmup_done_ && warmup_cursor_ >= warmup_queue_.size()) {
         warmup_done_ = true;

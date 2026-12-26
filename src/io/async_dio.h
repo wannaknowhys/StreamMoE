@@ -13,6 +13,7 @@ struct dio_file_t {
     std::wstring path_w;
     std::string  path_u8;
     bool         is_direct  = false;
+    int32_t      fixed_idx  = -1; // Backend-internal registered file slot (e.g. io_uring IOSQE_FIXED_FILE)
 };
 
 struct aio_req_t;
@@ -49,6 +50,12 @@ public:
     virtual void        close_file(dio_file_t* file) = 0;
 
     // Batch I/O Operations
+    // Optional submission batching brackets: backends like Linux io_uring defer
+    // the kernel enter (io_uring_submit) until the outermost end_batch() so a
+    // wave of multi-expert loads flushes in a single syscall. No-op by default.
+    virtual void     begin_batch() {}
+    virtual void     end_batch() {}
+
     // Submits 'count' requests asynchronously. Returns number of successfully submitted requests, or negative error code.
     virtual int32_t  submit_batch(aio_req_t* reqs, uint32_t count) = 0;
 
@@ -61,6 +68,22 @@ public:
     // Direct I/O Aligned Memory Management (VirtualAlloc on Windows, posix_memalign / mmap on Linux)
     static void* alloc_aligned(size_t size, size_t alignment = DIO_SECTOR_SIZE);
     static void  free_aligned(void* ptr);
+};
+
+// RAII bracket for async_dio_engine::begin_batch() / end_batch() (nestable).
+class dio_batch_guard {
+public:
+    explicit dio_batch_guard(async_dio_engine* eng) : eng_(eng) {
+        if (eng_) eng_->begin_batch();
+    }
+    ~dio_batch_guard() {
+        if (eng_) eng_->end_batch();
+    }
+    dio_batch_guard(const dio_batch_guard&) = delete;
+    dio_batch_guard& operator=(const dio_batch_guard&) = delete;
+
+private:
+    async_dio_engine* eng_ = nullptr;
 };
 
 // RAII helper for aligned buffers
