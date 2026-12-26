@@ -24,17 +24,23 @@ inline int32_t sm_layer_of(const std::string& name) {
     return std::atoi(name.c_str() + p + 4);
 }
 
+inline bool sm_is_attn_v_expert(const std::string& name) {
+    return name.find("attn_v_exps") != std::string::npos;
+}
+
 inline std::string sm_branch_of(const std::string& name) {
     if (name.find("gate_up") != std::string::npos) return "gate_up";
     if (name.find("ffn_gate_exps") != std::string::npos) return "gate";
     if (name.find("ffn_up_exps") != std::string::npos) return "up";
     if (name.find("down_exps") != std::string::npos) return "down";
+    if (name.find("attn_v_exps") != std::string::npos) return "attn_v";
     return "?";
 }
 
 // C1/C2/C3/C4 classification by name/structure (proxy for closure membership).
 //   C2: name does not start with "blk."
-//   C3: "blk.*_exps.weight" with ne[2] == n_expert (throws otherwise)
+//   C3: "blk.*_exps.weight" with 3D ne[2] >= 1 (per-group expert count may differ,
+//       e.g. MoVA attn_v_exps with n_value_expert != ffn n_expert)
 //   C4: "blk.*_exps.*" that is not ".weight" (per-expert scale/bias tables)
 //   C1: all other "blk.*" (attn / norm / dense ffn / router / shexp)
 inline tensor_category_t sm_classify(const std::string& name, const int64_t ne[4], uint32_t n_expert) {
@@ -45,7 +51,10 @@ inline tensor_category_t sm_classify(const std::string& name, const int64_t ne[4
     // 1D per-layer norm vectors whose name contains "_exps" (e.g. arctic
     // blk.i.ffn_norm_exps.weight) are dense layer weights, not 3D expert matrices.
     if (ne[1] <= 1 && ne[2] <= 1) return tensor_category_t::DENSE_LAYER;
-    if (n_expert == 0 || ne[2] != static_cast<int64_t>(n_expert)) {
+    if (ne[2] <= 0) {
+        throw std::runtime_error("expert tensor has invalid ne[2]: " + name);
+    }
+    if (!sm_is_attn_v_expert(name) && n_expert > 0 && ne[2] != static_cast<int64_t>(n_expert)) {
         throw std::runtime_error("expert tensor ne[2] != n_expert: " + name);
     }
     return tensor_category_t::EXPERT;

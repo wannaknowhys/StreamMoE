@@ -241,15 +241,21 @@ plan_t build_plan(const model_t& model, convert_opts_t::target_t target, bool ex
         } else {
             p.bnames.push_back({}); p.bsizes.push_back({}); p.bcounts.push_back(0);
         }
+        const uint32_t layer_n_exp = (!ex.empty() && model.expert[ex[0]].n_expert > 0)
+            ? model.expert[ex[0]].n_expert
+            : model.n_expert;
         for (uint32_t e = 0; e < model.n_expert; ++e) {
+            const bool active_slot = (!ex.empty() && e < layer_n_exp);
+            const uint64_t slot_sz = active_slot ? bsize : 0;
+            const uint64_t slot_nsub = active_slot ? static_cast<uint64_t>(ex.size()) : 0;
             p.block_layer.push_back(l);
             p.block_expert.push_back(e);
             p.block_off.push_back(blk_cur);
-            p.block_size.push_back(bsize);
+            p.block_size.push_back(slot_sz);
             p.expert_sections.push_back(blk_cur);
-            p.expert_sections.push_back(bsize);
-            p.expert_sections.push_back(static_cast<uint64_t>(ex.size()));
-            blk_cur += bsize;
+            p.expert_sections.push_back(slot_sz);
+            p.expert_sections.push_back(slot_nsub);
+            blk_cur += slot_sz;
         }
     }
 
@@ -469,10 +475,12 @@ void write_single(const model_t& model, const std::string& out, convert_opts_t::
         for (const auto& s : it.d->srcs) ops.push_back({ s.file, s.off, s.len, p.off[i] + s.in_off });
     }
     for (size_t bi = 0; bi < p.block_off.size(); ++bi) {
+        if (p.block_size[bi] == 0) continue;
         const uint32_t l = p.block_layer[bi];
         const uint32_t e = p.block_expert[bi];
         for (const auto gi : p.layer_experts[l]) {
             const auto& et = model.expert[gi];
+            if (e >= et.per_expert_srcs.size()) continue;
             const uint64_t dst = p.block_off[bi] + p.et_branch_off[gi];
             for (const auto& s : et.per_expert_srcs[e]) ops.push_back({ s.file, s.off, s.len, dst + s.in_off });
         }
@@ -482,6 +490,7 @@ void write_single(const model_t& model, const std::string& out, convert_opts_t::
     // fill inter-branch pads and block tails (DIO windows never read stale bytes)
     std::vector<std::pair<uint64_t, uint64_t>> fills;
     for (size_t bi = 0; bi < p.block_off.size(); ++bi) {
+        if (p.block_size[bi] == 0) continue;
         const uint32_t l = p.block_layer[bi];
         uint64_t cursor = 0;
         for (const auto gi : p.layer_experts[l]) {
@@ -528,11 +537,14 @@ std::vector<unit_t> build_units(const model_t& model, const plan_t& p) {
     // expert blocks
     for (size_t bi = 0; bi < p.block_off.size(); ++bi) {
         unit_t u; u.off = p.block_off[bi]; u.size = p.block_size[bi];
-        const uint32_t l = p.block_layer[bi];
-        const uint32_t e = p.block_expert[bi];
-        for (const auto gi : p.layer_experts[l]) {
-            const auto& et = model.expert[gi];
-            u.content.push_back({ p.et_branch_off[gi], et.per_expert, &et.per_expert_srcs[e] });
+        if (u.size > 0) {
+            const uint32_t l = p.block_layer[bi];
+            const uint32_t e = p.block_expert[bi];
+            for (const auto gi : p.layer_experts[l]) {
+                const auto& et = model.expert[gi];
+                if (e >= et.per_expert_srcs.size()) continue;
+                u.content.push_back({ p.et_branch_off[gi], et.per_expert, &et.per_expert_srcs[e] });
+            }
         }
         units.push_back(u);
     }

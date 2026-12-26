@@ -48,6 +48,8 @@ moe_model_topology_t build_topology(const model_t& m, const std::string& main_gg
     moe_model_topology_t topo;
     topo.arch_name = m.arch;
     topo.n_layer = m.n_layer;
+    topo.n_phys_layer = m.n_phys_layer > 0 ? m.n_phys_layer : m.n_layer;
+    topo.has_attn_v = m.has_attn_v;
     topo.n_expert = m.n_expert;
     topo.n_expert_used = m.n_expert_used;
     topo.shard_paths = m.files;
@@ -106,12 +108,16 @@ moe_model_topology_t build_topology(const model_t& m, const std::string& main_gg
     }
 
     topo.experts.resize((size_t) topo.n_layer * topo.n_expert);
+    topo.layer_n_expert.assign(topo.n_layer, 0);
 
     for (uint32_t l = 0; l < topo.n_layer; ++l) {
         std::vector<const expert_tensor_t*> branches;
         for (const auto& et : m.expert) if (et.layer == (int32_t) l) branches.push_back(&et);
         if (branches.empty()) continue;
         topo.moe_layers.push_back(l);
+        const uint32_t layer_n_exp = branches[0]->n_expert > 0 ? branches[0]->n_expert : topo.n_expert;
+        const bool layer_is_attn_v = branches[0]->is_attn_v;
+        topo.layer_n_expert[l] = layer_n_exp;
 
         // sub-pool group key: an expert's resident bytes = sum of its compact
         // per-branch slices (SoA: pool stores per-column compact data, not the
@@ -119,7 +125,7 @@ moe_model_topology_t build_topology(const model_t& m, const std::string& main_gg
         uint64_t layer_expert_size = 0;
         for (const auto* b : branches) layer_expert_size += b->per_expert;
 
-        for (uint32_t e = 0; e < topo.n_expert; ++e) {
+        for (uint32_t e = 0; e < layer_n_exp; ++e) {
             auto& exp = topo.experts[(size_t) l * topo.n_expert + e];
             exp.layer_idx = (int32_t) l;
             exp.expert_idx = (int32_t) e;
@@ -158,9 +164,13 @@ moe_model_topology_t build_topology(const model_t& m, const std::string& main_gg
             exp.read_plan = build_expert_read_plan(reqs.data(), static_cast<uint32_t>(reqs.size()));
         }
 
-        // sub-pool group by layer expert size (docs/MULTI_SUBPOOL.md)
+        // sub-pool group by (layer_expert_size, n_expert, is_attn_v) (docs/MULTI_SUBPOOL.md)
         auto fit = std::find_if(topo.groups.begin(), topo.groups.end(),
-                                [&](const auto& g) { return g.expert_size == layer_expert_size; });
+                                [&](const auto& g) {
+                                    return g.expert_size == layer_expert_size &&
+                                           g.n_expert == layer_n_exp &&
+                                           g.is_attn_v == layer_is_attn_v;
+                                });
         uint32_t gidx;
         if (fit != topo.groups.end()) {
             gidx = fit->idx;
@@ -168,6 +178,8 @@ moe_model_topology_t build_topology(const model_t& m, const std::string& main_gg
             gidx = static_cast<uint32_t>(topo.groups.size());
             moe_model_topology_t::expert_group_t g;
             g.idx = gidx;
+            g.n_expert = layer_n_exp;
+            g.is_attn_v = layer_is_attn_v;
             g.expert_size = layer_expert_size;
             topo.groups.push_back(g);
         }
@@ -177,7 +189,8 @@ moe_model_topology_t build_topology(const model_t& m, const std::string& main_gg
     }
 
     for (auto& g : topo.groups) {
-        g.total_bytes = static_cast<uint64_t>(g.layers.size()) * topo.n_expert * g.expert_size;
+        const uint32_t g_ne = g.n_expert > 0 ? g.n_expert : topo.n_expert;
+        g.total_bytes = static_cast<uint64_t>(g.layers.size()) * g_ne * g.expert_size;
     }
 
     // SoA columns per group (docs/MULTI_SUBPOOL.md §1a): each expert tensor that
@@ -203,6 +216,7 @@ moe_model_topology_t build_topology(const model_t& m, const std::string& main_gg
                 if (b->name.find("ffn_gate_exps") != std::string::npos) return "gate";
                 if (b->name.find("ffn_up_exps") != std::string::npos) return "up";
                 if (b->name.find("down_exps") != std::string::npos) return "down";
+                if (b->name.find("attn_v_exps") != std::string::npos) return "attn_v";
                 return "?";
             }();
             // merge with an existing column when the slice layout matches

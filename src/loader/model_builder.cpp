@@ -298,10 +298,12 @@ model_t parse_model(const std::vector<std::string>& paths) {
     }
     model.incomplete = incomplete;
     model.external_ple = kv_int(ctx0, "stream_moe.external_ple", 0) == 1;
-    model.n_layer = static_cast<uint32_t>(kv_int(ctx0, (model.arch + ".block_count").c_str(),
+    model.n_phys_layer = static_cast<uint32_t>(kv_int(ctx0, (model.arch + ".block_count").c_str(),
                                        kv_int(ctx0, "block_count", 0)));
-    model.n_expert = static_cast<uint32_t>(kv_int(ctx0, (model.arch + ".expert_count").c_str(),
+    model.n_layer = model.n_phys_layer;
+    const uint32_t ffn_n_expert = static_cast<uint32_t>(kv_int(ctx0, (model.arch + ".expert_count").c_str(),
                                          kv_int(ctx0, "expert_count", 0)));
+    model.n_expert = ffn_n_expert;
     model.n_expert_used = static_cast<uint32_t>(kv_int(ctx0, (model.arch + ".expert_used_count").c_str(), 0));
 
     // Source file list. Original multi-shard is discovered from paths[0]; a
@@ -334,6 +336,14 @@ model_t parse_model(const std::vector<std::string>& paths) {
         kv_u64_arr(ctx0, "stream_moe.expert_branch_counts", bcounts);
         model.branch_align = kv_int(ctx0, "stream_moe.branch_align") == 1;
         const std::vector<block_t> blocks = build_blocks(model.expert_sections);
+        if (bcounts.size() > model.n_phys_layer) {
+            model.has_attn_v = true;
+            model.n_layer = static_cast<uint32_t>(bcounts.size());
+        }
+        if (!bcounts.empty() && !blocks.empty()) {
+            const uint32_t stride_exp = static_cast<uint32_t>(blocks.size() / bcounts.size());
+            if (stride_exp > model.n_expert) model.n_expert = stride_exp;
+        }
         const auto layers = build_layer_branches(bnames, bsizes, bcounts, model.n_layer, model.branch_align);
 
         model.dense_section = { 0, 0 };
@@ -378,15 +388,21 @@ model_t parse_model(const std::vector<std::string>& paths) {
             const uint64_t tsize = gguf_get_tensor_size(tf, i);
             const int32_t ttype = static_cast<int32_t>(gguf_get_tensor_type(tf, i));
             const int64_t* ne = gguf_get_tensor_ne(tf, i);
-            const tensor_category_t cat = sm_classify(name, ne, model.n_expert);
+            const tensor_category_t cat = sm_classify(name, ne, ffn_n_expert);
 
             if (cat == tensor_category_t::EXPERT) {
-                const uint64_t per_expert = model.n_expert ? tsize / model.n_expert : 0;
-                const int32_t layer = sm_layer_of(name);
+                const uint32_t tensor_n_exp = static_cast<uint32_t>(ne[2]);
+                const uint64_t per_expert = tensor_n_exp ? tsize / tensor_n_exp : 0;
+                const bool is_attn_v = sm_is_attn_v_expert(name);
+                const int32_t phys_layer = sm_layer_of(name);
+                const int32_t layer = (is_attn_v && model.has_attn_v)
+                    ? (static_cast<int32_t>(model.n_phys_layer) + phys_layer)
+                    : phys_layer;
                 const std::string branch = sm_branch_of(name);
 
                 expert_tensor_t et;
                 et.name = name; et.type = ttype; et.size = tsize; et.per_expert = per_expert;
+                et.n_expert = tensor_n_exp; et.is_attn_v = is_attn_v;
                 et.branch = branch; et.layer = layer;
                 for (int d = 0; d < 4; ++d) et.ne[d] = ne[d];
                 uint64_t branch_off = 0;
@@ -394,8 +410,8 @@ model_t parse_model(const std::vector<std::string>& paths) {
                     for (const auto& b : layers[layer]) { if (b.tag == branch) { branch_off = b.branch_off; break; } }
                 }
                 et.branch_off = branch_off;
-                et.per_expert_srcs.resize(model.n_expert);
-                for (uint32_t e = 0; e < model.n_expert; ++e) {
+                et.per_expert_srcs.resize(tensor_n_exp);
+                for (uint32_t e = 0; e < tensor_n_exp; ++e) {
                     const uint32_t blk_idx = static_cast<uint32_t>(layer) * model.n_expert + e;
                     if (model.incomplete) {
                         et.per_expert_srcs[e] = strip_range_to_segs(model, vu.block_unit(blk_idx), branch_off, per_expert);
@@ -465,16 +481,35 @@ model_t parse_model(const std::vector<std::string>& paths) {
             gguf_free(sc);
         }
 
-        for (auto& [name, e] : tensors) {
-            const tensor_category_t cat = sm_classify(name, e.ne, model.n_expert);
+        for (const auto& [name, e] : tensors) {
+            const tensor_category_t cat = sm_classify(name, e.ne, ffn_n_expert);
             if (cat == tensor_category_t::EXPERT) {
-                const uint64_t per_expert = model.n_expert ? e.size / model.n_expert : 0;
+                if (sm_is_attn_v_expert(name)) model.has_attn_v = true;
+                const uint32_t te = static_cast<uint32_t>(e.ne[2]);
+                if (te > model.n_expert) model.n_expert = te;
+            }
+        }
+        if (model.has_attn_v) {
+            model.n_layer = 2u * model.n_phys_layer;
+        }
+
+        for (auto& [name, e] : tensors) {
+            const tensor_category_t cat = sm_classify(name, e.ne, ffn_n_expert);
+            if (cat == tensor_category_t::EXPERT) {
+                const uint32_t tensor_n_exp = static_cast<uint32_t>(e.ne[2]);
+                const uint64_t per_expert = tensor_n_exp ? e.size / tensor_n_exp : 0;
+                const bool is_attn_v = sm_is_attn_v_expert(name);
+                const int32_t phys_layer = sm_layer_of(name);
                 expert_tensor_t et;
                 et.name = name; et.type = e.type; et.size = e.size; et.per_expert = per_expert;
-                et.branch = sm_branch_of(name); et.layer = sm_layer_of(name);
+                et.n_expert = tensor_n_exp; et.is_attn_v = is_attn_v;
+                et.branch = sm_branch_of(name);
+                et.layer = (is_attn_v && model.has_attn_v)
+                    ? (static_cast<int32_t>(model.n_phys_layer) + phys_layer)
+                    : phys_layer;
                 for (int d = 0; d < 4; ++d) et.ne[d] = e.ne[d];
-                et.per_expert_srcs.resize(model.n_expert);
-                for (uint32_t x = 0; x < model.n_expert; ++x) {
+                et.per_expert_srcs.resize(tensor_n_exp);
+                for (uint32_t x = 0; x < tensor_n_exp; ++x) {
                     et.per_expert_srcs[x].push_back({ e.shard, e.off + static_cast<uint64_t>(x) * per_expert, per_expert, 0 });
                 }
                 model.expert.push_back(et);

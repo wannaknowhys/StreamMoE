@@ -2,6 +2,8 @@
 
 #include "common/types.h"
 #include "io/staging_reader.h"
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <memory>
@@ -40,9 +42,11 @@ enum class gguf_layout_t : uint8_t {
 struct moe_model_topology_t {
     std::string              arch_name;
     gguf_layout_t            layout = gguf_layout_t::ORIGINAL;
-    uint32_t                 n_layer = 0;
-    uint32_t                 n_expert = 0;
+    uint32_t                 n_layer = 0;        // scheduler layers (n_phys_layer, or 2*n_phys_layer when has_attn_v)
+    uint32_t                 n_phys_layer = 0;   // physical block_count
+    uint32_t                 n_expert = 0;       // max experts per layer (directory stride)
     uint32_t                 n_expert_used = 0;
+    bool                     has_attn_v = false; // true when model has blk.*.attn_v_exps.weight
     float                    expert_weights_scale = 1.0f;
     bool                     incomplete = false; // v2 chunk (strip files): dense tensors strip-scattered, need takeover
     bool needs_staging() const { return layout != gguf_layout_t::V2_EXPERT_BLOCKS; }
@@ -74,6 +78,8 @@ struct moe_model_topology_t {
     struct expert_group_t {
         uint32_t              idx = 0;
         std::vector<uint32_t> layers;         // layers covered by this group
+        uint32_t              n_expert = 0;   // experts per layer in this group (may differ across groups)
+        bool                  is_attn_v = false; // true for MoVA attn_v_exps group
         size_t                expert_size = 0;  // bytes per expert (uniform within group)
         uint64_t              total_bytes  = 0; // layers.size()*n_expert*expert_size
 
@@ -98,6 +104,8 @@ struct moe_model_topology_t {
 
     // Layer mapping
     std::vector<uint32_t> moe_layers;
+    // Per-sched-layer actual expert count (0 for dense layers; may be < n_expert on heterogeneous groups)
+    std::vector<uint32_t> layer_n_expert;
     // Map from (layer_idx * n_expert + expert_idx) to expert_info_t
     std::vector<expert_info_t> experts;
 
@@ -108,6 +116,31 @@ struct moe_model_topology_t {
     std::vector<std::string> dense_tensor_names;
     uint64_t dense_total_bytes  = 0;
     uint64_t expert_total_bytes = 0;
+
+    uint32_t n_expert_for_layer(uint32_t layer_idx) const {
+        if (layer_idx < layer_n_expert.size() && layer_n_expert[layer_idx] > 0) {
+            return layer_n_expert[layer_idx];
+        }
+        return n_expert;
+    }
+
+    uint32_t group_n_expert(uint32_t gidx) const {
+        if (gidx < groups.size() && groups[gidx].n_expert > 0) {
+            return groups[gidx].n_expert;
+        }
+        return n_expert;
+    }
+
+    int32_t sched_layer_for_tensor(const char * name) const {
+        if (!name || std::strncmp(name, "blk.", 4) != 0) return -1;
+        const int32_t phys = std::atoi(name + 4);
+        if (phys < 0) return -1;
+        if (has_attn_v && std::strstr(name, "attn_v_exps") != nullptr) {
+            const uint32_t base = n_phys_layer > 0 ? n_phys_layer : (n_layer / 2u);
+            return static_cast<int32_t>(base) + phys;
+        }
+        return phys;
+    }
 
     const expert_info_t& get_expert(uint32_t layer_idx, uint32_t expert_idx) const {
         size_t idx = static_cast<size_t>(layer_idx) * n_expert + expert_idx;

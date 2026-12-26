@@ -96,7 +96,6 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
         return false;
     }
 
-    const uint32_t per_layer = topo.n_expert;   // experts per layer = one layer's worst-case active set
     // Realized device slots per group (mirror the region-append skip rules
     // below: null base, out-of-range group, or zero slots count as absent).
     // Reserve decode tail scratch slots only when a RAM pool exists (pool_bytes > 0)
@@ -118,7 +117,8 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
             const uint64_t pg_key = (static_cast<uint64_t>(reg.pool) << 32) | static_cast<uint64_t>(reg.group);
             if (std::find(seen_primary.begin(), seen_primary.end(), pg_key) != seen_primary.end()) continue;
             seen_primary.push_back(pg_key);
-            const uint32_t g_total_experts = static_cast<uint32_t>(topo.groups[reg.group].layers.size()) * per_layer;
+            const uint32_t g_per_layer = topo.group_n_expert(reg.group);
+            const uint32_t g_total_experts = static_cast<uint32_t>(topo.groups[reg.group].layers.size()) * g_per_layer;
             if (reg.n_slots >= g_total_experts) continue; // group already fits 100% resident in VRAM
             const double exp_mb = static_cast<double>(topo.groups[reg.group].expert_size) / (1024.0 * 1024.0);
             if (!reg.dev_name.empty() &&
@@ -146,7 +146,8 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
         for (size_t i = 0; i < topo.groups.size(); ++i) {
             // Total-pool 1-layer floor: sum of slots across ALL pools (device +
             // RAM) for group i must hold at least one full expert layer.
-            need_ram_slots[i] = (dev_slots[i] >= per_layer) ? 0 : (per_layer - dev_slots[i]);
+            const uint32_t g_per_layer = topo.group_n_expert(static_cast<uint32_t>(i));
+            need_ram_slots[i] = (dev_slots[i] >= g_per_layer) ? 0 : (g_per_layer - dev_slots[i]);
             ram_floor[i] = static_cast<size_t>(need_ram_slots[i]) * topo.groups[i].expert_size;
             sum_ram_floor += ram_floor[i];
         }
@@ -158,8 +159,8 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
     }
     if (sum_ram_floor > pool_bytes) {
         LOG_ERROR("expert_scheduler: pool " << (pool_bytes / (1024 * 1024)) << " MB too small: needs at least "
-                  << (sum_ram_floor / (1024 * 1024)) << " MB in RAM so total (device + RAM) slots hold one full expert layer per group ("
-                  << per_layer << " experts/layer). Increase --expert-pools.");
+                  << (sum_ram_floor / (1024 * 1024)) << " MB in RAM so total (device + RAM) slots hold one full expert layer per group (up to "
+                  << topo.n_expert << " experts/layer). Increase --expert-pools.");
         return false;
     }
     const size_t spare = pool_bytes - sum_ram_floor;
@@ -189,7 +190,7 @@ bool expert_scheduler::init(const moe_model_topology_t& topo, async_dio_engine& 
         size_t budget = ram_floor[i] + static_cast<size_t>(
             static_cast<double>(spare) * (static_cast<double>(g.total_bytes) / static_cast<double>(total_bytes)));
         uint32_t ns = static_cast<uint32_t>(budget / g.expert_size);
-        const uint32_t g_experts_total = static_cast<uint32_t>(g.layers.size()) * per_layer;
+        const uint32_t g_experts_total = static_cast<uint32_t>(g.layers.size()) * topo.group_n_expert(static_cast<uint32_t>(i));
         // Meet the group's remaining 1-layer need; may be 0 or single-digit
         // when device pools already cover (or nearly cover) one full layer.
         if (ns < need_ram_slots[i]) ns = need_ram_slots[i];
@@ -1493,7 +1494,7 @@ void expert_scheduler::active_register(const slot_request_t& req) {
     // Triage every B item NOW (same scheduler turn; §7.4 race 1): a bit that
     // settled to READY between exec's scan and our registration has NO pending
     // drain event anymore - pin it here or it is lost forever.
-    const uint32_t n_experts = topo_->n_expert;
+    const uint32_t n_experts = topo_->n_expert_for_layer(active_layer_);
     for (uint32_t e = 0; e < n_experts; ++e) {
         if (!bit_test(active_still_need_, e)) continue;
         uint32_t pool = 0;
@@ -1574,7 +1575,7 @@ void expert_scheduler::active_clear_state() {
 
 bool expert_scheduler::active_has_unsubmitted_absent() const {
     if (!active_present_ || !topo_) return false;
-    const uint32_t n_experts = topo_->n_expert;
+    const uint32_t n_experts = topo_->n_expert_for_layer(active_layer_);
     for (uint32_t e = 0; e < n_experts; ++e) {
         if (!bit_test(active_still_need_, e)) continue;
         bool tracked = false;
@@ -1593,7 +1594,7 @@ bool expert_scheduler::active_has_unsubmitted_absent() const {
 
 bool expert_scheduler::active_waiting_for_dma() const {
     if (!active_present_ || !topo_) return false;
-    const uint32_t n_experts = topo_->n_expert;
+    const uint32_t n_experts = topo_->n_expert_for_layer(active_layer_);
     for (uint32_t e = 0; e < n_experts; ++e) {
         if (!bit_test(active_still_need_, e)) continue;
         // Only treat active request as DMA-blocked when a still-needed expert is
@@ -1620,7 +1621,7 @@ double expert_scheduler::sole_miss_cost() const {
 }
 
 std::pair<uint32_t, uint64_t> expert_scheduler::expert_disk_key(uint32_t layer, uint32_t expert) const {
-    if (!topo_ || layer >= topo_->n_layer || expert >= topo_->n_expert) {
+    if (!topo_ || layer >= topo_->n_layer || expert >= topo_->n_expert_for_layer(layer)) {
         return { UINT32_MAX, UINT64_MAX };
     }
     const auto& plan = topo_->get_expert(layer, expert).read_plan;
@@ -1883,9 +1884,8 @@ bool expert_scheduler::accept_requests() {
     // Returns true when this pass made real progress (started a load / pinned a
     // raced B item / registered a new request); a pass that made no progress
     // returns false and the worker loop sleeps instead of spinning.
-    const uint32_t n_experts = topo_->n_expert;
-
     if (active_present_) {
+        const uint32_t n_experts = topo_->n_expert_for_layer(active_layer_);
         bool started_load = false, no_slot = false;
         const uint32_t gidx = group_of(active_layer_);
         if (gidx == static_cast<uint32_t>(-1)) { active_fail("bad layer"); return true; }
@@ -1986,6 +1986,7 @@ bool expert_scheduler::accept_requests() {
     // Immediately serve the newly registered request in disk-offset elevator order.
     bool served = false;
     if (active_present_) {
+        const uint32_t n_experts = topo_->n_expert_for_layer(active_layer_);
         const uint32_t gidx = group_of(active_layer_);
         if (gidx == static_cast<uint32_t>(-1)) { active_fail("bad layer"); return true; }
         struct dio_item_t { uint32_t e; uint32_t shard; uint64_t off; };
@@ -2084,7 +2085,7 @@ void expert_scheduler::update_alpha() {
         bool has_tight_group = false;
         if (topo_) {
             for (uint32_t g = 0; g < topo_->groups.size(); ++g) {
-                const uint32_t g_exp = static_cast<uint32_t>(topo_->groups[g].layers.size()) * topo_->n_expert;
+                const uint32_t g_exp = static_cast<uint32_t>(topo_->groups[g].layers.size()) * topo_->group_n_expert(g);
                 uint32_t g_slots = 0;
                 for (const auto& sp : subpools_) {
                     if (sp.group == g) g_slots += sp.n_slots;
@@ -2141,7 +2142,7 @@ uint32_t expert_scheduler::compute_move_pipeline_cap(uint8_t regime) const {
 
 double expert_scheduler::group_capacity_pressure(uint32_t gidx) const {
     if (!topo_ || gidx >= topo_->groups.size()) return 0.0;
-    const uint32_t total_experts = static_cast<uint32_t>(topo_->groups[gidx].layers.size()) * topo_->n_expert;
+    const uint32_t total_experts = static_cast<uint32_t>(topo_->groups[gidx].layers.size()) * topo_->group_n_expert(gidx);
     if (total_experts == 0) return 0.0;
     uint32_t total_slots = 0;
     for (const auto& sp : subpools_) {
@@ -2863,7 +2864,8 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
                     double total_work = 0.0;
                     double gpu_work   = 0.0;
 
-                    for (uint32_t e = 0; e < topo_->n_expert; ++e) {
+                    const uint32_t n_exp_L = topo_->n_expert_for_layer(L);
+                    for (uint32_t e = 0; e < n_exp_L; ++e) {
                         double p_tok = (B <= 8 && d == 1 && n_cur > 0)
                             ? stats_.score_next_layer_markov(L, cur_experts, n_cur, e)
                             : stats_.get_combined_prob(L, e);
@@ -3019,8 +3021,9 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
         const bool use_mk = (d <= 3 && L > 0 && B <= 8 && mk_src_n > 0 && topo_->n_expert <= 1024);
         double mk_sum = 0.0;
         double mk_raw[1024];
+        const uint32_t n_exp_L = topo_->n_expert_for_layer(L);
         if (use_mk) {
-            for (uint32_t e = 0; e < topo_->n_expert; ++e) {
+            for (uint32_t e = 0; e < n_exp_L; ++e) {
                 const double s = stats_.score_next_layer_markov(L, mk_src, mk_src_n, e);
                 mk_raw[e] = s;
                 mk_sum += s;
@@ -3034,7 +3037,7 @@ void expert_scheduler::maybe_prefetch_ahead(uint32_t cur_layer, uint32_t n_t,
         uint32_t next_chain_n = 0;
         const bool track_chain = (B <= 8 && d < 3 && d < D_ssd);
 
-        for (uint32_t e = 0; e < topo_->n_expert; ++e) {
+        for (uint32_t e = 0; e < n_exp_L; ++e) {
             const double p_base = stats_.get_combined_prob(L, e);
             double p_tok = p_base;
             if (use_mk && mk_sum > 0.0) {
@@ -3161,7 +3164,8 @@ void expert_scheduler::init_warmup_queue() {
         const uint32_t gidx = group_of(l);
         if (gidx >= group_tiers_.size() || group_tiers_[gidx].empty()) continue;
         const uint32_t dst_pool = group_tiers_[gidx].back();
-        for (uint32_t e = 0; e < topo_->n_expert; ++e) {
+        const uint32_t n_exp_l = topo_->n_expert_for_layer(l);
+        for (uint32_t e = 0; e < n_exp_l; ++e) {
             const uint64_t cnt = stats_.get_global_count(l, e);
             cands.push_back({ cnt, l, e, dst_pool });
         }
@@ -3397,7 +3401,7 @@ int32_t expert_scheduler::pin_layer(uint32_t layer, const uint64_t* needed, batc
                                     expert_handle_t* out, uint32_t out_cap,
                                     uint32_t* out_hits, uint32_t* out_misses) {
     if (!topo_ || layer >= topo_->n_layer) return -1;
-    const uint32_t n_experts = topo_->n_expert;
+    const uint32_t n_experts = topo_->n_expert_for_layer(layer);
     const uint32_t want = bit_count(needed, n_experts);
     if (want == 0) return 0;
     if (want > out_cap) {
@@ -3801,12 +3805,12 @@ bool expert_scheduler::process_borrow_cmd() {
 
         std::vector<cand_sp_t> cands;
         uint32_t total_pool_slots = 0;
-        const uint32_t per_layer = topo_ ? topo_->n_expert : 0u;
         for (size_t i = 0; i < subpools_.size(); ++i) {
             const auto& sp = subpools_[i];
             if (sp.pool != target_pool || sp.n_slots == 0) continue;
             total_pool_slots += sp.n_slots;
             if (!sp.dev_buf || !sp.base || sp.cols.empty()) continue;
+            const uint32_t per_layer = topo_ ? topo_->group_n_expert(sp.group) : 0u;
             // Keep at least 1 full layer or 20% of slots in every subpool so no group starves.
             const uint32_t min_keep = std::min<uint32_t>(
                 sp.n_slots, std::max<uint32_t>(per_layer, sp.n_slots / 5u));
@@ -3987,7 +3991,7 @@ bool expert_scheduler::process_borrow_cmd() {
 
         if (topo_ && sp.group < topo_->groups.size()) {
             const auto& g_layers = topo_->groups[sp.group].layers;
-            const uint32_t n_exp = topo_->n_expert;
+            const uint32_t n_exp = topo_->group_n_expert(sp.group);
 
             struct resident_entry_t {
                 uint32_t layer = 0;

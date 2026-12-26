@@ -133,7 +133,7 @@ if(WIN32)
 endif()
 add_test(NAME test_async_dio_engine COMMAND test_async_dio_engine WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
-add_executable(test_moe_loader src/loader/model_builder.cpp src/loader/topo_builder.cpp src/io/staging_reader.cpp src/loader/moe_loader.cpp tests/test_moe_loader.cpp)
+add_executable(test_moe_loader src/loader/model_builder.cpp src/loader/topo_builder.cpp src/io/staging_reader.cpp src/loader/moe_loader.cpp src/convert/writer.cpp tests/test_moe_loader.cpp)
 streammoe_target(test_moe_loader)
 add_test(NAME test_moe_loader COMMAND test_moe_loader WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 

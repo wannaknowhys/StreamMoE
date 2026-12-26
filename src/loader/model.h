@@ -33,8 +33,8 @@ enum class tensor_category_t : uint8_t {
 };
 
 // Branch order used by the converter.
-inline const char * const EXPERT_BRANCH_ORDER[] = { "gate_up", "gate", "up", "down" };
-constexpr int EXPERT_BRANCH_ORDER_LEN = 4;
+inline const char * const EXPERT_BRANCH_ORDER[] = { "gate_up", "gate", "up", "down", "attn_v" };
+constexpr int EXPERT_BRANCH_ORDER_LEN = 5;
 
 // A source segment: bytes [off, off+len) of source file `file`, located
 // `in_off` bytes into its containing tensor / per-expert slice.
@@ -61,8 +61,10 @@ struct expert_tensor_t {
     int32_t     type  = 0;
     uint64_t    size  = 0;        // whole tensor bytes
     uint64_t    per_expert = 0;   // per-expert slice bytes
-    std::string branch;           // "gate_up" | "gate" | "up" | "down"
-    int32_t     layer = -1;
+    uint32_t    n_expert = 0;     // actual expert count (ne[2]) for this tensor
+    bool        is_attn_v = false;// true for MoVA attn_v_exps (mapped to virtual sched_layer)
+    std::string branch;           // "gate_up" | "gate" | "up" | "down" | "attn_v"
+    int32_t     layer = -1;       // sched_layer (FFN: phys_l; attn_v: n_phys_layer + phys_l)
     uint64_t    branch_off = 0;   // v2/v3: offset of this branch inside the (layer,e) block
     // per_expert_srcs[e] = source segments for expert e's slice of this tensor.
     //   original : 1 segment (tensor.offset + e*per_expert, contiguous)
@@ -75,9 +77,11 @@ struct expert_tensor_t {
 struct model_t {
     std::string arch;
     model_layout_t layout = model_layout_t::ORIGINAL;
-    uint32_t n_layer      = 0;
-    uint32_t n_expert     = 0;
+    uint32_t n_layer      = 0;    // scheduler layers (n_phys_layer, or 2*n_phys_layer when has_attn_v)
+    uint32_t n_phys_layer = 0;    // physical transformer block_count from GGUF KV
+    uint32_t n_expert     = 0;    // max expert count across all expert groups (directory stride)
     uint32_t n_expert_used = 0;
+    bool     has_attn_v   = false;// true when model contains blk.*.attn_v_exps.weight (MoVA)
     bool     incomplete   = false; // chunk (incomplete=1)
     bool     external_ple = false; // per_layer_token_embd.weight data lives in an external GGUF
 

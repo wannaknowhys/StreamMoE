@@ -3041,14 +3041,17 @@ static ggml_tensor * append_mm_bucket(bucket_build_t & b, ggml_tensor * nd) {
     if (!b.ids_data) return nullptr;
     parsed_node_t pn = parse_weight_name(w->name);
     if (!pn.ok) return nullptr;
-    uint32_t gidx = c.sched->group_of(pn.layer);
+    const uint32_t w_layer = c.topo
+        ? static_cast<uint32_t>(c.topo->sched_layer_for_tensor(w->name))
+        : pn.layer;
+    uint32_t gidx = c.sched->group_of(w_layer);
     if (gidx == static_cast<uint32_t>(-1)) return nullptr;
 
     // slot-local ids for the bucket rows (all tokens): reuse pool-region index.
     const expert_scheduler::subpool_t * sp = b.round_sp;
     if (!sp) {
         const int32_t se0 = (int32_t) b.ids_exp[0];
-        const int32_t slot0 = pin_slot(*c.pins, pn.layer, (uint32_t) se0);
+        const int32_t slot0 = pin_slot(*c.pins, w_layer, (uint32_t) se0);
         if (slot0 < 0) return nullptr;
         sp = c.sched->subpool_of_slot(slot0);
     }
@@ -3983,7 +3986,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     if (n_t == 0 || n_k == 0) return GGML_STATUS_SUCCESS;
     const int32_t sched_layer = (ex && ex->sched_layer >= 0) ? ex->sched_layer : layer;
     const int32_t closure_id  = (ex && ex->closure_id >= 0)  ? ex->closure_id  : layer;
-    const uint32_t n_expert = sched.topology().n_expert;
+    const uint32_t n_expert = sched.topology().n_expert_for_layer(static_cast<uint32_t>(sched_layer));
     const uint32_t n_pools  = sched.n_pools();
 
     // Per-expert bucket key = (pool, subpool) from the pinned handles.
@@ -6510,8 +6513,17 @@ static enum ggml_status exec_moe_closure_ex(const moe_layer_exec_t * ex, ggml_co
     out_fused_head_next = false;
     if (!ex || ex->compute.empty()) return GGML_STATUS_SUCCESS;
     const int32_t layer       = ex->layer;
-    const int32_t sched_layer = (ex->sched_layer >= 0) ? ex->sched_layer : ex->layer;
+    int32_t       sched_layer = (ex->sched_layer >= 0) ? ex->sched_layer : ex->layer;
     const int32_t closure_id  = (ex->closure_id >= 0)  ? ex->closure_id  : ex->layer;
+    const moe_model_topology_t& topo = sched.topology();
+    for (const auto * cn : ex->compute) {
+        if (cn && cn->op == GGML_OP_MUL_MAT_ID && cn->src[0] && cn->src[0]->name[0]) {
+            const int32_t sl = topo.sched_layer_for_tensor(cn->src[0]->name);
+            if (sl >= 0) sched_layer = sl;
+            break;
+        }
+    }
+    const uint32_t layer_n_expert = topo.n_expert_for_layer(static_cast<uint32_t>(sched_layer));
 
 #ifdef STREAM_MOE_TENSOR_DUMP
 #endif
@@ -6531,8 +6543,6 @@ static enum ggml_status exec_moe_closure_ex(const moe_layer_exec_t * ex, ggml_co
         _burst_guard_t(tmr_acc_t & a_, std::chrono::steady_clock::time_point t0_) : a(a_), t0(t0_) {}
         ~_burst_guard_t() { a.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); a.n++; } } _burst_guard(_bt, _burst_t0);
 #endif
-    const moe_model_topology_t& topo = sched.topology();
-
 #ifdef STREAM_MOE_TENSOR_DUMP
     {
         static bool dumped = false;
@@ -6652,7 +6662,10 @@ static enum ggml_status exec_moe_closure_ex(const moe_layer_exec_t * ex, ggml_co
             (!moe_out->buffer ||
              ggml_backend_buft_is_host(ggml_backend_buffer_get_type(moe_out->buffer)));
         const bool moe_out_contiguous = moe_out && moe_out->data &&
-            moe_out->nb[0] == sizeof(float) && moe_out->nb[1] == static_cast<size_t>(d_out) * sizeof(float);
+            moe_out->nb[0] == sizeof(float) &&
+            ((moe_out->ne[2] == 1 && moe_out->nb[1] == static_cast<size_t>(d_out) * sizeof(float)) ||
+             (moe_out->ne[1] == 1 && moe_out->ne[2] == static_cast<int64_t>(n_t) &&
+              moe_out->nb[2] == static_cast<size_t>(d_out) * sizeof(float)));
 
         meta->lsum                 = lsum;
         meta->max_out              = max_out;
@@ -6848,11 +6861,11 @@ static enum ggml_status exec_moe_closure_ex(const moe_layer_exec_t * ex, ggml_co
     static thread_local std::vector<keyed_expert_t> tl_keys;
     auto & keys = tl_keys;
     keys.clear();
-    if (keys.capacity() < std::min<size_t>(ids_compact.size(), topo.n_expert)) {
-        keys.reserve(std::min<size_t>(ids_compact.size(), topo.n_expert));
+    if (keys.capacity() < std::min<size_t>(ids_compact.size(), layer_n_expert)) {
+        keys.reserve(std::min<size_t>(ids_compact.size(), layer_n_expert));
     }
     for (int32_t e : ids_compact) {
-        if (e >= 0 && e < static_cast<int32_t>(topo.n_expert)) {
+        if (e >= 0 && e < static_cast<int32_t>(layer_n_expert)) {
             const uint32_t ue = static_cast<uint32_t>(e);
             if (ue < MAX_EXPERTS_PER_LAYER) {
                 if (exp_count_map[ue] == 0) {
@@ -6906,7 +6919,7 @@ static enum ggml_status exec_moe_closure_ex(const moe_layer_exec_t * ex, ggml_co
             const uint32_t t_idx = (s_tok == n_t) ? si : ((si * n_t) / s_tok);
             for (uint32_t k = 0; k < n_k; ++k) {
                 const int32_t e = ids_compact[(size_t) t_idx * n_k + k];
-                tel_tok_ids[si * n_k + k] = (e >= 0 && e < static_cast<int32_t>(topo.n_expert))
+                tel_tok_ids[si * n_k + k] = (e >= 0 && e < static_cast<int32_t>(layer_n_expert))
                     ? static_cast<uint16_t>(e) : UINT16_MAX;
             }
         }

@@ -510,18 +510,42 @@ void build_layer_plans(const std::vector<uint8_t> * in_closure_nodes = nullptr) 
 #endif
         } else {
             // Multi-closure layer: partition dense nodes into ordered stages around
-            // closures [c_0, c_1, ..., c_{K-1}] by highest closure dependency rank.
+            // closures [c_0, c_1, ..., c_{K-1}]. Respect BOTH explicit src[] data
+            // dependencies AND graph order after each closure's exit node so
+            // implicit in-place buffer orderings (e.g. SET_ROWS into KV cache ->
+            // FLASH_ATTN_EXT reading the KV leaf after MoVA Vcur_routed) are
+            // strictly preserved.
             const size_t K = plan.closures.size();
+            std::vector<int> closure_exit_id(K, -1);
             std::vector<int> node_rank(N, 0);
             std::vector<int> lrank(lns.size(), 0);
             for (size_t k = 0; k < K; ++k) {
                 const moe_layer_exec_t * ck = plan.closures[k];
                 const int r = static_cast<int>(k) + 1;
+                int max_cid = -1;
                 for (const auto * cn : ck->compute) {
                     if (const int * pid = sc.node_idx.find_ptr(cn)) {
                         if (tl_in_layer_ep[*pid] == ep) node_rank[*pid] = std::max(node_rank[*pid], r);
+                        if (*pid > max_cid) max_cid = *pid;
                     }
                 }
+                if (ck->moe_out) {
+                    if (const int * oid = sc.node_idx.find_ptr(ck->moe_out)) max_cid = *oid;
+                }
+                closure_exit_id[k] = max_cid;
+            }
+            for (size_t i = 0; i < lns.size(); ++i) {
+                if (in_any_closure(i, lns[i])) continue;
+                const int nid = lnode_ids[i];
+                if (nid < 0) continue;
+                int r = 0;
+                for (size_t k = 0; k < K; ++k) {
+                    if (closure_exit_id[k] >= 0 && nid > closure_exit_id[k]) {
+                        r = static_cast<int>(k) + 1;
+                    }
+                }
+                lrank[i] = r;
+                node_rank[nid] = std::max(node_rank[nid], r);
             }
             bool changed = true;
             while (changed) {
@@ -711,6 +735,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     static thread_local std::vector<int>     tl_max_cons;
     static thread_local std::vector<uint8_t> tl_cons_dev;
     static thread_local std::vector<int>     tl_unit_of;
+    static thread_local std::vector<int>     tl_max_unit_cons;
     static thread_local std::vector<int>     tl_stage_of;
 
     tl_nlayer.assign(N, -1);
@@ -719,6 +744,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     tl_max_cons.assign(N, -1);
     tl_cons_dev.assign(N, kDevUnset);
     tl_unit_of.assign(N, -1);
+    tl_max_unit_cons.assign(N, -1);
     tl_stage_of.assign(N, ROUTE_B_XFER_LAYER_FRONT);
 
     for (auto & kv : g_layer_nodes_all) {
@@ -954,7 +980,10 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             if (!src) continue;
             if (const int * sidp = node_idx.find_ptr(src)) {
                 const int su = tl_unit_of[*sidp];
-                if (su >= 0 && su != cu) tl_flags[*sidp] |= F_CROSS_UNIT;
+                if (su >= 0 && su != cu) {
+                    tl_flags[*sidp] |= F_CROSS_UNIT;
+                    if (cu > tl_max_unit_cons[*sidp]) tl_max_unit_cons[*sidp] = cu;
+                }
             }
         }
     }
@@ -1234,31 +1263,32 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             }
         }
 
-        // --- sync: same-layer tensors crossing a unit boundary
+        // --- sync: same-layer tensors crossing a unit boundary.
+        // Interval-pack by unit lifetime [producer_unit, max_consumer_unit] so
+        // multi-stage layers (e.g. MoVA attn_v + ffn) never alias live tensors
+        // from earlier stages with outputs of intermediate stages.
         {
-            std::vector<size_t> unit_bytes(units.size(), 0);
-            size_t sync_cnt = 0;
+            std::vector<ggml_tensor*> snodes;
+            std::vector<int> sstart, send;
             for (int sid : sync_ids) {
                 if (tl_dev_of[sid] != D_id) continue;
                 const int u = tl_unit_of[sid];
-                if (u >= 0 && u < (int) unit_bytes.size()) {
-                    unit_bytes[(size_t) u] += alloc_sz(gf->nodes[sid]);
-                    ++sync_cnt;
-                }
+                if (u < 0 || u >= (int) units.size()) continue;
+                const int u_end = std::max(u, tl_max_unit_cons[sid]);
+                snodes.push_back(gf->nodes[sid]);
+                sstart.push_back(u);
+                send.push_back(u_end);
             }
-            size_t m = 0;
-            for (size_t b : unit_bytes) m = std::max(m, b);
-            plan.sync_size = align_up(m);
-            plan.sync_off.reset(sync_cnt);
-            std::vector<size_t> cur(units.size(), 0);
-            for (int sid : sync_ids) {
-                if (tl_dev_of[sid] != D_id) continue;
-                const int u = tl_unit_of[sid];
-                if (u < 0 || u >= (int) cur.size()) continue;
-                size_t & off = cur[(size_t) u];
-                off = align_up(off);
-                plan.sync_off.set(gf->nodes[sid], off);
-                off += alloc_sz(gf->nodes[sid]);
+            if (!snodes.empty()) {
+                std::vector<int64_t> soffs;
+                plan.sync_size = align_up(pack_interval(snodes, sstart, send, soffs, align, plan_buft));
+                plan.sync_off.reset(snodes.size());
+                for (size_t i = 0; i < snodes.size(); ++i) {
+                    plan.sync_off.set(snodes[i], static_cast<size_t>(soffs[i]));
+                }
+            } else {
+                plan.sync_size = 0;
+                plan.sync_off.reset(0);
             }
         }
 
@@ -2615,7 +2645,10 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
         if (!nm) return false;
         return strstr(nm, "ffn_moe_logits") != nullptr || strstr(nm, "ffn_moe_probs") != nullptr ||
                strstr(nm, "ffn_moe_argsort") != nullptr || strstr(nm, "ffn_moe_topk") != nullptr ||
-               strstr(nm, "ffn_moe_group") != nullptr || strstr(nm, "ffn_moe_weights") != nullptr;
+               strstr(nm, "ffn_moe_group") != nullptr || strstr(nm, "ffn_moe_weights") != nullptr ||
+               strstr(nm, "v_moe_logits") != nullptr || strstr(nm, "v_moe_probs") != nullptr ||
+               strstr(nm, "v_moe_argsort") != nullptr || strstr(nm, "v_moe_topk") != nullptr ||
+               strstr(nm, "v_moe_weights") != nullptr;
     };
     auto has_external_consumer = [&](int start_id) -> bool {
         if (start_id < 0 || start_id >= N) return true;
@@ -2665,7 +2698,9 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                     const char * nm = t->name;
                     const bool anonymous = !nm || !nm[0] ||
                         strncmp(nm, "node_", 5) == 0 || strncmp(nm, "STREAMMOE#", 10) == 0;
-                    const bool moe_named = nm && strncmp(nm, "ffn_moe_", 8) == 0 && !is_gating_nm(nm);
+                    const bool moe_named = nm &&
+                        ((strncmp(nm, "ffn_moe_", 8) == 0) || (strncmp(nm, "v_moe_", 6) == 0)) &&
+                        !is_gating_nm(nm);
                     if (!anonymous && !moe_named) continue;
                     const int * tid = node_idx.find_ptr(t);
                     if (tid) {
@@ -3366,12 +3401,17 @@ bool is_gating_name(const char * n) {
         || has(n, "ffn_moe_argsort")
         || has(n, "ffn_moe_topk")
         || has(n, "ffn_moe_group")
-        || has(n, "ffn_moe_weights");   // get_rows/softmax/sum/clamp/norm/scaled
+        || has(n, "ffn_moe_weights")   // get_rows/softmax/sum/clamp/norm/scaled
+        || has(n, "v_moe_logits")
+        || has(n, "v_moe_probs")
+        || has(n, "v_moe_argsort")
+        || has(n, "v_moe_topk")
+        || has(n, "v_moe_weights");
 }
 
 // The chain output end: written to the main dst (residual reads it), NOT hidden.
 bool is_output_name(const char * n) {
-    return has(n, "ffn_moe_out");
+    return has(n, "ffn_moe_out") || has(n, "Vcur_routed");
 }
 
 // Layer-output node where the dense MLP branch and the MoE branch are summed
@@ -3384,7 +3424,7 @@ bool is_combined_name(const char * n) {
 // Any named MoE-domain node (gate_up / gate / up / swiglu / geglu / down /
 // weighted / ... ) - the candidate intermediate set before gating/output filters.
 bool is_moe_name(const char * n) {
-    return has(n, "ffn_moe_");
+    return has(n, "ffn_moe_") || has(n, "v_moe_");
 }
 
 // A privatisable (hidden) MoE-chain intermediate.
@@ -3398,10 +3438,16 @@ bool is_routed_mm(const ggml_tensor * n) {
     return has(n->src[0]->name, "_exps") && !has(n->src[0]->name, "_shexp");
 }
 
-// Layer index from the anchor's weight name "blk.<N>....".
+// Scheduler layer index from the anchor's weight name "blk.<N>....".
+// Uses the active scheduler topology when available so MoVA attn_v_exps resolves
+// to its virtual sched_layer (n_phys_layer + phys_l).
 int mm_layer(const ggml_tensor * n) {
     const ggml_tensor * w = n->src[0];
     if (!w || !w->name || strncmp(w->name, "blk.", 4) != 0) return -1;
+    if (expert_scheduler * bsched = stream_moe_backend_scheduler_for_key(g_active_model_key)) {
+        const int32_t sl = bsched->topology().sched_layer_for_tensor(w->name);
+        if (sl >= 0) return sl;
+    }
     const char * d = strchr(w->name + 4, '.');
     if (!d) return -1;
     const size_t k = (size_t)(d - (w->name + 4));
@@ -3683,10 +3729,12 @@ static void collect_chain(const ggml_cgraph * gf, std::vector<char>& chain,
 bool route_b_is_moe_exit_node(const ggml_tensor * nd) {
     if (!nd || !nd->name[0]) return false;
     if (std::strstr(nd->name, "ffn_moe_out") != nullptr) return true;
+    if (std::strstr(nd->name, "Vcur_routed") != nullptr) return true;
     if ((nd->op == GGML_OP_ADD || nd->op == GGML_OP_CONT) && nd->ne[2] == 1 &&
         std::strncmp(nd->name, "node_", 5) != 0 &&
         std::strncmp(nd->name, "STREAMMOE#", 10) != 0 &&
-        std::strncmp(nd->name, "ffn_moe_", 8) != 0) {
+        std::strncmp(nd->name, "ffn_moe_", 8) != 0 &&
+        std::strncmp(nd->name, "v_moe_", 6) != 0) {
         return true;
     }
     return false;

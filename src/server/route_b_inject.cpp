@@ -121,7 +121,6 @@ struct vram_spec_t { std::string dev; size_t mb; };
 void plan_device_slots(const moe_model_topology_t& topo, size_t budget_bytes,
                        const std::vector<size_t>& remaining, std::vector<size_t>& plan) {
     const size_t G = topo.groups.size();
-    const uint32_t per_layer = topo.n_expert;
     plan.assign(G, 0);
     std::vector<size_t> order(G);
     for (size_t i = 0; i < G; ++i) order[i] = i;
@@ -130,6 +129,7 @@ void plan_device_slots(const moe_model_topology_t& topo, size_t budget_bytes,
     });
     for (size_t gi : order) {
         if (budget_bytes < topo.groups[gi].expert_size) continue;   // below one slot
+        const uint32_t per_layer = topo.group_n_expert(static_cast<uint32_t>(gi));
         const size_t want = remaining[gi] < per_layer ? remaining[gi] : per_layer;
         const size_t need = want * topo.groups[gi].expert_size;
         if (need <= budget_bytes) { plan[gi] += want; budget_bytes -= need; }
@@ -278,10 +278,10 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
         // residency, evict-managed). Every other device (Vulkan0, ...) gets a
         // reserved pool of slot-aligned whole-expert blocks, allocated HERE at
         // the same point as the RAM scheduler (never lazily at first compute).
-        const uint32_t per_layer = pool->topo->n_expert;
         const size_t G = pool->topo->groups.size();
         std::vector<size_t> remaining(G);
         for (size_t i = 0; i < G; ++i) {
+            const uint32_t per_layer = pool->topo->group_n_expert(static_cast<uint32_t>(i));
             remaining[i] = static_cast<size_t>(pool->topo->groups[i].layers.size()) * per_layer;
         }
         size_t pool_bytes = 0;

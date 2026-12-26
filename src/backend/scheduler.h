@@ -479,6 +479,7 @@ public:
         else if (name.find("ffn_gate_exps") != std::string::npos) tag = "gate";
         else if (name.find("ffn_up_exps") != std::string::npos) tag = "up";
         else if (name.find("down_exps") != std::string::npos) tag = "down";
+        else if (name.find("attn_v_exps") != std::string::npos) tag = "attn_v";
         else return false;
         for (const auto& c : sp.cols) {
             if (c.tag == tag) { col_off = c.off; stride = c.stride; col_index = c.index; return true; }
