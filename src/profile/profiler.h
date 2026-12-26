@@ -9,8 +9,12 @@
 #include <mutex>
 #include <atomic>
 
-#if defined(_MSC_VER) || defined(__clang__)
-#include <intrin.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#    if defined(_MSC_VER)
+#        include <intrin.h>
+#    else
+#        include <x86intrin.h>
+#    endif
 #endif
 
 namespace stream_moe {
@@ -22,9 +26,11 @@ inline uint64_t read_timestamp_ns() {
 }
 
 inline uint64_t read_rdtscp(uint32_t* aux = nullptr) {
-#if defined(_MSC_VER) || defined(__clang__)
-    uint32_t local_aux;
-    return __rdtscp(aux ? aux : &local_aux);
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    unsigned int local_aux = 0;
+    uint64_t tsc = __rdtscp(&local_aux);
+    if (aux) *aux = static_cast<uint32_t>(local_aux);
+    return tsc;
 #else
     return read_timestamp_ns();
 #endif

@@ -7,12 +7,46 @@ on:
     branches: [ main, master ]
 
 jobs:
-  build-linux:
-    name: Build & Test (Linux Ubuntu, shared .so)
-    runs-on: ubuntu-latest
+  build-linux-llvm:
+    name: Build & Test (Linux Ubuntu, LLVM/Clang + glibc .so)
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang lld libomp-dev liburing-dev make
+
+      - name: Build vendored libllama (dynamic .so + route_b + static liburing.a)
+        run: |
+          make llamalibs TAG=StreamMoE \
+            CMAKE_C_COMPILER=clang CMAKE_CXX_COMPILER=clang++ \
+            CMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+            CMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld" \
+            GGML_VULKAN=OFF GGML_CUDA=OFF GGML_CPU_ALL_VARIANTS=OFF LLAMA_BUILD_TOOLS=OFF
+
+      - name: Compile and Run All Unit Tests
+        run: |
+          make test TAG=StreamMoE \
+            CMAKE_C_COMPILER=clang CMAKE_CXX_COMPILER=clang++ \
+            CMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld"
+
+      - name: Build Converter
+        run: |
+          make convert TAG=StreamMoE \
+            CMAKE_C_COMPILER=clang CMAKE_CXX_COMPILER=clang++ \
+            CMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld"
+
+  build-linux-gcc:
+    name: Build & Test (Linux Ubuntu, GCC + glibc .so)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -33,12 +67,41 @@ jobs:
         run: |
           make convert TAG=StreamMoE
 
+  build-linux-alpine-musl-static:
+    name: Build & Test (Linux Alpine, Pure LLVM + musl static)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Build & test pure-LLVM static musl binaries in Alpine container
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/src" -w /src alpine:latest sh -eu -c '
+            apk add --no-cache git clang lld llvm compiler-rt \
+              libc++-dev libc++-static llvm-libunwind-dev llvm-libunwind-static \
+              cmake samurai make linux-headers liburing-dev >/dev/null
+            echo "Alpine: $(cat /etc/alpine-release)"
+            clang++ --version | head -n 1
+            git config --global --add safe.directory /src
+            git config --global --add safe.directory /src/third_party/llama.cpp
+            make llamalibs TAG=StreamMoE STREAM_MOE_STATIC_MUSL=ON LLAMA_BUILD_TOOLS=OFF
+            make test TAG=StreamMoE STREAM_MOE_STATIC_MUSL=ON
+            make convert TAG=StreamMoE STREAM_MOE_STATIC_MUSL=ON
+          '
+          file build/StreamMoE/bin/stream_moe_convert build/StreamMoE/bin/test_async_dio_engine
+          file build/StreamMoE/bin/stream_moe_convert | grep -Eq "statically linked|static-pie linked"
+          file build/StreamMoE/bin/test_async_dio_engine | grep -Eq "statically linked|static-pie linked"
+          ls -lh build/StreamMoE/bin/stream_moe_convert
+
   build-windows:
     name: Build & Test (Windows, dynamic DLL)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
