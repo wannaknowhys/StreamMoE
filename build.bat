@@ -69,6 +69,9 @@ rem (multiple can be ON at once - llama.cpp schedules layers across registered
 rem backends via --split-mode/--tensor-split). LLAMA_BUILD_TOOLS controls the
 rem upstream llama-cli/llama-server build (default ON).
 if "%LLAMA_BUILD_TOOLS%"=="" set LLAMA_BUILD_TOOLS=ON
+if "%LLAMA_BUILD_LIBRESSL%"=="" (
+    if /i "%LLAMA_BUILD_TOOLS%"=="ON" (set LLAMA_BUILD_LIBRESSL=ON) else (set LLAMA_BUILD_LIBRESSL=OFF)
+)
 rem STREAM_MOE features by tag (build.bat llamalibs <tag>). Feature macros are
 rem defined by the vendored root CMakeLists from -DSTREAM_MOE_FEATURES (whole
 rem build), not passed via CMAKE_CXX_FLAGS.
@@ -184,6 +187,7 @@ if exist "%LLAMA_BUILD%\CMakeCache.txt" (
     -DCMAKE_BUILD_TYPE=%STREAM_MOE_BUILD_TYPE% -DBUILD_SHARED_LIBS=%STREAM_MOE_SHARED% -DGGML_BACKEND_DL=%STREAM_MOE_BACKEND_DL% ^
     -DCMAKE_MSVC_RUNTIME_LIBRARY=%STREAM_MOE_MSVC_RT% ^
     -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=%LLAMA_BUILD_TOOLS% ^
+    -DLLAMA_BUILD_LIBRESSL=%LLAMA_BUILD_LIBRESSL% -DLIBRESSL_APPS=OFF -DLIBRESSL_TESTS=OFF -DENABLE_ASM=OFF ^
     -DLLAMA_ALL_WARNINGS=OFF ^
     -DLLAMA_CURL=OFF -DGGML_CCACHE=OFF -DGGML_OPENMP=ON -DGGML_NATIVE=%STREAM_MOE_NATIVE% -DGGML_CPU_ALL_VARIANTS=%STREAM_MOE_CPU_VARIANTS% ^
     -DGGML_VULKAN=%GGML_VULKAN% -DGGML_CUDA=%GGML_CUDA% -DGGML_HIP=%GGML_HIP% ^

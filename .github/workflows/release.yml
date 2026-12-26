@@ -41,7 +41,7 @@ jobs:
               cmake samurai make linux-headers liburing-dev >/dev/null
             git config --global --add safe.directory /src
             git config --global --add safe.directory /src/third_party/llama.cpp
-            make llamalibs TAG=StreamMoE STREAM_MOE_STATIC_MUSL=ON LLAMA_BUILD_TOOLS=ON
+            make llamalibs TAG=StreamMoE STREAM_MOE_STATIC_MUSL=ON LLAMA_BUILD_TOOLS=ON LLAMA_BUILD_LIBRESSL=ON
             make test TAG=StreamMoE STREAM_MOE_STATIC_MUSL=ON
             make convert TAG=StreamMoE STREAM_MOE_STATIC_MUSL=ON
             printf "%s | %s | %s\n" \
@@ -143,6 +143,7 @@ jobs:
             CMAKE_CUDA_ARCHITECTURES="$ARCH_ARG" \
             GGML_CPU_ALL_VARIANTS=ON \
             LLAMA_BUILD_TOOLS=ON \
+            LLAMA_BUILD_LIBRESSL=ON \
             NPROC="$BUILD_NPROC"
 
       - name: Run unit tests
@@ -269,6 +270,7 @@ jobs:
           set GGML_CUDA=OFF
           set GGML_CPU_ALL_VARIANTS=ON
           set LLAMA_BUILD_TOOLS=ON
+          set LLAMA_BUILD_LIBRESSL=ON
           call build.bat llamalibs StreamMoE
           if errorlevel 1 exit /b 1
           call build.bat test StreamMoE
@@ -326,13 +328,13 @@ jobs:
           ### Release Packages
 
           - **`StreamMoE-linux-x64-static-cpu.tar.gz`** (CPU-only, zero external libc dependency):
-            - Statically linked with pure LLVM (`clang` + `lld` + `compiler-rt` + `libc++` + `libunwind`) + `musl` + static `liburing` (`io_uring` / `io_submit` / `pread` + `O_DIRECT`).
+            - Statically linked with pure LLVM (`clang` + `lld` + `compiler-rt` + `libc++` + `libunwind`) + `musl` + static `liburing` (`io_uring` / `io_submit` / `pread` + `O_DIRECT`) + static **LibreSSL** (HTTPS/TLS built in).
             - **CPU baseline**: `x86-64-v3` (**AVX2 + FMA + F16C + BMI2**, Intel Haswell / AMD Zen 1 or newer).
             - Uses `ggml-cpu` native `pthread` threadpool (`GGML_OPENMP=OFF`); no GPU plugins (`dlopen` disabled by static musl).
           - **`StreamMoE-linux-x64-gpu-glibc.tar.gz`** (GPU + dynamic CPU variants):
-            - Built on Ubuntu 22.04 (`glibc >= 2.35`) with LLVM/Clang host libraries + GCC/NVCC `libggml-cuda.so` (CUDA 12.8 runtime required for `CUDA0`) + `libggml-vulkan.so` + all CPU microarchitecture variants + static `liburing`.
+            - Built on Ubuntu 22.04 (`glibc >= 2.35`) with LLVM/Clang host libraries + GCC/NVCC `libggml-cuda.so` (CUDA 12.8 runtime required for `CUDA0`) + `libggml-vulkan.so` + all CPU microarchitecture variants + static `liburing` + static **LibreSSL** (no external `libssl.so` dependency).
           - **`StreamMoE-win-x64.zip`** (Windows x64 dynamic DLLs):
-            - Includes `llama-cli.exe`, `llama-server.exe`, `stream_moe_convert.exe`, Vulkan backend DLL, and all CPU variants (IOCP async DIO).
+            - Includes `llama-cli.exe`, `llama-server.exe`, `stream_moe_convert.exe`, Vulkan backend DLL, all CPU variants (IOCP async DIO), and static **LibreSSL** (HTTPS/TLS built in, no external SSL DLL).
           EOF
           if [ -s release-assets/linux_static_toolchain.txt ]; then
             {
