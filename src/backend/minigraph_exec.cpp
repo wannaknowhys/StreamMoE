@@ -1231,7 +1231,10 @@ static std::vector<const route_b_relay_t*> select_relays(
                 if (!match) continue;
             } else {
                 if (r.layer != s.layer) continue;
-                if (s.incoming) {
+                if (std::strncmp(s.stage, "stage_", 6) == 0) {
+                    const int target_xfer = ROUTE_B_XFER_STAGE_BASE + std::atoi(s.stage + 6);
+                    if (r.stage != target_xfer) continue;
+                } else if (s.incoming) {
                     if (std::strcmp(s.stage, "head") == 0 && (r.stage == ROUTE_B_XFER_TAIL || r.stage == ROUTE_B_XFER_CLOSURE)) continue;
                     if (std::strcmp(s.stage, "tail") == 0 && r.stage != ROUTE_B_XFER_TAIL) continue;
                 } else {
@@ -3978,6 +3981,8 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     out_fused_tail = false;
     out_fused_head_next = false;
     if (n_t == 0 || n_k == 0) return GGML_STATUS_SUCCESS;
+    const int32_t sched_layer = (ex && ex->sched_layer >= 0) ? ex->sched_layer : layer;
+    const int32_t closure_id  = (ex && ex->closure_id >= 0)  ? ex->closure_id  : layer;
     const uint32_t n_expert = sched.topology().n_expert;
     const uint32_t n_pools  = sched.n_pools();
 
@@ -4101,7 +4106,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 }
                 tl_pin_ram_slot.assign(n_expert, -1);
                 for (const auto & h : pins) {
-                    if (h.pinned && h.pool == 0 && h.layer == static_cast<uint32_t>(layer) && h.expert < n_expert) {
+                    if (h.pinned && h.pool == 0 && h.layer == static_cast<uint32_t>(sched_layer) && h.expert < n_expert) {
                         tl_pin_ram_slot[h.expert] = h.slot;
                     }
                 }
@@ -4131,7 +4136,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                         if (tl_ram_misses.size() <= target_sp->n_scratch) {
                             const double avg_tok_per_miss = total_miss_hits / static_cast<double>(tl_ram_misses.size());
                             scratch_eligible = sched.should_use_decode_scratch_dma(
-                                target_pool, static_cast<uint32_t>(layer),
+                                target_pool, static_cast<uint32_t>(sched_layer),
                                 static_cast<uint32_t>(tl_ram_misses.size()), avg_tok_per_miss);
                         }
                     } else if (is_prefill_scratch) {
@@ -4145,7 +4150,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                             if (tl_exp_tok_hits[e] == 0) continue;
                             double d_dma = 0.0, d_dev = 0.0, d_cpu = 0.0;
                             if (!sched.predict_prefill_scratch_costs_ns(
-                                    target_pool, static_cast<uint32_t>(layer),
+                                    target_pool, static_cast<uint32_t>(sched_layer),
                                     static_cast<double>(tl_exp_tok_hits[e]), d_dma, d_dev, d_cpu)) {
                                 costs_ok = false; break;
                             }
@@ -4167,7 +4172,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                             for (size_t j = 0; j < max_k; ++j) {
                                 double d_dma = 0.0, d_dev = 0.0, d_cpu = 0.0;
                                 if (!sched.predict_prefill_scratch_costs_ns(
-                                        target_pool, static_cast<uint32_t>(layer),
+                                        target_pool, static_cast<uint32_t>(sched_layer),
                                         static_cast<double>(tl_ram_misses[j].tok_hits), d_dma, d_dev, d_cpu)) {
                                     break;
                                 }
@@ -4973,7 +4978,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     auto & slot_by_exp = tl_slot_by_exp;
     slot_by_exp.assign(n_expert, -1);
     for (const auto & h : pins) {
-        if (h.pinned && h.layer == static_cast<uint32_t>(layer) && h.expert < n_expert) {
+        if (h.pinned && h.layer == static_cast<uint32_t>(sched_layer) && h.expert < n_expert) {
             slot_by_exp[h.expert] = h.slot;
         }
     }
@@ -4986,8 +4991,11 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
     auto & cpu_scatters = tl_cpu_scatters;
     cpu_scatters.clear();
 
-    const moe_layer_plan_t * plan_tail = moe_chain_layer_plan(layer);
-    const moe_layer_plan_t * plan_head_next = (next_layer == layer + 1) ? moe_chain_layer_plan(next_layer) : nullptr;
+    const moe_layer_plan_t * raw_plan = moe_chain_layer_plan(layer);
+    const bool multi_stage_cur = (raw_plan && !raw_plan->stages.empty());
+    const moe_layer_plan_t * plan_tail = multi_stage_cur ? nullptr : raw_plan;
+    const moe_layer_plan_t * raw_plan_next = (!multi_stage_cur && next_layer == layer + 1) ? moe_chain_layer_plan(next_layer) : nullptr;
+    const moe_layer_plan_t * plan_head_next = (raw_plan_next && raw_plan_next->stages.empty()) ? raw_plan_next : nullptr;
     device_target_t * single_dt = nullptr;
     std::string single_dev_name;
     std::shared_ptr<const p3a_tier2_meta_t> p3a_tier2;
@@ -5080,12 +5088,12 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
         }
 
         const p3a_slot_id_t slot_id{
-            route_b_active_chain_key(), layer, p3a_mode, static_cast<uint8_t>(n_t),
+            route_b_active_chain_key(), closure_id, p3a_mode, static_cast<uint8_t>(n_t),
             static_cast<uint8_t>(w_eff), p3a_w_mode
         };
         p3a_moe_key_t mkey{};
         mkey.build_id         = route_b_build_id();
-        mkey.layer            = layer;
+        mkey.layer            = closure_id;
         mkey.next_layer       = (p3a_mode == P3A_PURE_MOE_TAIL_HEAD) ? next_layer : -1;
         mkey.mode             = p3a_mode;
         mkey.pool             = t.pool;
@@ -5666,7 +5674,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     if (t.be == scratch_guard.be) scratch_guard.synced = true;
                     const double exact_ns = std::chrono::duration<double, std::nano>(
                         std::chrono::steady_clock::now() - t.hw_submit_t0).count();
-                    c.sched->record_compute_sample(t.pool, exact_ns, dev_n_exp, t.hw_tok_hits, layer, false);
+                    c.sched->record_compute_sample(t.pool, exact_ns, dev_n_exp, t.hw_tok_hits, sched_layer, false);
                     t.hw_probed = true;
                 }
             }
@@ -5731,7 +5739,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
             const double cpu_ns = std::chrono::duration<double, std::nano>(
                 std::chrono::steady_clock::now() - hw_cpu_t0).count();
             const uint32_t cpu_n_exp = std::max<uint32_t>(1u, hw_cpu_n_exp);
-            c.sched->record_compute_sample(0, cpu_ns, cpu_n_exp, hw_cpu_tok_hits, layer, false);
+            c.sched->record_compute_sample(0, cpu_ns, cpu_n_exp, hw_cpu_tok_hits, sched_layer, false);
         }
     }
     if (cpu_result && !moe_out_host && moe_out) {
@@ -5789,7 +5797,7 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                 const double dev_wall_ns  = std::chrono::duration<double, std::nano>(hw_sync_t1 - t.hw_submit_t0).count();
                 const bool exact_sample   = (!gf_cpu || gf_cpu->n_nodes == 0) || (sync_wait_ns >= 200'000.0);
                 const uint32_t dev_n_exp  = std::max<uint32_t>(1u, t.hw_n_exp);
-                c.sched->record_compute_sample(t.pool, dev_wall_ns, dev_n_exp, t.hw_tok_hits, layer, !exact_sample);
+                c.sched->record_compute_sample(t.pool, dev_wall_ns, dev_n_exp, t.hw_tok_hits, sched_layer, !exact_sample);
             }
         }
 #ifdef STREAM_MOE_TENSOR_DUMP
@@ -5877,10 +5885,10 @@ static enum ggml_status exec_layer_burst_chain_buckets(int32_t layer, ggml_conte
                     const uint8_t fuse_mode = ftier2.can_fuse_tail
                         ? (ftier2.can_fuse_head ? 2u : 1u) : 0u;
 
-                    const p3a_slot_id_t fslot_id{ route_b_active_chain_key(), layer, fuse_mode, static_cast<uint8_t>(n_t), 0u, 0u };
+                    const p3a_slot_id_t fslot_id{ route_b_active_chain_key(), closure_id, fuse_mode, static_cast<uint8_t>(n_t), 0u, 0u };
                     p3a_fold_key_t fkey{};
                     fkey.build_id   = route_b_build_id();
-                    fkey.layer      = layer;
+                    fkey.layer      = closure_id;
                     fkey.next_layer = (fuse_mode == 2u) ? next_layer : -1;
                     fkey.fuse_mode  = fuse_mode;
                     fkey.be         = t.be;
@@ -6492,16 +6500,18 @@ static enum ggml_status exec_dense_head(int32_t layer, ggml_context * ctx,
     return GGML_STATUS_SUCCESS;
 }
 
-// Execute the MoE closure (pins experts, runs bucket chain, unpins).
-static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
-                                         ggml_backend_t cpu, expert_scheduler& sched,
-                                         std::unordered_set<const route_b_relay_t *> & executed_relays,
-                                         int32_t next_layer,
-                                         bool & out_fused_tail, bool & out_fused_head_next) {
+// Execute one MoE closure (pins experts, runs bucket chain, unpins).
+static enum ggml_status exec_moe_closure_ex(const moe_layer_exec_t * ex, ggml_context * ctx,
+                                            ggml_backend_t cpu, expert_scheduler& sched,
+                                            std::unordered_set<const route_b_relay_t *> & executed_relays,
+                                            int32_t next_layer,
+                                            bool & out_fused_tail, bool & out_fused_head_next) {
     out_fused_tail = false;
     out_fused_head_next = false;
-    const moe_layer_exec_t * ex = moe_chain_layer_exec(layer);
     if (!ex || ex->compute.empty()) return GGML_STATUS_SUCCESS;
+    const int32_t layer       = ex->layer;
+    const int32_t sched_layer = (ex->sched_layer >= 0) ? ex->sched_layer : ex->layer;
+    const int32_t closure_id  = (ex->closure_id >= 0)  ? ex->closure_id  : ex->layer;
 
 #ifdef STREAM_MOE_TENSOR_DUMP
 #endif
@@ -6550,7 +6560,7 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
 
     const void * active_chain = route_b_active_chain_key();
     const int    build_id     = route_b_build_id();
-    const p3a_closure_slot_id_t cslot{ active_chain, layer };
+    const p3a_closure_slot_id_t cslot{ active_chain, closure_id };
     std::shared_ptr<const p3a_closure_meta_t> cmeta =
         g_p3a_cache.find_closure_meta(cslot, build_id, ex, n_k, n_t);
     if (!cmeta) {
@@ -6713,7 +6723,7 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
                 ? fc.k_train
                 : (topo.n_expert_used > 0 ? static_cast<int32_t>(topo.n_expert_used) : nk_cap);
             const int32_t k_train = std::max<int32_t>(1, std::min<int32_t>(k_train_raw, nk_cap));
-            const bool is_mtp = (topo.n_layer > 0 && layer >= static_cast<int32_t>(topo.n_layer));
+            const bool is_mtp = (topo.n_layer > 0 && sched_layer >= static_cast<int32_t>(topo.n_layer));
             const bool is_static_r = is_mtp ||
                                      fc.mode == flex_route_cfg_t::MODE_STATIC ||
                                      fc.mode == flex_route_cfg_t::MODE_LAYER;
@@ -6846,7 +6856,7 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
             const uint32_t ue = static_cast<uint32_t>(e);
             if (ue < MAX_EXPERTS_PER_LAYER) {
                 if (exp_count_map[ue] == 0) {
-                    keys.push_back({ static_cast<uint32_t>(layer), ue });
+                    keys.push_back({ static_cast<uint32_t>(sched_layer), ue });
                     tel_experts[tel_n_active++] = static_cast<uint16_t>(ue);
                 }
                 if (exp_count_map[ue] < UINT16_MAX) {
@@ -6857,29 +6867,29 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
                 for (const auto & x : keys) {
                     if (x.expert == ue) { exists = true; break; }
                 }
-                if (!exists) keys.push_back({ static_cast<uint32_t>(layer), ue });
+                if (!exists) keys.push_back({ static_cast<uint32_t>(sched_layer), ue });
             }
         }
     }
     for (uint16_t i = 0; i < tel_n_active; ++i) {
         tel_counts[i] = exp_count_map[tel_experts[i]];
     }
-    if (!keys.empty() && keys[0].layer != static_cast<uint32_t>(layer)) {
-        LOG_ERROR("stream_moe: burst keys layer mismatch (" << keys[0].layer << " vs " << layer << ")");
+    if (!keys.empty() && keys[0].layer != static_cast<uint32_t>(sched_layer)) {
+        LOG_ERROR("stream_moe: burst keys layer mismatch (" << keys[0].layer << " vs " << sched_layer << ")");
         return GGML_STATUS_FAILED;
     }
 #ifdef STREAM_MOE_TENSOR_DUMP
     if (std::getenv("STREAM_MOE_TMP_CHAIN_DEBUG"))
-        fprintf(stderr, "[burst] L%d: keys=%zu n_expert=%u\n",
-                layer, keys.size(), topo.n_expert);
+        fprintf(stderr, "[burst] C%d(L%d,sched=%d): keys=%zu n_expert=%u\n",
+                closure_id, layer, sched_layer, keys.size(), topo.n_expert);
 #endif
     static std::atomic<uint32_t> g_tel_batch_seq{0};
-    static thread_local int32_t  tl_last_layer = -1;
-    static thread_local uint32_t tl_batch_seq  = 0;
-    if (tl_last_layer < 0 || layer <= tl_last_layer) {
+    static thread_local int32_t  tl_last_closure = -1;
+    static thread_local uint32_t tl_batch_seq    = 0;
+    if (tl_last_closure < 0 || closure_id <= tl_last_closure) {
         tl_batch_seq = g_tel_batch_seq.fetch_add(1, std::memory_order_relaxed) + 1;
     }
-    tl_last_layer = layer;
+    tl_last_closure = closure_id;
     const uint32_t batch_seq = tl_batch_seq;
 
     // Pack exact per-token expert ids (up to TELEMETRY_MARKOV_SLAB_ELEMS / n_k evenly-spaced tokens)
@@ -6903,7 +6913,7 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
     }
 
     const uint64_t tsc_pin_start = tsc_now();
-    sched.publish_layer_ids(static_cast<uint32_t>(layer), batch_seq, n_t,
+    sched.publish_layer_ids(static_cast<uint32_t>(sched_layer), batch_seq, n_t,
                             tsc_pin_start, tel_experts, tel_counts, tel_n_active,
                             tel_tok_ids, tel_mk_ntok, tel_mk_k);
 
@@ -6917,7 +6927,7 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
     auto _pin_t0 = std::chrono::steady_clock::now();
 #endif
     uint32_t pin_hits = 0, pin_misses = 0;
-    const int32_t np = sched.pin_layer(static_cast<uint32_t>(layer), needed, await,
+    const int32_t np = sched.pin_layer(static_cast<uint32_t>(sched_layer), needed, await,
                                        pins.data(), static_cast<uint32_t>(pins.size()),
                                        &pin_hits, &pin_misses);
     const uint64_t tsc_pin_done = tsc_now();
@@ -6949,13 +6959,69 @@ static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
 #endif
     for (const auto & h : pins) sched.unpin(h);
     const uint64_t tsc_exec_done = tsc_now();
-    sched.publish_layer_timing(static_cast<uint32_t>(layer), batch_seq, n_t,
+    sched.publish_layer_timing(static_cast<uint32_t>(sched_layer), batch_seq, n_t,
                                tsc_pin_start, tsc_pin_done, tsc_exec_done,
                                pin_hits, pin_misses);
 #ifdef STREAM_MOE_TENSOR_DUMP
     { _ut.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _unpin_t0).count(); _ut.n++; }
 #endif
     return st;
+}
+
+static enum ggml_status exec_moe_closure(int32_t layer, ggml_context * ctx,
+                                         ggml_backend_t cpu, expert_scheduler& sched,
+                                         std::unordered_set<const route_b_relay_t *> & executed_relays,
+                                         int32_t next_layer,
+                                         bool & out_fused_tail, bool & out_fused_head_next) {
+    return exec_moe_closure_ex(moe_chain_layer_exec(layer), ctx, cpu, sched,
+                               executed_relays, next_layer, out_fused_tail, out_fused_head_next);
+}
+
+// Execute a multi-closure layer's ordered stages (dense and MoE stages alternating).
+static enum ggml_status exec_multistage_layer(const moe_layer_plan_t * plan, ggml_context * ctx,
+                                              ggml_backend_t cpu, expert_scheduler & sched,
+                                              std::unordered_set<const route_b_relay_t *> & executed_relays) {
+    if (!plan) return GGML_STATUS_SUCCESS;
+    const int32_t layer = plan->layer;
+    for (size_t si = 0; si < plan->stages.size(); ++si) {
+        const auto & stg = plan->stages[si];
+        if (stg.is_moe) {
+            if (!stg.moe) continue;
+            fix_layer_input_layouts(stg.moe);
+            bool fused_tail = false, fused_head = false;
+            const enum ggml_status st = exec_moe_closure_ex(
+                stg.moe, ctx, cpu, sched, executed_relays, -1, fused_tail, fused_head);
+            if (st != GGML_STATUS_SUCCESS) return st;
+        } else {
+            if (stg.dense.empty()) continue;
+            // Flush incoming cross-stage / cross-layer relays destined for this stage
+            // whose producer is outside stg.dense (already computed).
+            const int target_xfer = ROUTE_B_XFER_STAGE_BASE + static_cast<int>(si);
+            std::vector<const route_b_relay_t *> batch;
+            for (const route_b_relay_t * rp : route_b_relays_for_layer(layer)) {
+                if (!rp || !rp->src || !rp->dst) continue;
+                if (executed_relays.count(rp)) continue;
+                if (rp->stage != target_xfer) continue;
+                bool in_stage = false;
+                for (const auto * dn : stg.dense) {
+                    if (dn == rp->src) { in_stage = true; break; }
+                }
+                if (in_stage) continue;
+                batch.push_back(rp);
+                executed_relays.insert(rp);
+            }
+            dispatch_relay_batch(batch, cpu);
+
+            char stage_name[32];
+            std::snprintf(stage_name, sizeof(stage_name), "stage_%zu", si);
+            const enum ggml_status st = topo_segment_execute(ctx, cpu, stg.dense, layer, stage_name, executed_relays);
+            if (st != GGML_STATUS_SUCCESS) {
+                LOG_ERROR("stream_moe: multistage dense failed L" << layer << " " << stage_name);
+                return st;
+            }
+        }
+    }
+    return GGML_STATUS_SUCCESS;
 }
 
 // Execute fused Tail(layer_tail) + Head(layer_head) in a single greedy segmented pass.
@@ -7203,71 +7269,59 @@ enum ggml_status moe_exec_mul_mat_id(
     auto & executed_relays = tl_executed_relays;
     executed_relays.clear();
 
-    if (n_layers == 1) {
-        const int32_t L = active_layers[0];
-        enum ggml_status st = exec_dense_head(L, ctx, cpu_backend, executed_relays);
-        if (st != GGML_STATUS_SUCCESS) return st;
-        bool fused_tail = false, fused_head = false;
-        st = exec_moe_closure(L, ctx, cpu_backend, sched, executed_relays, -1, fused_tail, fused_head);
-        if (st != GGML_STATUS_SUCCESS) return st;
-        if (!fused_tail) {
-            st = exec_dense_tail(L, ctx, cpu_backend, executed_relays);
+    auto is_multistage = [](int32_t L) -> bool {
+        const moe_layer_plan_t * p = moe_chain_layer_plan(L);
+        return p && !p->stages.empty();
+    };
+
+    bool head_done = false;
+    for (size_t i = 0; i < n_layers; ++i) {
+        const int32_t L_cur  = active_layers[i];
+        const int32_t L_next = (i + 1 < n_layers) ? active_layers[i + 1] : -1;
+
+        if (is_multistage(L_cur)) {
+            const enum ggml_status st = exec_multistage_layer(
+                moe_chain_layer_plan(L_cur), ctx, cpu_backend, sched, executed_relays);
+            if (st != GGML_STATUS_SUCCESS) return st;
+            head_done = false;
+            continue;
+        }
+
+        if (!head_done) {
+            const enum ggml_status st = exec_dense_head(L_cur, ctx, cpu_backend, executed_relays);
             if (st != GGML_STATUS_SUCCESS) return st;
         }
-        return GGML_STATUS_SUCCESS;
-    }
 
-    // Step 1: Head of the first layer
-    const int32_t L_first = active_layers[0];
-    enum ggml_status st = exec_dense_head(L_first, ctx, cpu_backend, executed_relays);
-    if (st != GGML_STATUS_SUCCESS) return st;
-
-    // Step 2: Main pipeline across layers (Tier 2 opportunistic MoE+Tail+Head queue fusion with Tier 1 fallback)
-    for (size_t i = 0; i < n_layers - 1; ++i) {
-        const int32_t L_cur = active_layers[i];
-        const int32_t L_next = active_layers[i + 1];
-
+        const int32_t fuse_next = (L_next >= 0 && !is_multistage(L_next)) ? L_next : -1;
         bool fused_tail = false;
         bool fused_head_next = false;
-        st = exec_moe_closure(L_cur, ctx, cpu_backend, sched, executed_relays,
-                              L_next, fused_tail, fused_head_next);
+        enum ggml_status st = exec_moe_closure(L_cur, ctx, cpu_backend, sched, executed_relays,
+                                               fuse_next, fused_tail, fused_head_next);
         if (st != GGML_STATUS_SUCCESS) return st;
 
 #ifdef STREAM_MOE_TENSOR_DUMP
-        if (std::getenv("STREAM_MOE_TIER2_DEBUG")) {
+        if (fuse_next >= 0 && std::getenv("STREAM_MOE_TIER2_DEBUG")) {
             static int g_step_count = 0;
             if (g_step_count++ < 32) {
                 fprintf(stderr, "[pipe] L%d->L%d: fused_tail=%d fused_head_next=%d\n",
-                        L_cur, L_next, fused_tail ? 1 : 0, fused_head_next ? 1 : 0);
+                        L_cur, fuse_next, fused_tail ? 1 : 0, fused_head_next ? 1 : 0);
             }
         }
 #endif
 
         if (fused_tail && fused_head_next) {
-            // Both Tail(L_cur) and Head(L_next) fused into the single GPU queue of MoE(L_cur)
-            continue;
-        } else if (fused_tail && !fused_head_next) {
-            // Tail(L_cur) was fused into MoE, but Head(L_next) was not
-            st = exec_dense_head(L_next, ctx, cpu_backend, executed_relays);
+            head_done = true;
+        } else if (fused_tail) {
+            head_done = false;
+        } else if (fuse_next >= 0) {
+            st = exec_fused_tail_and_head(L_cur, fuse_next, ctx, cpu_backend, executed_relays);
             if (st != GGML_STATUS_SUCCESS) return st;
+            head_done = true;
         } else {
-            // Tail(L_cur) was not fused with MoE: fall back to fused Tail(L_cur) + Head(L_next)
-            st = exec_fused_tail_and_head(L_cur, L_next, ctx, cpu_backend, executed_relays);
+            st = exec_dense_tail(L_cur, ctx, cpu_backend, executed_relays);
             if (st != GGML_STATUS_SUCCESS) return st;
+            head_done = false;
         }
-    }
-
-    // Step 3: Final layer MoE and Tail
-    const int32_t L_last = active_layers[n_layers - 1];
-    bool fused_tail_last = false;
-    bool fused_head_last = false;
-    st = exec_moe_closure(L_last, ctx, cpu_backend, sched, executed_relays,
-                          -1, fused_tail_last, fused_head_last);
-    if (st != GGML_STATUS_SUCCESS) return st;
-
-    if (!fused_tail_last) {
-        st = exec_dense_tail(L_last, ctx, cpu_backend, executed_relays);
-        if (st != GGML_STATUS_SUCCESS) return st;
     }
 
     return GGML_STATUS_SUCCESS;

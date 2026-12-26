@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 #include <string>
@@ -249,7 +250,8 @@ struct chain_csr_scratch_t {
     int cached_n = -1;
     bool verify_fresh = false;
     std::vector<char> cached_chain;
-    std::vector<int> cached_layer;
+    std::vector<int> cached_closure;
+    std::vector<int> cached_sched_layers;
     int cached_n_anchors = 0;
 };
 
@@ -335,7 +337,8 @@ struct route_b_chain_state_t {
 #if defined(STREAM_MOE_ROUTE_B) && defined(STREAM_MOE_TENSOR_DUMP)
     std::vector<const ggml_tensor*> export_retained;
 #endif
-    std::map<int, moe_layer_exec_t> layer_exec;
+    std::deque<moe_layer_exec_t> closures;
+    std::unordered_map<int, const moe_layer_exec_t *> layer_exec_single;
     std::map<int, std::vector<ggml_tensor*>> layer_nodes;
     std::unordered_map<const ggml_tensor*, int32_t> node_to_layer;
     bool node_to_layer_dirty = true;
@@ -374,7 +377,8 @@ static std::vector<std::string> & model_expert_pool_devs() {
 #define g_relay_views        (st().relay_views)
 #define g_relay_ctx          (st().relay_ctx)
 #define g_export_retained    (st().export_retained)
-#define g_layer_exec         (st().layer_exec)
+#define g_closures           (st().closures)
+#define g_layer_exec_single  (st().layer_exec_single)
 #define g_layer_nodes        (st().layer_nodes)
 #define g_layer_nodes_all    (st().layer_nodes_all)
 #define g_official_layer     (st().official_layer)
@@ -401,15 +405,24 @@ void build_layer_plans(const std::vector<uint8_t> * in_closure_nodes = nullptr) 
         tl_down_ep.assign(N, 0);
     }
 
+    // Group closures by graph logical layer (preserving closure_id / graph order).
+    std::map<int, std::vector<const moe_layer_exec_t *>> closures_by_layer;
+    for (const auto & ex : g_closures) {
+        if (ex.layer >= 0 && !ex.compute.empty()) {
+            closures_by_layer[ex.layer].push_back(&ex);
+        }
+    }
+
     for (auto & kv : g_layer_nodes) {
         const int L = kv.first;
         const std::vector<ggml_tensor*> & lns = kv.second;
         moe_layer_plan_t plan;
         plan.layer = L;
         plan.all = lns;
-        auto ex_it = g_layer_exec.find(L);
-        const moe_layer_exec_t * ex = (ex_it != g_layer_exec.end()) ? &ex_it->second : nullptr;
-        plan.moe = ex;
+        auto cit = closures_by_layer.find(L);
+        if (cit != closures_by_layer.end()) {
+            plan.closures = cit->second;
+        }
 
         if (++tl_ep == 0) {
             std::fill(tl_in_layer_ep.begin(), tl_in_layer_ep.end(), 0);
@@ -425,68 +438,137 @@ void build_layer_plans(const std::vector<uint8_t> * in_closure_nodes = nullptr) 
                 tl_in_layer_ep[*pid] = ep;
             }
         }
-        auto in_closure = [&](size_t i, const ggml_tensor * t) {
-            if (!ex) return false;
+        auto in_any_closure = [&](size_t i, const ggml_tensor * t) {
+            if (plan.closures.empty()) return false;
             if (in_closure_nodes && lnode_ids[i] >= 0 && lnode_ids[i] < (int) in_closure_nodes->size()) {
                 return (*in_closure_nodes)[lnode_ids[i]] != 0;
             }
-            for (const auto * cn : ex->compute) if (cn == t) return true;
+            for (const auto * c : plan.closures) {
+                for (const auto * cn : c->compute) if (cn == t) return true;
+            }
             return false;
         };
 
-        const ggml_tensor * out = nullptr;
-        if (ex) for (const auto * cn : ex->compute)
-            if (route_b_is_moe_exit_node(cn)) { out = cn; break; }
-        plan.moe_out = const_cast<ggml_tensor*>(out);
+        if (plan.closures.size() <= 1) {
+            const moe_layer_exec_t * ex = plan.closures.empty() ? nullptr : plan.closures[0];
+            plan.moe = ex;
+            const ggml_tensor * out = ex ? ex->moe_out : nullptr;
+            if (!out && ex) {
+                for (const auto * cn : ex->compute) {
+                    if (route_b_is_moe_exit_node(cn)) { out = cn; break; }
+                }
+            }
+            plan.moe_out = const_cast<ggml_tensor*>(out);
 
-        std::vector<char> down(lns.size(), 0);
-        if (out) {
-            if (const int * oid = sc.node_idx.find_ptr(out)) {
-                if (tl_in_layer_ep[*oid] == ep) {
-                    tl_down_ep[*oid] = ep;
-                    for (size_t i = 0; i < lns.size(); ++i) {
-                        if (lnode_ids[i] == *oid) { down[i] = 1; break; }
+            std::vector<char> down(lns.size(), 0);
+            if (out) {
+                if (const int * oid = sc.node_idx.find_ptr(out)) {
+                    if (tl_in_layer_ep[*oid] == ep) {
+                        tl_down_ep[*oid] = ep;
+                        for (size_t i = 0; i < lns.size(); ++i) {
+                            if (lnode_ids[i] == *oid) { down[i] = 1; break; }
+                        }
                     }
                 }
             }
-        }
-        bool changed = true;
-        while (changed) {
-            changed = false;
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (size_t i = 0; i < lns.size(); ++i) {
+                    if (down[i]) continue;
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        const ggml_tensor * src = lns[i]->src[s];
+                        if (!src) continue;
+                        const int * pid = sc.node_idx.find_ptr(src);
+                        if (pid && tl_down_ep[*pid] == ep) {
+                            down[i] = 1;
+                            if (lnode_ids[i] >= 0) tl_down_ep[lnode_ids[i]] = ep;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            plan.head.reserve(lns.size());
+            plan.tail.reserve(lns.size() / 4 + 8);
             for (size_t i = 0; i < lns.size(); ++i) {
-                if (down[i]) continue;
-                for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                    const ggml_tensor * src = lns[i]->src[s];
-                    if (!src) continue;
-                    const int * pid = sc.node_idx.find_ptr(src);
-                    if (pid && tl_down_ep[*pid] == ep) {
-                        down[i] = 1;
-                        if (lnode_ids[i] >= 0) tl_down_ep[lnode_ids[i]] = ep;
-                        changed = true;
-                        break;
+                if (in_any_closure(i, lns[i])) continue;
+                if (down[i]) plan.tail.push_back(lns[i]);
+                else         plan.head.push_back(lns[i]);
+            }
+#ifdef STREAM_MOE_TENSOR_DUMP
+            if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG")) {
+                size_t outside = 0;
+                for (const auto * cn : (ex ? ex->compute : std::vector<ggml_tensor*>{})) {
+                    const int * pid = sc.node_idx.find_ptr(cn);
+                    if (!pid || tl_in_layer_ep[*pid] != ep) ++outside;
+                }
+                if (outside)
+                    fprintf(stderr, "[route_b_verify] L%d closure has %zu node(s) outside layer list (lns=%zu)\n",
+                            L, outside, lns.size());
+            }
+#endif
+        } else {
+            // Multi-closure layer: partition dense nodes into ordered stages around
+            // closures [c_0, c_1, ..., c_{K-1}] by highest closure dependency rank.
+            const size_t K = plan.closures.size();
+            std::vector<int> node_rank(N, 0);
+            std::vector<int> lrank(lns.size(), 0);
+            for (size_t k = 0; k < K; ++k) {
+                const moe_layer_exec_t * ck = plan.closures[k];
+                const int r = static_cast<int>(k) + 1;
+                for (const auto * cn : ck->compute) {
+                    if (const int * pid = sc.node_idx.find_ptr(cn)) {
+                        if (tl_in_layer_ep[*pid] == ep) node_rank[*pid] = std::max(node_rank[*pid], r);
                     }
                 }
             }
-        }
-        plan.head.reserve(lns.size());
-        plan.tail.reserve(lns.size() / 4 + 8);
-        for (size_t i = 0; i < lns.size(); ++i) {
-            if (in_closure(i, lns[i])) continue;
-            if (down[i]) plan.tail.push_back(lns[i]);
-            else         plan.head.push_back(lns[i]);
-        }
-#ifdef STREAM_MOE_TENSOR_DUMP
-        if (std::getenv("STREAM_MOE_TMP_DENSE_DEBUG")) {
-            size_t outside = 0;
-            for (const auto * cn : (ex ? ex->compute : std::vector<ggml_tensor*>{})) {
-                const int * pid = sc.node_idx.find_ptr(cn);
-                if (!pid || tl_in_layer_ep[*pid] != ep) ++outside;
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (size_t i = 0; i < lns.size(); ++i) {
+                    if (in_any_closure(i, lns[i])) continue;
+                    int r = lrank[i];
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        const ggml_tensor * src = lns[i]->src[s];
+                        if (!src) continue;
+                        if (const int * pid = sc.node_idx.find_ptr(src)) {
+                            if (tl_in_layer_ep[*pid] == ep && node_rank[*pid] > r) {
+                                r = node_rank[*pid];
+                            }
+                        }
+                    }
+                    if (r > lrank[i]) {
+                        lrank[i] = r;
+                        if (lnode_ids[i] >= 0) node_rank[lnode_ids[i]] = r;
+                        changed = true;
+                    }
+                }
             }
-            if (outside)
-                fprintf(stderr, "[route_b_verify] L%d closure has %zu node(s) outside layer list (lns=%zu)\n",
-                        L, outside, lns.size());
+            std::vector<std::vector<ggml_tensor*>> dense_buckets(K + 1);
+            for (size_t i = 0; i < lns.size(); ++i) {
+                if (in_any_closure(i, lns[i])) continue;
+                dense_buckets[static_cast<size_t>(lrank[i])].push_back(lns[i]);
+            }
+            for (size_t k = 0; k < K; ++k) {
+                if (!dense_buckets[k].empty()) {
+                    moe_layer_stage_t stg;
+                    stg.is_moe = false;
+                    stg.dense  = std::move(dense_buckets[k]);
+                    plan.stages.push_back(std::move(stg));
+                }
+                moe_layer_stage_t mstg;
+                mstg.is_moe = true;
+                mstg.moe    = plan.closures[k];
+                plan.stages.push_back(std::move(mstg));
+            }
+            if (!dense_buckets[K].empty()) {
+                moe_layer_stage_t stg;
+                stg.is_moe = false;
+                stg.dense  = std::move(dense_buckets[K]);
+                plan.stages.push_back(std::move(stg));
+            }
         }
-#endif
         g_layer_plan[L] = std::move(plan);
     }
 }
@@ -629,7 +711,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     static thread_local std::vector<int>     tl_max_cons;
     static thread_local std::vector<uint8_t> tl_cons_dev;
     static thread_local std::vector<int>     tl_unit_of;
-    static thread_local std::vector<uint8_t> tl_stage_of;
+    static thread_local std::vector<int>     tl_stage_of;
 
     tl_nlayer.assign(N, -1);
     tl_dev_of.assign(N, kDevUnset);
@@ -657,8 +739,8 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
     }
 
     const uint8_t closure_dev_id = intern_dev_name(route_b_closure_device());
-    for (auto & kv : g_layer_exec) {
-        for (const ggml_tensor * cn : kv.second.compute) {
+    for (auto & ex : g_closures) {
+        for (const ggml_tensor * cn : ex.compute) {
             if (const int * id = node_idx.find_ptr(cn)) {
                 tl_dev_of[*id] = closure_dev_id;
                 tl_flags[*id] |= F_CLOSURE;
@@ -667,10 +749,26 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         }
     }
     for (auto & kv : g_layer_plan) {
-        for (const ggml_tensor * t : kv.second.tail) {
-            if (const int * id = node_idx.find_ptr(t)) {
-                if (tl_stage_of[*id] == ROUTE_B_XFER_LAYER_FRONT) {
-                    tl_stage_of[*id] = ROUTE_B_XFER_TAIL;
+        if (!kv.second.stages.empty()) {
+            for (size_t si = 0; si < kv.second.stages.size(); ++si) {
+                const auto & stg = kv.second.stages[si];
+                const int stg_tag = ROUTE_B_XFER_STAGE_BASE + static_cast<int>(si);
+                if (stg.is_moe && stg.moe) {
+                    for (const ggml_tensor * cn : stg.moe->compute) {
+                        if (const int * id = node_idx.find_ptr(cn)) tl_stage_of[*id] = stg_tag;
+                    }
+                } else {
+                    for (const ggml_tensor * t : stg.dense) {
+                        if (const int * id = node_idx.find_ptr(t)) tl_stage_of[*id] = stg_tag;
+                    }
+                }
+            }
+        } else {
+            for (const ggml_tensor * t : kv.second.tail) {
+                if (const int * id = node_idx.find_ptr(t)) {
+                    if (tl_stage_of[*id] == ROUTE_B_XFER_LAYER_FRONT) {
+                        tl_stage_of[*id] = ROUTE_B_XFER_TAIL;
+                    }
                 }
             }
         }
@@ -765,9 +863,9 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
 #endif
 
     // ---- submission units + sync-boundary set (docs/DEVICE_FOLD_HEAD_FUSION.md B0b)
-    struct unit_t { std::vector<ggml_tensor*> nodes; int closure_layer = -1; };
+    struct unit_t { std::vector<ggml_tensor*> nodes; int closure_id = -1; int layer = -1; };
     std::vector<unit_t> units;
-    units.reserve(g_layer_nodes.size() + 2);
+    units.reserve(g_layer_nodes.size() + 4);
     {
         std::vector<int> lys;
         lys.reserve(g_layer_nodes.size());
@@ -782,23 +880,40 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
             units.push_back(std::move(u));
         };
         for (int i = 0; i < nL; ++i) {
-            const moe_layer_plan_t * lp = moe_chain_layer_plan(lys[(size_t) i]);
-            const moe_layer_exec_t * ex = moe_chain_layer_exec(lys[(size_t) i]);
+            const int L = lys[(size_t) i];
+            const moe_layer_plan_t * lp = moe_chain_layer_plan(L);
+            if (lp && !lp->stages.empty()) {
+                for (const auto & stg : lp->stages) {
+                    unit_t u;
+                    u.layer = L;
+                    if (stg.is_moe && stg.moe) {
+                        u.closure_id = stg.moe->closure_id;
+                        u.nodes = stg.moe->compute;
+                    } else {
+                        u.nodes = stg.dense;
+                    }
+                    add_unit(std::move(u));
+                }
+                continue;
+            }
+            const moe_layer_exec_t * ex = moe_chain_layer_exec(L);
             if (!head_taken[(size_t) i] && lp && !lp->head.empty()) {
                 unit_t u;
+                u.layer = L;
                 u.nodes = lp->head;
                 add_unit(std::move(u));
             }
             unit_t u;
-            u.closure_layer = lys[(size_t) i];
+            u.layer = L;
+            u.closure_id = ex ? ex->closure_id : -1;
             size_t est = (ex ? ex->compute.size() : 0) + (lp ? lp->tail.size() : 0);
             const moe_layer_plan_t * lpn = (i + 1 < nL && !head_taken[(size_t) i + 1])
                 ? moe_chain_layer_plan(lys[(size_t) i + 1]) : nullptr;
-            if (lpn && !lpn->head.empty()) est += lpn->head.size();
+            if (lpn && lpn->stages.empty() && !lpn->head.empty()) est += lpn->head.size();
             u.nodes.reserve(est);
             if (ex) u.nodes.insert(u.nodes.end(), ex->compute.begin(), ex->compute.end());
             if (lp) u.nodes.insert(u.nodes.end(), lp->tail.begin(), lp->tail.end());
-            if (lpn && !lpn->head.empty()) {
+            if (lpn && lpn->stages.empty() && !lpn->head.empty()) {
                 u.nodes.insert(u.nodes.end(), lpn->head.begin(), lpn->head.end());
                 head_taken[(size_t) i + 1] = 1;
             }
@@ -807,7 +922,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
         // Defensive: every captured node still belongs to exactly one unit.
         std::vector<int> layer_to_unit;
         for (int k = 0; k < (int) units.size(); ++k) {
-            const int cl = units[(size_t) k].closure_layer;
+            const int cl = units[(size_t) k].layer;
             if (cl >= 0) {
                 if (cl >= (int) layer_to_unit.size()) layer_to_unit.resize((size_t) cl + 1, -1);
                 layer_to_unit[(size_t) cl] = k;
@@ -1152,7 +1267,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
 
         // --- scratch: one window per submission unit, reused across units.
         for (const unit_t & unit : units) {
-            const moe_layer_exec_t * ex = (unit.closure_layer >= 0) ? moe_chain_layer_exec(unit.closure_layer) : nullptr;
+            const moe_layer_exec_t * ex = (unit.closure_id >= 0) ? moe_chain_closure_exec(unit.closure_id) : nullptr;
             if (++tl_u_epoch == 0) {
                 std::fill(tl_etime_ep.begin(), tl_etime_ep.end(), 0);
                 std::fill(tl_last_ep.begin(), tl_last_ep.end(), 0);
@@ -1346,7 +1461,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                 mut->layout_ok = true;
             }
 #ifdef STREAM_MOE_TENSOR_DUMP
-            if (compact_debug && unit.closure_layer == 0) {
+            if (compact_debug && unit.layer == 0) {
                 for (size_t k = 0; k < cns.size(); ++k)
                     fprintf(stderr, "[cpack] b%d L0 %-24s start=%d end=%d off=%lld sz=%zu ptr=%p\n",
                             g_build_id, cns[k]->name ? cns[k]->name : "?", cstart[k], cend[k], (long long) pack_offs[k], ggml_nbytes(cns[k]), (const void *) cns[k]);
@@ -1420,7 +1535,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                                      max_pct > 0 && n_tok > res_ub &&
                                      (max_ub == 0 || n_tok <= max_ub);
 
-            if (want_borrow && !g_layer_exec.empty()) {
+            if (want_borrow && !g_closures.empty()) {
                 bool is_expert_dev = false;
                 auto ed_it = g_model_expert_pool_devs.find(g_active_model_key);
                 if (ed_it != g_model_expert_pool_devs.end()) {
@@ -1432,8 +1547,7 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                     auto align128 = [](size_t x) { return (x + 127u) & ~size_t(127u); };
                     size_t max_moe_base = 0;
                     size_t max_moe_bump = 0;
-                    for (const auto & lkv : g_layer_exec) {
-                        const moe_layer_exec_t & ex = lkv.second;
+                    for (const auto & ex : g_closures) {
                         size_t d_in = 0, d_out = 0, n_k = 0, n_t = 0;
                         for (const ggml_tensor * cn : ex.compute) {
                             if (!cn || cn->op != GGML_OP_MUL_MAT_ID) continue;
@@ -1926,10 +2040,9 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                     route_b_official_layer(nd), region, off, dstr);
         }
         fprintf(stderr, "---- MoE plan ----\n");
-        for (auto & kv : g_layer_exec) {
-            const moe_layer_exec_t & ex = kv.second;
-            fprintf(stderr, "  L%d: %zu nodes result_bytes=%zu layout_ok=%d\n",
-                    kv.first, ex.compute.size(), ex.result_bytes, (int) ex.layout_ok);
+        for (const auto & ex : g_closures) {
+            fprintf(stderr, "  C%d(L%d,sched=%d): %zu nodes result_bytes=%zu layout_ok=%d\n",
+                    ex.closure_id, ex.layer, ex.sched_layer, ex.compute.size(), ex.result_bytes, (int) ex.layout_ok);
             for (size_t i = 0; i < ex.compute.size(); ++i)
                 fprintf(stderr, "    c[%zu] %-26s %-12s out_off=%lld\n", i,
                         ex.compute[i]->name ? ex.compute[i]->name : "(anon)",
@@ -2384,7 +2497,8 @@ bool chain_is_view_op(const ggml_tensor * n);
 bool chain_is_alias_op(const ggml_tensor * n);
 bool is_fused_op(enum ggml_op op);
 static void collect_chain(const ggml_cgraph * gf, std::vector<char>& chain,
-                   std::vector<int>& layer, int& n_anchors);
+                   std::vector<int>& closure_of_node, std::vector<int>& closure_sched_layers,
+                   int& n_anchors);
 static void collect_layer_nodes(const ggml_cgraph * gf,
                          std::map<int, std::vector<ggml_tensor*>> & out);
 } // namespace
@@ -2462,11 +2576,12 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     if (sc.verify_fresh && sc.cached_gf == gf && sc.cached_n == N) {
         sc.verify_fresh = false;
     } else {
-        collect_chain(gf, sc.cached_chain, sc.cached_layer, sc.cached_n_anchors);
+        collect_chain(gf, sc.cached_chain, sc.cached_closure, sc.cached_sched_layers, sc.cached_n_anchors);
         sc.verify_fresh = false;
     }
     const auto & chain = sc.cached_chain;
-    const auto & layer = sc.cached_layer;
+    const auto & closure_of_node = sc.cached_closure;
+    const auto & closure_sched_layers = sc.cached_sched_layers;
     const int n_anchors = sc.cached_n_anchors;
     (void) n_anchors;
     const auto & node_idx = sc.node_idx;
@@ -2474,17 +2589,23 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     static thread_local std::vector<uint8_t> tl_in_closure;
     tl_in_closure.assign(N, 0);
 
-    g_layer_exec.clear();
+    g_closures.clear();
+    g_layer_exec_single.clear();
     st().node_to_layer_dirty = true;
+    const size_t n_closures = closure_sched_layers.size();
+    g_closures.resize(n_closures);
+    for (size_t cid = 0; cid < n_closures; ++cid) {
+        g_closures[cid].closure_id  = static_cast<int32_t>(cid);
+        g_closures[cid].sched_layer = static_cast<int32_t>(closure_sched_layers[cid]);
+        g_closures[cid].layer       = g_closures[cid].sched_layer;
+    }
     for (int i = 0; i < N; ++i) {
         if (!chain[i]) continue;
         ggml_tensor * nd = gf->nodes[i];
         if (chain_is_view_op(nd)) continue;
-        const int L = layer[i];
-        if (L >= 0) {
-            moe_layer_exec_t & ex = g_layer_exec[L];
-            if (ex.compute.empty()) ex.layer = L;
-            ex.compute.push_back(nd);
+        const int cid = closure_of_node[i];
+        if (cid >= 0 && static_cast<size_t>(cid) < g_closures.size()) {
+            g_closures[static_cast<size_t>(cid)].compute.push_back(nd);
             tl_in_closure[i] = 1;
         }
     }
@@ -2522,8 +2643,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     std::vector<ggml_tensor*> add;
     while (changed) {
         changed = false;
-        for (auto & kv : g_layer_exec) {
-            moe_layer_exec_t & ex = kv.second;
+        for (auto & ex : g_closures) {
             add.clear();
             for (const auto * cn : ex.compute) {
                 // Never pull pre-MoE activation producers (e.g. Llama 4 weight_before_ffn
@@ -2578,8 +2698,8 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     // as no-ops by the burst executor.
     int n = 0;
     size_t tot_bytes = 0;
-    for (auto & kv : g_layer_exec) {
-        for (auto * nd : kv.second.compute) {
+    for (auto & ex : g_closures) {
+        for (auto * nd : ex.compute) {
             ggml_backend_sched_set_tensor_backend(sched, nd, our_backend);
             tot_bytes += ggml_nbytes(nd);
             n++;
@@ -2641,6 +2761,31 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
         for (auto & kv : all) {
             for (auto * nd : kv.second) {
                 if (const int * idp = node_idx.find_ptr(nd)) tl_all_layer[*idp] = kv.first;
+            }
+        }
+        // Resolve each closure's graph logical layer (from monotonic collect_layer_nodes)
+        // and its moe_out anchor, then index single-closure layers for O(1) lookup.
+        {
+            std::unordered_map<int, int> layer_closure_count;
+            for (auto & ex : g_closures) {
+                int best_l = -1;
+                ex.moe_out = nullptr;
+                for (auto * cn : ex.compute) {
+                    if (!ex.moe_out && route_b_is_moe_exit_node(cn)) ex.moe_out = cn;
+                    if (const int * idp = node_idx.find_ptr(cn)) {
+                        if (tl_all_layer[*idp] >= 0) best_l = std::max(best_l, tl_all_layer[*idp]);
+                    }
+                }
+                if (best_l >= 0) ex.layer = best_l;
+                if (ex.layer >= 0 && !ex.compute.empty()) {
+                    layer_closure_count[ex.layer]++;
+                }
+            }
+            g_layer_exec_single.clear();
+            for (const auto & ex : g_closures) {
+                if (ex.layer >= 0 && !ex.compute.empty() && layer_closure_count[ex.layer] == 1) {
+                    g_layer_exec_single[ex.layer] = &ex;
+                }
             }
         }
         g_layer_nodes.clear();
@@ -2870,9 +3015,9 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
 #ifdef STREAM_MOE_CHAIN_DEBUG
     fprintf(stderr, "[route_b_verify] chain closure: anchors=%d, %d compute nodes assigned (%zu MB)\n",
             n_anchors, n, tot_bytes / (1024 * 1024));
-    for (const auto & kv : g_layer_exec) {
-        fprintf(stderr, "  L%d: %zu compute nodes, %zu view aliases\n",
-                kv.first, kv.second.compute.size(), kv.second.view_aliases.size());
+    for (const auto & ex : g_closures) {
+        fprintf(stderr, "  C%d(L%d,sched=%d): %zu compute nodes, %zu view aliases\n",
+                ex.closure_id, ex.layer, ex.sched_layer, ex.compute.size(), ex.view_aliases.size());
     }
 #endif
 
@@ -2883,8 +3028,8 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
         if (!chain[i]) continue;
         ggml_tensor * nd = gf->nodes[i];
         if (!chain_is_view_op(nd)) continue;
-        const int L = layer[i];
-        if (L < 0) continue;
+        const int cid = closure_of_node[i];
+        if (cid < 0 || static_cast<size_t>(cid) >= g_closures.size()) continue;
         ggml_tensor * t = nd;
         int64_t off = 0;
         while (t && chain_is_view_op(t)) {
@@ -2894,8 +3039,8 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
         if (!t) continue;
         const int * tid = node_idx.find_ptr(t);
         if (tid && tl_in_closure[*tid]) {
-            moe_layer_exec_t & ex = g_layer_exec[L];
-            if (layer[*tid] == L) {
+            moe_layer_exec_t & ex = g_closures[static_cast<size_t>(cid)];
+            if (closure_of_node[*tid] == cid) {
                 ex.view_aliases.push_back({ nd, t, off });
             } else {
                 for (const auto * cn : ex.compute) {
@@ -2909,8 +3054,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     // reshaped expert-scale views of the down path). Their producer is a
     // weight/leaf or llama-side tensor, so the burst executor must fix their
     // data pointer (view -> src data + offset) before running the layer.
-    for (auto & kv : g_layer_exec) {
-        moe_layer_exec_t & ex = kv.second;
+    for (auto & ex : g_closures) {
         auto push_layout = [&](ggml_tensor * lt) {
             for (const auto * x : ex.input_layouts) if (x == lt) return;
             ex.input_layouts.push_back(lt);
@@ -2928,8 +3072,8 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     }
 
     // ---- result-buffer layout (best-fit decreasing, node-level) ----------
-    // Runs after the closure is complete (g_layer_exec holds every layer's
-    // compute sequence, views excluded). For each layer: resolve every
+    // Runs after the closure is complete (g_closures holds every closure's
+    // compute sequence, views excluded). For each closure: resolve every
     // chain-internal edge (consumer reads producer; views alias to the
     // producer) and take each result's LAST reader index (last_use); a result
     // stays live until last_use executes. Pack compute outputs into one
@@ -2942,8 +3086,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     //   ex.out_off[i]   = byte offset of compute[i]'s output in the layer block
     //   ex.result_bytes = the layer block size (reused across layers by exec)
     //   ex.layout_ok    = false -> exec falls back to per-node bump (defensive)
-    for (auto & kv : g_layer_exec) {
-        moe_layer_exec_t & ex = kv.second;
+    for (auto & ex : g_closures) {
         const auto & comp = ex.compute;
         const size_t C = comp.size();
         ex.out_off.assign(C, -1);
@@ -2990,9 +3133,9 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
                                              (int64_t)(ob + (int64_t) sb) <= oa);
                 if (space_overlap) {
                     fprintf(stderr,
-                        "[route_b_cap] LAYOUT CLASH: L%d node a=%zu(last %d,off %lld,sz %zu) "
+                        "[route_b_cap] LAYOUT CLASH: C%d(L%d) node a=%zu(last %d,off %lld,sz %zu) "
                         "overlaps b=%zu(last %d,off %lld,sz %zu)\n",
-                        kv.first, a, la, (long long) oa, sa, b, lb, (long long) ob, sb);
+                        ex.closure_id, ex.layer, a, la, (long long) oa, sa, b, lb, (long long) ob, sb);
                     ex.layout_ok = false;
                 }
             }
@@ -3066,12 +3209,11 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     if (getenv("STREAM_MOE_CAP_DUMP")) {
         fprintf(stderr, "\n=== [cap-dump] result-buffer layout (interval, node-level) ===\n");
         size_t gmax = 0;
-        for (const auto & kv : g_layer_exec) {
-            const moe_layer_exec_t & ex = kv.second;
+        for (const auto & ex : g_closures) {
             size_t sum_all = 0;   // full-alloc reference (every node its own block)
             for (const auto * nd : ex.compute) sum_all += nd ? ggml_nbytes(nd) : 0;
-            fprintf(stderr, "  L%d: %zu compute, layout=%zuB  full-alloc(ref)=%zuB  (interval saves %.0f%%)\n",
-                    kv.first, ex.compute.size(), ex.result_bytes, sum_all,
+            fprintf(stderr, "  C%d(L%d,sched=%d): %zu compute, layout=%zuB  full-alloc(ref)=%zuB  (interval saves %.0f%%)\n",
+                    ex.closure_id, ex.layer, ex.sched_layer, ex.compute.size(), ex.result_bytes, sum_all,
                     sum_all ? 100.0 * (1.0 - (double) ex.result_bytes / (double) sum_all) : 0.0);
             // group nodes by out_off (== same reuse slot), print each slot's
             // occupants and their individual bytes to expose per-slot waste
@@ -3118,8 +3260,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
     // inside the layer = live to the end). Interval is [exec_idx, last_use].
     if (getenv("STREAM_MOE_CAP_CSV")) {
         fprintf(stdout, "#layer,exec_idx,name,op,bytes,last_use\n");
-        for (const auto & kv : g_layer_exec) {
-            const moe_layer_exec_t & ex = kv.second;
+        for (const auto & ex : g_closures) {
             const auto & comp = ex.compute;
             const size_t C = comp.size();
             if (C == 0) continue;
@@ -3139,7 +3280,7 @@ bool moe_chain_assign_backend(ggml_cgraph * gf, ggml_backend_sched_t sched, ggml
             for (size_t i = 0; i < C; ++i) {
                 const ggml_tensor * nd = comp[i];
                 fprintf(stdout, "%d,%zu,%s,%s,%zu,%d\n",
-                        kv.first, i,
+                        ex.layer, i,
                         nd && nd->name ? nd->name : "(anon)",
                         nd ? ggml_op_name(nd->op) : "?",
                         nd ? ggml_nbytes(nd) : 0,
@@ -3161,9 +3302,10 @@ int32_t moe_chain_layer_of_node(const ggml_tensor * node) {
     auto & s = st();
     if (s.node_to_layer_dirty) {
         s.node_to_layer.clear();
-        for (const auto & kv : s.layer_exec) {
-            for (const auto * cn : kv.second.compute) {
-                if (cn) s.node_to_layer.emplace(cn, kv.first);
+        for (const auto & ex : s.closures) {
+            if (ex.layer < 0) continue;
+            for (const auto * cn : ex.compute) {
+                if (cn) s.node_to_layer.emplace(cn, ex.layer);
             }
         }
         for (const auto & kv : s.layer_nodes) {
@@ -3178,8 +3320,13 @@ int32_t moe_chain_layer_of_node(const ggml_tensor * node) {
 }
 
 const moe_layer_exec_t * moe_chain_layer_exec(int32_t layer) {
-    auto it = g_layer_exec.find(layer);
-    return it == g_layer_exec.end() ? nullptr : &it->second;
+    auto it = g_layer_exec_single.find(layer);
+    return it == g_layer_exec_single.end() ? nullptr : it->second;
+}
+
+const moe_layer_exec_t * moe_chain_closure_exec(int32_t closure_id) {
+    if (closure_id < 0 || static_cast<size_t>(closure_id) >= g_closures.size()) return nullptr;
+    return &g_closures[static_cast<size_t>(closure_id)];
 }
 
 const std::vector<ggml_tensor*> * moe_chain_layer_nodes(int32_t layer) {
@@ -3348,12 +3495,16 @@ static int name_layer_suffix(const char * name) {
         lay[i] = off >= 0 ? off : nms;
         if (lay[i] >= 0) named[i] = 1;
     }
-    // 1. Producer propagation: anonymous nodes inherit MAX producer layer.
+    // 1. Producer propagation + topological monotonicity:
+    //    A node in the DAG can never belong to an earlier logical layer than
+    //    its in-graph producer. Lifting named nodes monotonically resolves
+    //    looped architectures (e.g. metis16) where pass p > 0 passes physical
+    //    il_p < il to build_moe_ffn / build_ffn or pass index p to cb(..., p),
+    //    while leaving all standard non-looped graphs completely unchanged.
     bool changed = true;
     while (changed) {
         changed = false;
         for (int i = 0; i < N; ++i) {
-            if (named[i]) continue;
             int best = lay[i];
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
                 const ggml_tensor * src = gf->nodes[i]->src[s];
@@ -3362,7 +3513,7 @@ static int name_layer_suffix(const char * name) {
                     if (lay[*pid] >= 0) best = std::max(best, lay[*pid]);
                 }
             }
-            if (best != lay[i]) { lay[i] = best; changed = true; }
+            if (best > lay[i]) { lay[i] = best; changed = true; }
         }
     }
     // 2. Consumer propagation using shared CSR adjacency (zero per-node vector allocs).
@@ -3432,43 +3583,96 @@ static int name_layer_suffix(const char * name) {
 }
 
 static void collect_chain(const ggml_cgraph * gf, std::vector<char>& chain,
-                          std::vector<int>& layer, int& n_anchors) {
+                          std::vector<int>& closure_of_node,
+                          std::vector<int>& closure_sched_layers,
+                          int& n_anchors) {
     const int N = gf->n_nodes;
     chain.assign(N, 0);
-    layer.assign(N, -1);
+    closure_of_node.assign(N, -1);
+    closure_sched_layers.clear();
     n_anchors = 0;
     if (N <= 0) return;
 
     auto & sc = chain_csr_scratch();
     build_graph_csr(gf, sc);
 
-    sc.q.clear();
-    sc.inq.assign(N, 0);
+    // Collect routed MUL_MAT_ID anchors in graph order and partition them into
+    // independent MoE closures via DSU over their forward-BFS reachability sets
+    // (stopping at route_b_is_moe_exit_node). Disjoint closures sharing a physical
+    // weight layer (looped MoE) or sharing a logical layer (MoVA attn_v + ffn)
+    // automatically receive distinct closure IDs.
+    std::vector<int> anchors;
+    std::vector<int> anchor_sched_layer;
     for (int i = 0; i < N; ++i) {
         if (is_routed_mm(gf->nodes[i])) {
-            layer[i] = mm_layer(gf->nodes[i]);
-            sc.q.push_back(i); sc.inq[i] = 1;
-            n_anchors++;
+            anchors.push_back(i);
+            anchor_sched_layer.push_back(mm_layer(gf->nodes[i]));
         }
     }
-    for (size_t h = 0; h < sc.q.size(); ++h) {
-        const int i = sc.q[h];
-        const ggml_tensor * ni = gf->nodes[i];
-        const bool is_out = route_b_is_moe_exit_node(ni);
-        if (!is_out) {
+    n_anchors = static_cast<int>(anchors.size());
+    if (n_anchors == 0) return;
+
+    std::vector<int> dsu_parent(anchors.size());
+    for (size_t a = 0; a < anchors.size(); ++a) dsu_parent[a] = static_cast<int>(a);
+    auto dsu_find = [&](int x) -> int {
+        while (dsu_parent[static_cast<size_t>(x)] != x) {
+            dsu_parent[static_cast<size_t>(x)] = dsu_parent[static_cast<size_t>(dsu_parent[static_cast<size_t>(x)])];
+            x = dsu_parent[static_cast<size_t>(x)];
+        }
+        return x;
+    };
+    auto dsu_union = [&](int x, int y) {
+        x = dsu_find(x);
+        y = dsu_find(y);
+        if (x != y) {
+            if (x < y) dsu_parent[static_cast<size_t>(y)] = x;
+            else       dsu_parent[static_cast<size_t>(x)] = y;
+        }
+    };
+
+    std::vector<int> owner(N, -1);
+    for (size_t a = 0; a < anchors.size(); ++a) {
+        const int root_node = anchors[a];
+        if (owner[root_node] >= 0) {
+            dsu_union(owner[root_node], static_cast<int>(a));
+            continue;
+        }
+        sc.q.clear();
+        owner[root_node] = static_cast<int>(a);
+        sc.q.push_back(root_node);
+        for (size_t h = 0; h < sc.q.size(); ++h) {
+            const int i = sc.q[h];
+            const ggml_tensor * ni = gf->nodes[i];
+            if (route_b_is_moe_exit_node(ni)) continue;
             const int e0 = sc.off[i];
             const int e1 = sc.off[i + 1];
             for (int e = e0; e < e1; ++e) {
                 const int j = sc.edges[e];
-                if (chain[j] || sc.inq[j]) continue;
-                if (layer[j] != -1) continue;
-                layer[j] = layer[i];
-                sc.inq[j] = 1;
+                if (owner[j] >= 0) {
+                    dsu_union(owner[j], static_cast<int>(a));
+                    continue;
+                }
+                owner[j] = static_cast<int>(a);
                 sc.q.push_back(j);
             }
         }
-        chain[i] = 1;
-        sc.inq[i] = 0;
+    }
+
+    // Assign compact closure IDs 0..K-1 in ascending order of each component's
+    // earliest anchor node index.
+    std::vector<int> root_to_cid(anchors.size(), -1);
+    for (size_t a = 0; a < anchors.size(); ++a) {
+        const int r = dsu_find(static_cast<int>(a));
+        if (root_to_cid[static_cast<size_t>(r)] < 0) {
+            root_to_cid[static_cast<size_t>(r)] = static_cast<int>(closure_sched_layers.size());
+            closure_sched_layers.push_back(anchor_sched_layer[static_cast<size_t>(r)]);
+        }
+    }
+    for (int i = 0; i < N; ++i) {
+        if (owner[i] >= 0) {
+            chain[i] = 1;
+            closure_of_node[i] = root_to_cid[static_cast<size_t>(dsu_find(owner[i]))];
+        }
     }
 }
 
@@ -3505,12 +3709,12 @@ bool moe_chain_verify_graph(ggml_cgraph * gf) {
     if (!gf) return true;
     const int N = gf->n_nodes;
 
-    // ---- capture: topological closure (BFS from routed mm anchors), shared
+    // ---- capture: topological closure (DSU over routed mm anchors), shared
     // with assign_backend.
     auto & sc = chain_csr_scratch();
-    collect_chain(gf, sc.cached_chain, sc.cached_layer, sc.cached_n_anchors);
+    collect_chain(gf, sc.cached_chain, sc.cached_closure, sc.cached_sched_layers, sc.cached_n_anchors);
     sc.verify_fresh = true;
-    const auto & layer = sc.cached_layer;
+    const auto & layer = sc.cached_closure;
     const auto & chain = sc.cached_chain;
     const int n_anchors = sc.cached_n_anchors;
     (void) n_anchors;

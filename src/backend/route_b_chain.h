@@ -93,6 +93,7 @@ enum route_b_xfer_stage {
     ROUTE_B_XFER_LAYER_FRONT = 0,   // cross-layer carry: before the consumer layer's head
     ROUTE_B_XFER_CLOSURE     = 1,   // within-layer: before the MoE closure (e.g. cur)
     ROUTE_B_XFER_TAIL        = 2,   // within-layer: before the dense tail (e.g. moe_out)
+    ROUTE_B_XFER_STAGE_BASE  = 100, // multi-stage layer: ROUTE_B_XFER_STAGE_BASE + stage_idx
 };
 struct route_b_relay_t {
     const ggml_tensor * src = nullptr;   // producer tensor on the producer's device
@@ -178,7 +179,10 @@ struct moe_view_alias_t {
     int64_t        off = 0;         // byte offset inside the producer output
 };
 struct moe_layer_exec_t {
-    int32_t layer = -1;
+    int32_t closure_id  = -1;       // unique per-closure index in graph order (0..N-1)
+    int32_t layer       = -1;       // graph logical layer (monotonic across looped passes)
+    int32_t sched_layer = -1;       // scheduler / weight pool layer (physical or virtual)
+    ggml_tensor * moe_out = nullptr; // folded exit node of this closure
     std::vector<ggml_tensor*>   compute;        // compute nodes, exec order
     std::vector<moe_view_alias_t> view_aliases; // views over hidden producers
     std::vector<ggml_tensor*>   input_layouts;  // layout tensors feeding compute
@@ -206,8 +210,11 @@ struct moe_layer_exec_t {
 // Layer of the privatised exec sequence containing `node` (pointer match), or
 // -1 when `node` is not a captured privatised compute node.
 int32_t moe_chain_layer_of_node(const ggml_tensor * node);
-// Whole exec sequence of `layer`, or nullptr.
+// Whole exec sequence of a single-closure `layer`, or nullptr (multi-closure
+// layers expose their closures via moe_layer_plan_t::closures / stages).
 const moe_layer_exec_t * moe_chain_layer_exec(int32_t layer);
+// Whole exec sequence of `closure_id`, or nullptr.
+const moe_layer_exec_t * moe_chain_closure_exec(int32_t closure_id);
 // Index of `node` inside its layer's exec sequence, or -1.
 int32_t moe_chain_layer_index(int32_t layer, const ggml_tensor * node);
 
@@ -221,18 +228,27 @@ const std::vector<ggml_tensor*> * moe_chain_layer_nodes(int32_t layer);
 // and the MoE-only path). Used to dump per-node contents for A/B comparison.
 const std::vector<ggml_tensor*> * moe_chain_layer_nodes_all(int32_t layer);
 
+// Ordered execution stage inside a multi-closure layer (e.g. MoVA attn_v + ffn).
+struct moe_layer_stage_t {
+    bool                      is_moe = false;
+    const moe_layer_exec_t *  moe    = nullptr; // non-null when is_moe
+    std::vector<ggml_tensor*> dense;            // non-empty when !is_moe
+};
+
 // Build-time layer plan (docs/LAYER_EXECUTOR_DESIGN.md 4.1): the layer's node
 // sets and boundaries, computed once at graph build. Replaces the runtime
 // head/tail split heuristic in exec_layer_burst.
 struct moe_layer_plan_t {
     int32_t layer = -1;
     std::vector<ggml_tensor*> all;   // all layer compute nodes (graph order)
-    std::vector<ggml_tensor*> head;  // dense before the MoE input
-    std::vector<ggml_tensor*> tail;  // dense after the MoE output
-    const moe_layer_exec_t * moe = nullptr;   // MoE closure (g_layer_exec)
-    ggml_tensor * moe_out = nullptr; // ffn_moe_out anchor
+    std::vector<ggml_tensor*> head;  // dense before the MoE input (single-closure layers)
+    std::vector<ggml_tensor*> tail;  // dense after the MoE output (single-closure layers)
+    const moe_layer_exec_t * moe = nullptr;   // single MoE closure (nullptr if 0 or >1 closures)
+    ggml_tensor * moe_out = nullptr; // ffn_moe_out anchor (single-closure layers)
     ggml_tensor * input   = nullptr; // layer input tensor (best-effort boundary)
     ggml_tensor * output  = nullptr; // layer output tensor (best-effort boundary)
+    std::vector<const moe_layer_exec_t *> closures; // all closures in this layer, graph order
+    std::vector<moe_layer_stage_t>        stages;   // populated when closures.size() > 1
 };
 // Plan of an assigned layer, or nullptr when the layer was not captured.
 const moe_layer_plan_t * moe_chain_layer_plan(int32_t layer);
