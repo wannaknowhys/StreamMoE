@@ -1039,10 +1039,10 @@ void layout_arena(ggml_backend_t our_backend, const ggml_cgraph * gf) {
                 shell_keys[i].persistent == persist) {
                 if (persist) {
                     // Graph-invariant read-only input: reuse one persistent xfer slot across all layers.
-                    // If an earlier consumer in the same first layer had TAIL stage and this one needs
-                    // LAYER_FRONT, hoist the single relay to LAYER_FRONT so it runs before both.
-                    if (shell_layers[i] == layer && shell_keys[i].stage == ROUTE_B_XFER_TAIL &&
-                        stage == ROUTE_B_XFER_LAYER_FRONT) {
+                    // If an earlier consumer in the same first layer had a later stage (e.g. TAIL or
+                    // higher multistage index), hoist the single relay to the earlier stage so it runs
+                    // before every consumer in this layer.
+                    if (shell_layers[i] == layer && stage < shell_keys[i].stage) {
                         shell_keys[i].stage = stage;
                         if (shell_relay_idx[i] < g_relays.size()) {
                             g_relays[shell_relay_idx[i]].stage = stage;

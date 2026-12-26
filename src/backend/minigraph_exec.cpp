@@ -1167,11 +1167,9 @@ static void dispatch_relay_batch(const std::vector<const route_b_relay_t *> & ba
 //   - incoming: match the relay's DESTINATION device; otherwise its SOURCE
 //   - dev: the device to match
 //   - tail_nodes: for the fused boundary's "produced by the tail" test
-//   - flushed_devs: incoming only; skip relays whose source device was already
-//     flushed in this call (the boundary copy already handled them)
-//   - graph_nodes: incoming only; skip relays whose source is produced inside
-//     the fused graph (Tier-2 head)
-//   - stage: non-fused Tier-1 stage label ("head"/"tail")
+//   - graph_nodes: incoming/boundary; skip relays whose source is still pending
+//     execution in the current node list (or produced inside a Tier-2 fused graph)
+//   - stage: non-fused Tier-1 stage label ("head"/"tail"/"stage_N")
 struct relay_scope_t {
     int32_t layer = -1;
     int32_t layer_head = -1;
@@ -1181,7 +1179,6 @@ struct relay_scope_t {
     std::string dev;
     const std::unordered_set<const ggml_tensor*> * tail_nodes = nullptr;
     const std::unordered_set<const ggml_tensor*> * graph_nodes = nullptr;
-    const std::unordered_set<std::string> * flushed_devs = nullptr;
     const char * stage = "";
 };
 
@@ -1254,7 +1251,7 @@ static std::vector<const route_b_relay_t*> select_relays(
                     if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(root->buffer->buft)) {
                         if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                             const char * dn = ggml_backend_dev_name(dev);
-                            if (dn) return dn;
+                            if (dn && std::strcmp(dn, "STREAMMOE") != 0) return dn;
                         }
                     }
                 }
@@ -1265,10 +1262,6 @@ static std::vector<const route_b_relay_t*> select_relays(
             if (key != s.dev) continue;
 
             if (s.graph_nodes && relay_src_in_set(r.src, s.graph_nodes)) continue;
-            if (s.incoming) {
-                const std::string src_key = tensor_dev_key(r.src);
-                if (s.flushed_devs && s.flushed_devs->count(src_key)) continue;
-            }
 
             batch.push_back(&r);
             executed.insert(&r);
@@ -1755,12 +1748,12 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
         dispatch_relay_batch(batch, cpu);
     };
 
-    // Pre-segment: copy any relays whose DESTINATION is on the about-to-run
-    // segment's device and whose source has NOT yet been computed in this
-    // topo_segment_execute call.  This handles leaf inputs (inp_tokens,
-    // positions, attention mask) and cross-device operands from outside the
-    // current node list (e.g. carry from a previous layer).
-    std::unordered_set<std::string> flushed_devs;
+    // Pre-segment: copy any unexecuted relays whose DESTINATION is on the
+    // about-to-run segment's device and whose source is already ready (not in
+    // pending_nodes).  This handles leaf inputs (inp_tokens, positions,
+    // attention mask), cross-device operands from previous layers, and any
+    // earlier-segment producer whose relay was not yet triggered by a prior
+    // boundary scope (e.g. tail->head transitions or A->B->A bounces).
     auto run_incoming_copies = [&](const std::string & dst_dev, bool will_flush_same_dev,
                                    bool seg_has_tail, bool seg_has_head) {
         relay_scope_t s;
@@ -1772,7 +1765,6 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
         s.dev = dst_dev;
         s.tail_nodes = &tail_nodes;
         s.graph_nodes = &pending_nodes;
-        s.flushed_devs = &flushed_devs;
         s.stage = stage;
         std::vector<const route_b_relay_t *> batch = select_relays(s, executed_relays);
 #ifdef STREAM_MOE_TENSOR_DUMP
@@ -1821,7 +1813,6 @@ static enum ggml_status topo_segment_execute(ggml_context * ctx, ggml_backend_t 
             if (st != GGML_STATUS_SUCCESS) return st;
             mark_seg_flushed(seg);
             run_boundary_copies(cur_dev, seg_has_tail, seg_has_head);
-            flushed_devs.insert(cur_dev);
             seg.clear();
             seg_indices.clear();
             cur_dev = d;

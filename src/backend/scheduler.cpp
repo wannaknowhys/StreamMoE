@@ -3315,17 +3315,21 @@ bool expert_scheduler::refill_warmup() {
                          static_cast<unsigned long long>(n_misses_.load(std::memory_order_relaxed)));
             std::fflush(stderr);
         }
+        if (warmup_vram_done_ && warmup_in_flight_ == 0 && moves_in_flight_.load(std::memory_order_acquire) == 0) {
+            signal_warmup_finished();
+        }
         return submitted;
     }
     const uint32_t wave_cap = std::max<uint32_t>(4u, std::min<uint32_t>(12u, max_in_flight_ / 4u));
-    if (warmup_in_flight_ >= wave_cap || load_free_.size() <= 16) return false;
+    const size_t min_free_reserve = std::min<size_t>(16u, max_in_flight_ / 2u);
+    if (warmup_in_flight_ >= wave_cap || load_free_.size() <= min_free_reserve) return false;
 
     bool submitted = false;
     {
     dio_batch_guard dio_batch(dio_);
     while (warmup_cursor_ < warmup_queue_.size() &&
            warmup_in_flight_ < wave_cap &&
-           load_free_.size() > 16) {
+           load_free_.size() > min_free_reserve) {
         const warmup_item_t& item = warmup_queue_[warmup_cursor_++];
         const uint32_t gidx = group_of(item.layer);
         if (gidx >= group_tiers_.size()) continue;
@@ -3368,6 +3372,10 @@ bool expert_scheduler::refill_warmup() {
             std::fprintf(stderr, "[warmup] complete: loaded %u experts in %.2fs (misses_so_far=%llu)\n", warmup_loaded_, sec, static_cast<unsigned long long>(n_misses_.load(std::memory_order_relaxed))); std::fflush(stderr);
             warmup_start_tsc_ = 0;
         }
+    }
+    if (warmup_done_ && warmup_vram_done_ && warmup_in_flight_ == 0 &&
+        moves_in_flight_.load(std::memory_order_acquire) == 0) {
+        signal_warmup_finished();
     }
     return submitted;
 }

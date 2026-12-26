@@ -350,7 +350,7 @@ LLAMA_API llama_model_tensor_buft_override* route_b_setup(
             std::fprintf(stderr, "route B: device pool '%s' got %zu/%zu MB (planned %zu MB)%s\n",
                          vs.dev.c_str(), got_bytes / (1024 * 1024), vs.mb,
                          plan_bytes / (1024 * 1024), ginfo.empty() ? "" : (" groups:" + ginfo).c_str());
-            route_b_add_expert_pool_device(vs.dev.c_str());
+            if (got_bytes > 0) route_b_add_expert_pool_device(vs.dev.c_str());
         }
 
         // Hand the device regions to the scheduler so its slot space covers

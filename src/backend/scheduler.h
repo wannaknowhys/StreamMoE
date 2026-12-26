@@ -206,7 +206,7 @@ public:
     void refill_prefetch();
     bool refill_warmup();
     bool has_warmup_pending() const {
-        return (!warmup_done_ || !warmup_vram_done_) &&
+        return !warmup_finished_.load(std::memory_order_acquire) &&
                warmup_enabled_.load(std::memory_order_relaxed) &&
                warmup_armed_.load(std::memory_order_acquire);
     }
