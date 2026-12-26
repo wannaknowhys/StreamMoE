@@ -230,11 +230,11 @@ rem (upstream_dump). Rebuild all three atomically so no stale binary can be
 rem verified against a newer source tree.
 echo [StreamMoE] Building DUAL tags: StreamMoE (release) + StreamMoE_dump (test/dump) + upstream_dump (reference) ...
 call "%~f0" llamalibs StreamMoE
-if errorlevel 1 ( echo [-] StreamMoE build failed & exit /b 1 )
+if !ERRORLEVEL! NEQ 0 ( echo [-] StreamMoE build failed & exit /b 1 )
 call "%~f0" llamalibs StreamMoE_dump
-if errorlevel 1 ( echo [-] StreamMoE_dump build failed & exit /b 1 )
+if !ERRORLEVEL! NEQ 0 ( echo [-] StreamMoE_dump build failed & exit /b 1 )
 call "%~f0" llamalibs upstream_dump
-if errorlevel 1 ( echo [-] upstream_dump build failed & exit /b 1 )
+if !ERRORLEVEL! NEQ 0 ( echo [-] upstream_dump build failed & exit /b 1 )
 echo [+] Triple build completed successfully (StreamMoE + StreamMoE_dump + upstream_dump).
 exit /b 0
 

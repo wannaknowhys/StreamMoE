@@ -26,9 +26,11 @@ static bool moe_export_eval_cb(ggml_tensor * t, bool ask, void * ud) {
     // full bytes right after it is computed. STREAM_MOE_TMP_BIN_DIR enables it;
     // ubatch subdirectories avoid overwriting across decodes. Used for offline
     // cos comparison against the whole-layer executor's own dump.
+#ifdef STREAM_MOE_ROUTE_B
     if (std::getenv("STREAM_MOE_TMP_BIN_DIR") && t && t->name && std::strcmp(t->name, "embd") == 0) {
         stream_moe::route_b_begin_ubatch();
     }
+#endif
     if ((std::getenv("STREAM_MOE_TMP_CB_HASH") || std::getenv("STREAM_MOE_TMP_BIN_DIR")) && t && t->name && t->data) {
         ggml_backend_t b = ggml_backend_sched_get_tensor_backend(ctx->get_sched(), t);
         ggml_backend_buffer_t tb = t->view_src ? t->view_src->buffer : t->buffer;
@@ -37,8 +39,10 @@ static bool moe_export_eval_cb(ggml_tensor * t, bool ask, void * ud) {
         if (b) { ggml_backend_tensor_get_async(b, t, buf.data(), 0, nb); ggml_backend_synchronize(b); }
         else if (tb) { ggml_backend_tensor_get(t, buf.data(), 0, nb); }
         else   { std::memcpy(buf.data(), t->data, nb); }  // iron-rule-exempt: host tensor, no backend buffer
+#ifdef STREAM_MOE_ROUTE_B
         stream_moe::route_b_dump_node_bin(-1, t->name, ggml_op_name(t->op), (int) t->type,
                                           t->ne[0], t->ne[1], buf.data(), nb);
+#endif
         if (std::getenv("STREAM_MOE_TMP_CB_HASH")) {
             uint64_t h = 1469598103934665603ull;
             for (size_t i = 0; i < nb; ++i) { h ^= buf[i]; h *= 1099511628211ull; }
