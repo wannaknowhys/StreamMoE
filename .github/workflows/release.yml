@@ -30,9 +30,6 @@ on:
 permissions:
   contents: write
 
-env:
-  DEFAULT_CUDA_ARCHITECTURES: '50-virtual;60-virtual;61-virtual;70-virtual;75-virtual;80-virtual;86-real;89-real;90-virtual;103-real;120a-real;121a-real'
-
 jobs:
   build-linux-static:
     name: Release Build (Linux x64 Static CPU, Alpine LLVM + musl)
@@ -174,7 +171,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.enable_cuda
     runs-on: ubuntu-22.04
     env:
-      CUDA_ARCHITECTURES: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda_architectures || env.DEFAULT_CUDA_ARCHITECTURES }}
+      CUDA_ARCHITECTURES: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda_architectures || '50-virtual;60-virtual;61-virtual;70-virtual;75-virtual;80-virtual;86-real;89-real;90-virtual;103-real;120a-real;121a-real' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -378,7 +375,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.enable_cuda
     runs-on: windows-2022
     env:
-      CUDA_ARCHITECTURES: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda_architectures || env.DEFAULT_CUDA_ARCHITECTURES }}
+      CUDA_ARCHITECTURES: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda_architectures || '50-virtual;60-virtual;61-virtual;70-virtual;75-virtual;80-virtual;86-real;89-real;90-virtual;103-real;120a-real;121a-real' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -541,7 +538,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       ENABLE_CUDA: ${{ github.event_name == 'workflow_dispatch' && (inputs.enable_cuda && 'ON' || 'OFF') || 'ON' }}
-      CUDA_ARCHITECTURES: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda_architectures || env.DEFAULT_CUDA_ARCHITECTURES }}
+      CUDA_ARCHITECTURES: ${{ github.event_name == 'workflow_dispatch' && inputs.cuda_architectures || '50-virtual;60-virtual;61-virtual;70-virtual;75-virtual;80-virtual;86-real;89-real;90-virtual;103-real;120a-real;121a-real' }}
       RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || (github.event_name == 'workflow_dispatch' && inputs.release_tag || '') }}
       IS_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
     steps:
